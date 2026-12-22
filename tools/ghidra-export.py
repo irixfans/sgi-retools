@@ -76,6 +76,8 @@ Options (after OBJECT, a path inside the workspace):
                                           is OBJECT without a leading root/. Needs no decompile option
   --volatile START-END (repeat)           make a hex address range (END exclusive) volatile, so no access to it
                                           is merged or dropped
+  --param-id                              run Ghidra's Decompiler Parameter ID analyzer, so that call
+                                          sites agree with each routine's recovered parameters
   --no-analysis                           skip Ghidra's automatic analysis. Only what the import
                                           lays out (an SN2 PROM's entries, an ELF's symbols) and the
                                           functions asked for as @0xADDR are functions; use it to
@@ -327,6 +329,7 @@ def parser():
     p.add_argument('--xref', metavar='DIR')
     p.add_argument('--no-analysis', action='store_true')
     p.add_argument('--volatile', action='append', default=[], metavar='START-END')
+    p.add_argument('--param-id', action='store_true')
     p.add_argument('--cpus', type=int, default=2)
     return p
 
@@ -637,6 +640,8 @@ def prepare(argv):
         argv += ['-preScript', 'ReHandFunctions.java', str(job / 'hand-functions.json')]
     if ranges_volatile:
         argv += ['-preScript', 'MarkVolatileWindows.java', ranges_volatile]
+    if args.param_id:
+        argv += ['-preScript', 'ReParamId.java']
     for script in pre_scripts:
         argv += ['-preScript', script.name]
     if hand:

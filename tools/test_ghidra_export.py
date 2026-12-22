@@ -332,6 +332,10 @@ class PlanLanguage(unittest.TestCase):
             with self.assertRaises(SystemExit, msg=bad):
                 self.prepare_pe('--volatile', bad)
 
+    def test_param_id_turns_the_analyzer_on_before_analysis(self):
+        self.assertNotIn('ReParamId', self.prepare_pe()[0])
+        self.assertIn('-preScript ReParamId.java', self.prepare_pe('--param-id')[0])
+
     def test_hand_functions_move_into_the_window_of_a_flat_image(self):
         with tempfile.TemporaryDirectory() as d:
             lst, obj, job = os.path.join(d, 'hand.json'), os.path.join(d, 'prom.bin'), os.path.join(d, 'job')

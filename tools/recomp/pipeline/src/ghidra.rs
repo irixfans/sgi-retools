@@ -146,6 +146,7 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
         "--types".into(),
         "in/types.json".into(),
         "--decompile-all".into(),
+        "--param-id".into(),
         "--cpus".into(),
         cpus.to_string(),
     ];
