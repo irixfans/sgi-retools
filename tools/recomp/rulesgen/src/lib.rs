@@ -132,21 +132,39 @@ struct Address {
     address: String,
 }
 
+#[derive(Clone)]
+struct Register {
+    name: String,
+    unit: String,
+    array: Option<(u64, u64)>,
+}
+
 /// The registers of one unit that a window can name, in offset order.
 #[derive(Default)]
 struct Registers {
-    offsets: BTreeMap<u64, (String, Option<(u64, u64)>)>,
+    offsets: BTreeMap<u64, Register>,
     widths: BTreeSet<i64>,
 }
 
 impl Registers {
     fn add(&mut self, unit: &str, offset: u64, name: String, array: Option<(u64, u64)>, skipped: &mut Vec<String>) {
-        if let Some((taken, _)) = self.offsets.get(&offset) {
-            skipped.push(format!("{unit}: {name} shares offset {offset:#x} with {taken}"));
-        } else if self.offsets.values().any(|(n, _)| *n == name) {
+        if let Some(taken) = self.offsets.get(&offset) {
+            skipped.push(format!("{unit}: {name} shares offset {offset:#x} with {}", taken.name));
+        } else if self.offsets.values().any(|r| r.name == name && r.unit == unit) {
             skipped.push(format!("{unit}: a second register named {name}"));
         } else {
-            self.offsets.insert(offset, (name, array));
+            self.offsets.insert(offset, Register { name, unit: unit.to_string(), array });
+        }
+    }
+
+    /// Units of one window may each have a register of a name; the unit then tells them apart.
+    fn qualify(&mut self) {
+        let mut uses: BTreeMap<String, usize> = BTreeMap::new();
+        for r in self.offsets.values() {
+            *uses.entry(r.name.clone()).or_default() += 1;
+        }
+        for r in self.offsets.values_mut().filter(|r| uses[&r.name] > 1) {
+            r.name = format!("{}_{}", identifier(&r.unit), r.name);
         }
     }
 }
@@ -233,10 +251,10 @@ fn nest(mut regions: Vec<Region>, units: &mut BTreeMap<String, Registers>, skipp
         let (offsets, widths) = (registers.offsets.clone(), registers.widths.clone());
         let window = units.entry(host.clone()).or_default();
         window.widths.extend(widths);
-        for (offset, (name, array)) in offsets {
+        for (offset, Register { name, unit: owner, array }) in offsets {
             let last = offset + array.map_or(0, |(stride, count)| stride * (count - 1));
             if rows.iter().any(|r| r.contains(&offset) && r.contains(&last)) {
-                window.add(&unit, offset, name, array, skipped);
+                window.add(&owner, offset, name, array, skipped);
             } else {
                 skipped.push(format!("{unit}: {name} at {offset:#x} is outside its rows in {host}"));
             }
@@ -280,6 +298,7 @@ pub fn generate(inputs: &Inputs) -> Result<Output> {
     if wide {
         regions = nest(regions, &mut units, &mut skipped);
     }
+    units.values_mut().for_each(Registers::qualify);
     let mut windows = Vec::new();
     let mut instances = Vec::new();
     for region in &regions {
@@ -311,7 +330,7 @@ pub fn generate(inputs: &Inputs) -> Result<Output> {
             .offsets
             .iter()
             .filter(|(offset, _)| **offset < *length)
-            .map(|(offset, (name, array))| {
+            .map(|(offset, Register { name, array, .. })| {
                 let value = match array {
                     Some((stride, count)) => Value::Table(table([
                         ("name", text(name)),
@@ -407,7 +426,7 @@ pub fn generate(inputs: &Inputs) -> Result<Output> {
     }
     for (unit, registers) in used {
         writeln!(out, "\npub mod {unit} {{")?;
-        for (offset, (name, array)) in &registers.offsets {
+        for (offset, Register { name, array, .. }) in &registers.offsets {
             match array {
                 Some((stride, _)) => writeln!(out, "    pub const fn {name}(i: u32) -> u32 {{\n        {offset:#x} + i * {stride:#x}\n    }}")?,
                 None => writeln!(out, "    pub const {name}: u32 = {offset:#x};")?,
@@ -719,12 +738,13 @@ base_formula = "0x9200000000000000 | base"
         assert_eq!(windows[0]["registers"].as_str(), Some("regs::hub"));
         assert_eq!(windows[0]["widths"].as_array().unwrap().iter().map(|w| w.as_integer().unwrap()).collect::<Vec<_>>(), [32, 64]);
         let offsets = windows[0]["offsets"].as_table().unwrap();
-        assert_eq!(offsets.keys().collect::<Vec<_>>(), ["0x100", "0x110", "0x180", "0x8"]);
+        assert_eq!(offsets.keys().collect::<Vec<_>>(), ["0x100", "0x108", "0x110", "0x180", "0x8"]);
+        // two units' registers of one name are both told apart by their unit
+        assert_eq!((offsets["0x8"].as_str(), offsets["0x108"].as_str()), (Some("HUB_STATUS"), Some("EXTRA_STATUS")));
         assert_eq!(offsets["0x110"].as_str(), Some("WID"));
         assert_eq!(offsets["0x180"]["name"].as_str(), Some("TABLE"));
         assert!(out.registers.contains("pub const WID: u32 = 0x110;") && !out.registers.contains("pub mod extra"), "{}", out.registers);
-        for line in ["extra: FIRST_AGAIN shares offset 0x100 with FIRST", "extra: a second register named STATUS",
-                     "extra: STRAY at 0x200 is outside its rows in hub", "extra: LONG at 0x1f8 is outside its rows in hub"] {
+        for line in ["extra: FIRST_AGAIN shares offset 0x100 with FIRST", "extra: STRAY at 0x200 is outside its rows in hub", "extra: LONG at 0x1f8 is outside its rows in hub"] {
             assert!(out.skipped.iter().any(|s| s == line), "{line}: {:?}", out.skipped);
         }
     }
