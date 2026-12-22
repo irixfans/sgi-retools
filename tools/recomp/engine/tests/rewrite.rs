@@ -181,3 +181,24 @@ fn parameters_named_for_registers_get_plain_names_and_other_locals_keep_theirs()
     }
     assert!(!text.contains("a0") && !text.contains("param_2"), "{text}");
 }
+
+#[test]
+fn addresses_of_known_data_become_symbols_after_windows_and_tables() {
+    let symbols = "format = 1\n[[symbol]]\nstart = \"0x81048000\"\nsize = \"0x20\"\n[[symbol]]\nstart = \"0x81060000\"\nsize = \"0x8\"\n";
+    let mut rules = Rules::parse(RULES).unwrap();
+    rules.merge(symbols).unwrap();
+    let unit = format!(
+        "{HEAD}extern \"C\" {{ fn printf(a0: *mut ::core::ffi::c_char); }}\n#[no_mangle]\npub unsafe extern \"C\" fn f(a0: uint) -> uint {{\n    printf(0x81060000 as ::core::ffi::c_uint as *mut ::core::ffi::c_char);\n    *(0xa1060004 as ::core::ffi::c_uint as *mut uint) = a0;\n    *(0x81070000 as ::core::ffi::c_uint as *mut uint) = a0;\n    return *(0x81048010 as ::core::ffi::c_uint as *mut uint);\n}}\n"
+    );
+    let out = rewrite(&unit, &rules, 0x8100_0000).unwrap();
+    let t = out.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    has(&t, "static mut g_81060000: u8;");
+    has(&t, "static mut g_81048000: u8;");
+    has(&t, "printf((::core::ptr::addr_of_mut!(g_81060000) as usize) as *mut i8);");
+    // an uncached view is the symbol plus the difference
+    has(&t, "addr_of_mut!(g_81060000) as usize + 0x20000004");
+    // the table read is decided on the original address
+    has(&t, "recomp_rt::be_read32( (::core::ptr::addr_of_mut!(g_81048000) as usize + 0x10)");
+    has(&t, "0x81070000");
+    assert!(out.left.iter().any(|l| l == "global 0x81070000") && !out.left.iter().any(|l| l.contains("81060004")), "{:?}", out.left);
+}

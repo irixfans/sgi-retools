@@ -46,6 +46,10 @@ start = "0x81048e70"
 end = "0x81054100"                   # exclusive
 read = "prom_rt::be_read{bits}"      # called with the address; {bits} is the access width
 
+[[symbol]]                           # a datum; a constant inside it becomes a symbol
+start = "0x81049440"
+size = "0x10"
+
 [privileged]                         # pseudo-operation name in c2rust's output = replacement
 # {N} is argument N, which must be a constant; {aN} is argument N as an expression.
 "getCopReg" = "recomp_rt::mfc0::<{0}>()"
@@ -82,6 +86,10 @@ lines = ['#[link_section = ".text.fn_{offset:05x}"]', '#[export_name = "rb_fn_{o
 - A global c2rust shows as a dereference of a constant address, whatever Ghidra named it (`DAT_`, `_DAT_`, `uRam` and
   so on), is that address: windows, `[[data]]` ranges and alias masks apply to it.
 - A load from a `[[data]]` range becomes the `read` call. A store into one is reported.
+- Any other constant inside a `[[symbol]]` datum, after windows and `read` calls are chosen by the original address,
+  becomes `addr_of_mut!(g_<start>) as usize` plus its offset from `start`, with `static mut g_<start>: u8` declared.
+  An uncached view of a datum is that symbol plus the difference. The link step places `g_<start>`. `sgi-recomp
+  translate` writes these rules from the facts to `<work>/symbols.toml`.
 - A constant call target, `FUN_...` or `func_0x...` takes its name from `[names]`; with no entry it keeps the name and is
   reported.
 - Output that still has a register name, a `fn_<hex>` identifier, `asm!`, an integer cast to a function pointer or a

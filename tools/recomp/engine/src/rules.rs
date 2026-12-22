@@ -15,6 +15,8 @@ pub struct Rules {
     pub names: BTreeMap<u64, String>,
     pub windows: Vec<Window>,
     pub data: Vec<Data>,
+    /// Data a reference to which becomes a symbol: (start, size).
+    pub symbols: Vec<(u64, u64)>,
     pub privileged: BTreeMap<String, String>,
     pub cp0: Cp0,
     pub attributes: Vec<Attributes>,
@@ -79,10 +81,19 @@ struct File {
     #[serde(default)]
     data: Vec<FileData>,
     #[serde(default)]
+    symbol: Vec<FileSymbol>,
+    #[serde(default)]
     privileged: BTreeMap<String, String>,
     cp0: Option<FileCp0>,
     #[serde(default)]
     attributes: Vec<FileAttributes>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileSymbol {
+    start: String,
+    size: String,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +174,11 @@ impl Rules {
         Ok(rules)
     }
 
+    /// Adds another file's text on top; it cannot include.
+    pub fn merge(&mut self, text: &str) -> Result<()> {
+        self.add(text, None)
+    }
+
     /// Later files win on the same key; included files are read first.
     pub fn load(paths: &[impl AsRef<Path>]) -> Result<Rules> {
         let mut rules = Rules { pointer_bits: 32, ..Rules::default() };
@@ -227,6 +243,9 @@ impl Rules {
         for d in file.data {
             self.data.push(Data { start: hex(&d.start)?, end: hex(&d.end)?, read: d.read });
         }
+        for s in file.symbol {
+            self.symbols.push((hex(&s.start)?, hex(&s.size)?));
+        }
         self.privileged.extend(file.privileged);
         if let Some(cp0) = file.cp0 {
             for (key, call) in [("read32", cp0.read32), ("write32", cp0.write32), ("read64", cp0.read64), ("write64", cp0.write64)] {
@@ -241,6 +260,12 @@ impl Rules {
         }
         self.structs += file.structs.len();
         Ok(())
+    }
+
+    /// The start of the datum `address` falls in, seen through any alias.
+    pub fn symbol(&self, address: u64) -> Option<u64> {
+        let at = self.physical(address);
+        self.symbols.iter().find(|(start, size)| (self.physical(*start)..self.physical(*start) + size).contains(&at)).map(|s| s.0)
     }
 
     /// The address with its segment bits stripped, so aliases of one place compare equal.

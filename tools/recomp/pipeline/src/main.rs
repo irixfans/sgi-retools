@@ -49,6 +49,7 @@ fn main() -> Result<()> {
     let cpus = options.get("--cpus").map(|c| c.parse()).transpose()?.unwrap_or(8);
     if command == "translate" {
         let volatile = image.volatile.iter().map(|[a, b]| Ok((facts::parse_hex(a)?, facts::parse_hex(b)?))).collect::<Result<Vec<_>>>()?;
+        std::fs::write(work.join("symbols.toml"), facts::symbol_rules(&facts.data)?)?;
         return translate::run(&image, &volatile, facts.types.as_deref(), &work, cpus);
     }
     if command == "second-look" {

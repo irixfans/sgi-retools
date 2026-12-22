@@ -25,6 +25,7 @@ pub struct Datum {
     #[serde(rename = "type")]
     pub ty: String,
     pub name: String,
+    pub size: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -60,6 +61,25 @@ pub struct Address {
 pub fn parse_hex(text: &str) -> Result<u64> {
     let digits = text.strip_prefix("0x").with_context(|| format!("not a hex number: {text}"))?;
     u64::from_str_radix(digits, 16).with_context(|| format!("not a hex number: {text}"))
+}
+
+/// The engine's `[[symbol]]` rules: each datum, a datum inside another left to the outer one.
+pub fn symbol_rules(data: &[Datum]) -> Result<String> {
+    let mut rows = Vec::new();
+    for d in data {
+        // a datum of unknown size is only its first byte
+        let size = d.size.as_deref().map(parse_hex).transpose()?.unwrap_or(1).max(1);
+        rows.push((parse_hex(&d.address.address)?, size));
+    }
+    rows.sort_by_key(|&(start, size)| (start, u64::MAX - size));
+    let (mut out, mut end) = ("format = 1\n".to_owned(), 0);
+    for (start, size) in rows {
+        if start >= end {
+            out += &format!("\n[[symbol]]\nstart = \"{start:#x}\"\nsize = \"{size:#x}\"\n");
+            end = start.saturating_add(size);
+        }
+    }
+    Ok(out)
 }
 
 /// Parse a chips `*.code.json` into routines sorted by address. Overlapping routines are a facts error.
@@ -135,6 +155,18 @@ pub fn load_built(dir: &Path, map: &str) -> Result<Facts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_rows_become_symbol_rules_without_the_nested_ones() {
+        let at = |a: &str, size: Option<&str>| Datum {
+            address: Address { address: a.into() },
+            ty: "char".into(),
+            name: "n".into(),
+            size: size.map(str::to_owned),
+        };
+        let rules = symbol_rules(&[at("0x1010", None), at("0x1004", Some("0x2")), at("0x1000", Some("0x8"))]).unwrap();
+        assert_eq!(rules, "format = 1\n\n[[symbol]]\nstart = \"0x1000\"\nsize = \"0x8\"\n\n[[symbol]]\nstart = \"0x1010\"\nsize = \"0x1\"\n");
+    }
 
     #[test]
     fn a_build_directory_is_read_by_image_name_with_types_optional() {

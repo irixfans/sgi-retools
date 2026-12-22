@@ -306,7 +306,9 @@ impl Machine<'_> {
         let Ok(ty) = syn::parse_str::<syn::Type>(&self.spell(&to)) else { return };
         let text = LitInt::new(&format!("{address:#x}usize"), Span::call_site());
         *pointer = parse_quote!(#text as *mut #ty);
-        self.left.insert(format!("global {address:#x}"));
+        if self.rules.symbol(address).is_none() {
+            self.left.insert(format!("global {address:#x}"));
+        }
     }
 
     fn cp0(&self, name: &str, write: Option<Expr>) -> Option<Expr> {
@@ -392,6 +394,39 @@ impl Machine<'_> {
             Expr::Path(_) => {}
             other => self.visit_expr_mut(other),
         }
+    }
+}
+
+/// Replaces each constant inside a known datum with that datum's symbol; runs after windows and tables, which
+/// are chosen by the original address.
+pub struct Symbols<'m, 'r> {
+    pub machine: &'m Machine<'r>,
+    pub used: BTreeSet<u64>,
+}
+
+impl VisitMut for Symbols<'_, '_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        // a local holding an address keeps its name; its initializer is what changes
+        let constant = (!matches!(e, Expr::Path(_))).then(|| self.machine.constant(e)).flatten();
+        let Some((address, start)) = constant.and_then(|a| Some((a, self.machine.rules.symbol(a)?))) else {
+            return visit_mut::visit_expr_mut(self, e);
+        };
+        self.used.insert(start);
+        let name = syn::Ident::new(&format!("g_{start:x}"), Span::call_site());
+        let mut new: Expr = parse_quote!(::core::ptr::addr_of_mut!(#name) as usize);
+        let offset = address.wrapping_sub(start);
+        if offset != 0 {
+            let number = LitInt::new(&format!("{offset:#x}"), Span::call_site());
+            new = parse_quote!(::core::ptr::addr_of_mut!(#name) as usize + #number);
+        }
+        *e = match self.machine.env.type_of(e) {
+            Some(Ty::Other(t)) if t == "usize" => parse_quote!((#new)),
+            Some(ty) => match syn::parse_str::<syn::Type>(&self.machine.spell(&ty)) {
+                Ok(ty) => parse_quote!((#new) as #ty),
+                Err(_) => parse_quote!((#new) as _),
+            },
+            None => parse_quote!((#new) as _),
+        };
     }
 }
 
