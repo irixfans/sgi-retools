@@ -138,18 +138,19 @@ fn identifier(name: &str) -> String {
     if id.starts_with(|c: char| c.is_ascii_digit()) { format!("R_{id}") } else { id }
 }
 
-fn registers(units: &[String], skipped: &mut Vec<String>) -> Result<BTreeMap<String, Registers>> {
+fn registers(units: &[String], regions: &[Region], skipped: &mut Vec<String>) -> Result<BTreeMap<String, Registers>> {
     let mut all: BTreeMap<String, Registers> = BTreeMap::new();
     for text in units {
         let unit: Unit = serde_json::from_str(text).context("register description")?;
         if unit.schema != "defs-flat/1" {
             bail!("register description schema {}, want defs-flat/1", unit.schema);
         }
-        // a row's space names the window its offsets count from; spaces no region has (PCI configuration) drop out
         for row in unit.rows.into_iter().filter(|r| r.kind == "register") {
             let Some(offset) = row.offset else { continue };
             let space = row.space.clone().unwrap_or_else(|| row.unit.clone());
-            let entry = all.entry(space).or_insert_with(|| Registers { offsets: BTreeMap::new(), widths: BTreeSet::new() });
+            // another unit's window only where the map puts this one inside it; else a sub-space that shares its name
+            let key = if space == row.unit || inside(regions, &row.unit, &space) { space } else { format!("{}/{space}", row.unit) };
+            let entry = all.entry(key).or_insert_with(|| Registers { offsets: BTreeMap::new(), widths: BTreeSet::new() });
             entry.widths.extend(row.width);
             let name = identifier(&row.name);
             if let Some((taken, _)) = entry.offsets.get(&offset) {
@@ -168,6 +169,14 @@ fn registers(units: &[String], skipped: &mut Vec<String>) -> Result<BTreeMap<Str
     Ok(all)
 }
 
+fn inside(regions: &[Region], unit: &str, host: &str) -> bool {
+    let end = |r: &Region| r.base + r.length.unwrap_or(0);
+    regions
+        .iter()
+        .filter(|r| r.unit == unit)
+        .any(|r| regions.iter().any(|h| h.unit == host && h.base <= r.base && end(r) <= end(h)))
+}
+
 fn text(value: impl Into<String>) -> Value {
     Value::String(value.into())
 }
@@ -184,11 +193,10 @@ pub fn generate(inputs: &Inputs) -> Result<Output> {
     };
     let Project { runtime, registers: module } = inputs.project;
     let mut skipped = Vec::new();
-    let units = registers(inputs.units, &mut skipped)?;
-
     let map: Map = toml::from_str(inputs.address_map).context("address map")?;
     let mut regions: Vec<Region> = map.region.into_iter().filter(|r| r.platform == inputs.platform && r.unit != "none").collect();
     regions.sort_by_key(|r| r.base);
+    let units = registers(inputs.units, &regions, &mut skipped)?;
     let mut windows = Vec::new();
     let mut instances = Vec::new();
     for region in &regions {
@@ -358,6 +366,14 @@ access_widths = [32, 64]
 
 [[region]]
 platform = "ip32"
+name = "copier block"
+base = 0x14000300
+length = 0x100
+unit = "copier"
+kind = "registers"
+
+[[region]]
+platform = "ip32"
 name = "no extent"
 base = 0x1a001000
 unit = "uart"
@@ -400,6 +416,7 @@ kind = "registers"
                 {"unit":"UNIT","kind":"field","name":"data.bit","hi":0,"lo":0}"#),
             unit("bridge-chip", r#"{"unit":"UNIT","kind":"register","name":"bank","offset":512,"width":64,"count":8,"stride":8,"space":null}"#),
             unit("copier", r#"{"unit":"UNIT","kind":"register","name":"go","offset":768,"width":64,"count":1,"stride":8,"space":"bridge-chip"}"#),
+            unit("stranger", r#"{"unit":"UNIT","kind":"register","name":"intruder","offset":1024,"width":32,"count":1,"stride":4,"space":"bridge-chip"}"#),
         ];
         let project = Project { runtime: "rt".into(), registers: "regs".into() };
         generate(&Inputs { abi: "o32", platform: "ip32", address_map: MAP, units: &units, code_map: CODE, project: &project }).unwrap()
@@ -433,6 +450,12 @@ kind = "registers"
         // a unit whose space is another unit's has its registers in that unit's window
         assert_eq!(r["window"][0]["offsets"]["0x300"].as_str(), Some("GO"));
         assert!(run().skipped.iter().any(|s| s.contains("ALIAS shares")));
+    }
+
+    #[test]
+    fn a_space_named_like_another_unit_is_not_that_units_window() {
+        let bank = rules()["window"][0]["offsets"].as_table().unwrap().clone();
+        assert!(!bank.contains_key("0x400"), "{bank:?}");
     }
 
     #[test]
