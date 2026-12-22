@@ -209,6 +209,27 @@ fn printed(name: &str) -> String {
     name.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_")
 }
 
+/// Ghidra names a pointer after its string and prints characters like `<` as they are. It swaps the others one for
+/// one, so the printed name has the length of the symbol's and ends in its address.
+fn respell(c: &str, globals: &[Global]) -> String {
+    let mut c = c.to_owned();
+    for g in globals {
+        let plain = printed(&g.name);
+        let (Some(head), Some(tail)) = (g.name.split_inclusive('_').next(), g.name.rfind('_').map(|i| &g.name[i..])) else { continue };
+        if plain == g.name {
+            continue;
+        }
+        let ends: Vec<usize> = c.match_indices(tail).map(|(i, _)| i + tail.len()).collect();
+        for end in ends.into_iter().rev() {
+            let Some(start) = end.checked_sub(g.name.len()).filter(|&i| c.is_char_boundary(i)) else { continue };
+            if c[start..end].starts_with(head) {
+                c.replace_range(start..end, &plain);
+            }
+        }
+    }
+    c
+}
+
 /// What one unit may refer to.
 pub struct Context<'a> {
     /// Every exported function's name and C signature.
@@ -221,6 +242,7 @@ pub struct Context<'a> {
 
 /// The translation unit for the routine `name` whose Ghidra C is `c`.
 pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &[Access]) -> String {
+    let c = &respell(c, globals);
     let used = identifiers(c);
     let mut out = String::from(PRELUDE);
     if let Some(types) = ctx.types {
@@ -377,6 +399,16 @@ mod tests {
         let access = Access { address: "0x81000000".into(), size: 4, ty: Some("code *".into()) };
         let unit = build(&ctx, "me", "void me(void) { (*_DAT_81000000)(); }", &[], &[access]);
         assert!(unit.contains("#define _DAT_81000000 (*(__typeof__(code *) *)0x81000000U)"));
+    }
+
+    #[test]
+    fn a_name_printed_with_characters_no_identifier_has_is_respelled() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 8 };
+        let globals = [global("PTR_s_[n<N>|m]_c1", "0xc1", "undefined *", 8)];
+        let unit = build(&ctx, "me", "void me(void) { f(PTR_s__n<N>_m__c1 + 1); if (a<b) g(); }", &globals, &[]);
+        assert!(unit.contains("f(PTR_s__n_N__m__c1 + 1); if (a<b) g();"));
+        assert!(unit.contains("#define PTR_s__n_N__m__c1 (*"));
     }
 
     #[test]
