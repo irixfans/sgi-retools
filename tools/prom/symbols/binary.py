@@ -5,7 +5,7 @@ from collections import Counter, namedtuple
 
 MASK32 = 0xffffffff
 Unit = namedtuple('Unit', 'segment base data code')       # code: [(lo, hi)] byte offsets, or None for all of it
-Func = namedtuple('Func', 'start size strings calls consts pos')
+Func = namedtuple('Func', 'start size strings calls consts pos spills')
 
 
 def phys(addr):
@@ -170,6 +170,19 @@ def analyse(img, starts):
     return out
 
 
+def _spills_args(words):
+    """Whether the entry stores the last argument register to its home slot, as a variadic function must:
+    a3 at frame+12 (o32) or a7 at frame-8 (n32, n64)."""
+    frame = 0
+    for w in words[:24]:
+        op, rs, rt = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+        if (op in (9, 0x19)) and rs == 29 and rt == 29 and _simm(w) < 0:
+            frame = -_simm(w)
+        elif op in (0x2b, 0x3f) and rs == 29 and (rt, _simm(w)) in ((7, frame + 12), (11, frame - 8)):
+            return True
+    return False
+
+
 def _scan(img, a, b):
     """Walk the function's words once, tracking the 64-bit value each register holds when the code built it
     from immediates, and note the strings, calls and constants that result."""
@@ -250,7 +263,7 @@ def _scan(img, a, b):
             pass
         elif rt:
             reg[rt] = None
-    return Func(a * 4, (b - a) * 4, tuple(strings), tuple(calls), frozenset(consts), pos)
+    return Func(a * 4, (b - a) * 4, tuple(strings), tuple(calls), frozenset(consts), pos, _spills_args(words[a:b]))
 
 
 def _clobber(reg, r):

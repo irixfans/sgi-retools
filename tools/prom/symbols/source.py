@@ -6,7 +6,8 @@ import os
 import re
 from collections import namedtuple
 
-Routine = namedtuple('Routine', 'name kind strings calls consts idents size board', defaults=(None,))
+# variadic: the number of fixed parameters of a variadic function, else None.
+Routine = namedtuple('Routine', 'name kind strings calls consts idents size board variadic', defaults=(None, None))
 Table = namedtuple('Table', 'name items chararray board', defaults=(None,))
 SHARED_DIRS = ('lib', 'IPXXprom')
 _BOARD_NAME = re.compile(r'(ip|io)\d+|everest|sn0', re.I)
@@ -144,6 +145,22 @@ def _header(stmt):
     return None
 
 
+def _fixed_args(stmt):
+    """The fixed parameter count of a variadic function header (`...` or old-style va_alist), else None."""
+    words = [t for _, t in stmt]
+    depth = commas = 0
+    for i, t in enumerate(words):
+        if t == '(':
+            depth += 1
+        elif t == ')':
+            depth -= 1
+        elif depth == 1 and t == ',':
+            commas += 1
+        elif depth == 1 and (t == 'va_alist' or words[i:i + 3] == ['.', '.', '.']):
+            return commas
+    return None
+
+
 def _kr_pending(stmt):
     """True when a statement that ended in ';' is the parameter declarations of an old-style definition."""
     if not stmt or stmt[-1][1] == ')' or stmt[0][1] in ('typedef', 'extern'):
@@ -270,7 +287,8 @@ class Index:
                 if v is not None:
                     consts.append(v)
         consts += [self.local[i] for i in sorted(idents) if i in self.local]
-        self.routines.append(Routine(name, 'c', tuple(strs), tuple(calls), tuple(consts), frozenset(idents), len(body), self.board))
+        self.routines.append(Routine(name, 'c', tuple(strs), tuple(calls), tuple(consts), frozenset(idents), len(body), self.board,
+                                     _fixed_args(stmt)))
 
     def add_asm(self, text):
         """Global entry points of an assembly file with the strings and call targets of each one's body."""

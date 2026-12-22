@@ -264,6 +264,26 @@ class MatchTests(unittest.TestCase):
         e = got[fn['merged']]
         self.assertEqual((e['name'], e['aliases']), ('one', ['two']))
 
+    def test_a_routine_that_does_not_spill_its_arguments_is_not_the_variadic_one(self):
+        body = '{ lock_it(); return doprnt(fmt); }\n'
+        src = ('int printf(const char *fmt, ...) ' + body + 'int vprintf(const char *fmt, char *ap) ' + body
+               + 'lock_it(void) { puts("lock diagnostic text, long enough"); }\n'
+               + 'doprnt(f) { puts("doprnt diagnostic text, long enough"); }\n')
+
+        def blob(b):
+            spill = [i_type(0x2b, SP, reg, 24 + 4 * (reg - A0)) for reg in (A1, A1 + 1, A1 + 2)]
+            # the plain one first: without the check it takes the name that sorts first
+            b.func('v', C('lock_it'), NOP, C('doprnt'), NOP)
+            b.func('p', *spill, C('lock_it'), NOP, C('doprnt'), NOP)
+            b.func('lock_it', S('lock diagnostic text, long enough'), C('puts'), NOP)
+            b.func('doprnt', S('doprnt diagnostic text, long enough'), C('puts'), NOP)
+            b.func('puts', lui(V0, 0x3333), ori(V0, V0, 0x4444))
+        t = Tree({'p.c': src}, self)
+        data, fn, at = link(blob)
+        doc, _ = code_document(analyze(data), 'blob.bin', source.build(t.root), 'test', BASE)
+        got = {int(f['address']['address'], 16) - BASE: f.get('name') for f in doc['functions']}
+        self.assertEqual((got[fn['p']], got[fn['v']]), ('printf', 'vprintf'))
+
     def test_a_foreign_board_routine_never_names_a_function(self):
         text = 'void %s(void) { puts("shared banner text, long enough"); puts("second line of the banner text"); }\n'
 

@@ -70,6 +70,8 @@ class Matcher:
         """Give a function a routine's name unless something at least as sure already holds it. members, when
         given, are all the routines the function stands for, the first being the name."""
         r = self.rs[rid]
+        if not self.can_be(start, rid):
+            return False
         old = self.names.get(start)
         if old and old.confidence >= conf and not force:
             return False
@@ -88,7 +90,7 @@ class Matcher:
             self.byname[old.name].discard(start)
             for x in old.members:
                 self.owner.pop(x, None)
-        members = tuple(members) if members else (rid,)
+        members = tuple(x for x in members if self.can_be(start, x)) or (rid,)
         aliases = tuple(dict.fromkeys(self.rs[x].name for x in members[1:] if self.rs[x].name != r.name))
         self.names[start] = Name(r.name, aliases, method, round(conf, 2), rid, members)
         self.byname[r.name].add(start)
@@ -96,6 +98,11 @@ class Matcher:
             self.owner.setdefault(x, start)
         self.owner[rid] = start
         return True
+
+    def can_be(self, start, rid):
+        """False for a variadic routine whose arguments the function never spills."""
+        fixed = self.rs[rid].variadic
+        return fixed is None or fixed >= 4 or self.by_start[start].spills
 
     def position(self, f, rid):
         """Where in the function the evidence for a routine first shows."""
@@ -105,7 +112,11 @@ class Matcher:
         return min(ev, default=1 << 30)
 
     def assign_group(self, f, rids, method, conf, force=False):
-        order = sorted(dict.fromkeys(rids), key=lambda r: self.position(f, r))
+        fits = [r for r in dict.fromkeys(rids) if self.can_be(f.start, r)]
+        if not fits:
+            return False
+        # A function that spills its arguments takes the variadic member's name first.
+        order = sorted(fits, key=lambda r: (f.spills and self.rs[r].variadic is None, self.position(f, r)))
         return self.assign(f.start, order[0], method, conf, order, force)
 
     def sane(self, start, rid):
@@ -387,7 +398,7 @@ class Matcher:
             for rid, c in tally.most_common(60):
                 r = self.rs[rid]
                 kn = {x for x in r.calls if x in known} - have
-                if c < 2 or not kn <= named or r.name in have or r.name in {self.rs[x].name for x in found}:
+                if c < 2 or not self.can_be(f.start, rid) or not kn <= named or r.name in have or r.name in {self.rs[x].name for x in found}:
                     continue
                 if found and len(kn & left) < 2:
                     continue
