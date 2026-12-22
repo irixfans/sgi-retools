@@ -39,7 +39,11 @@ public class ReHandFunctions extends GhidraScript {
             String name = item.get("name").getAsString();
             AddressSet body = new AddressSet(entry, last);
             Function now = getFunctionAt(entry);
-            if (restore && now != null && now.getBody().equals(body)) continue;
+            if (restore && now != null && now.getBody().equals(body)) {
+                // Analysis may have made this one itself, under a default name.
+                if (now.getSymbol().getSource() == SourceType.DEFAULT) now.setName(name, SourceType.USER_DEFINED);
+                continue;
+            }
             if (!restore) {
                 // Analysis may have typed data where the body starts; a function cannot go there.
                 for (Data d : currentProgram.getListing().getDefinedData(body, true)) clearListing(d.getMinAddress(), d.getMaxAddress());

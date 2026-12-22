@@ -58,6 +58,8 @@ run='proj=$(mktemp -d); cd /work
         -deleteProject > /work/headless-hand-post.txt 2>&1
     analyzeHeadless "$proj" hdrop $m -postScript HandProbe.java auto -postScript ReHandFunctions.java in/hand-drop.json restore \
         -postScript HandProbe.java dump drop /work/hand.tsv -deleteProject > /work/headless-hand-drop.txt 2>&1
+    analyzeHeadless "$proj" hname $m -postScript HandProbe.java default -postScript ReHandFunctions.java in/hand-drop.json restore \
+        -postScript HandProbe.java dump named /work/hand.tsv -deleteProject > /work/headless-hand-name.txt 2>&1
     # Prototypes from a header type, one of them unparsable: the good one is applied, the other noted.
     mkdir -p /work/proto && echo '"'"'typedef unsigned int reg_t;'"'"' > /work/proto/t.h
     echo '"'"'{"all": false, "names": [], "glob": [], "addresses": ["0xbfc00400"], "timeout": 60, "types": {"headers": ["/work/proto/t.h"], "prototypes": [{"address": "0xbfc00400", "prototype": "reg_t widen(reg_t a, int b)"}, {"address": "0xbfc00410", "prototype": "int ("}]}}'"'"' > /work/proto/export.json

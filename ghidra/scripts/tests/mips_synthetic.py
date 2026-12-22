@@ -366,7 +366,7 @@ def check_hand(out):
     pair = [('0x%x' % (BASE + 0x400), '0x%x' % (BASE + 0x410), 'hand_a'), ('0x%x' % (BASE + 0x410), '0x%x' % (BASE + 0x420), 'hand_b')]
     want = {'pre': pair, 'restored': pair, 'data': pair,
             'merged': [('0x%x' % (BASE + 0x400), '0x%x' % (BASE + 0x420), 'FUN_bfc00400')],
-            'drop': [pair[1]]}
+            'drop': [pair[1]], 'named': [pair[1]]}
     bad = 0
     for name, w in want.items():
         if rows(name) != w:

@@ -1,5 +1,6 @@
 // Make a function the way analysis does, or write the bodies of the functions in the fixture's no-return pair.
 // Args: auto            create a function at the first of the pair, which runs on into the second
+//       default         make the second function of the pair under Ghidra's default name
 //       data            define a word of data on the first function's entry
 //       dump LABEL FILE append "LABEL<TAB>entry<TAB>end exclusive<TAB>name" for each function in the pair's range
 // @category RE
@@ -21,6 +22,12 @@ public class HandProbe extends GhidraScript {
             if (second != null) currentProgram.getFunctionManager().removeFunction(second.getEntryPoint());
             disassemble(first);
             createFunction(first, null);
+            return;
+        }
+        if (a[0].equals("default")) {
+            Address second = toAddr(0xbfc00410L);
+            disassemble(second);
+            createFunction(second, null);
             return;
         }
         if (a[0].equals("data")) {
