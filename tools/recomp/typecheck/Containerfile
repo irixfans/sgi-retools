@@ -1,0 +1,5 @@
+FROM docker.io/library/rust:1.95
+RUN rustup component add rust-src
+COPY --chmod=755 sysroot.sh /usr/local/bin/recomp-sysroot
+COPY --chmod=755 typecheck.sh /usr/local/bin/recomp-typecheck
+RUN recomp-sysroot

@@ -1,6 +1,7 @@
 //! Stage 4: run c2rust over one translation unit per routine and sort the failures by cause.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::process::Command;
 
@@ -14,6 +15,65 @@ use crate::unit::{self, Access, Global};
 
 /// The patched transpiler (jamesb/c2rust, branch sgi-volatile).
 const C2RUST_IMAGE: &str = "localhost/c2rust-sgi-volatile";
+
+/// The recipe of the type-check image (tools/recomp/typecheck).
+const TYPECHECK_FILES: &[(&str, &str)] = &[
+    ("Containerfile", include_str!("../../typecheck/Containerfile")),
+    ("sysroot.sh", include_str!("../../typecheck/sysroot.sh")),
+    ("typecheck.sh", include_str!("../../typecheck/typecheck.sh")),
+];
+
+/// The type-check image for this recipe, built if it is not there yet.
+fn typecheck_image(work: &Path) -> Result<String> {
+    let mut hasher = DefaultHasher::new();
+    TYPECHECK_FILES.hash(&mut hasher);
+    let image = format!("localhost/recomp-typecheck:{:016x}", hasher.finish());
+    if Command::new("podman").args(["image", "exists", &image]).status()?.success() {
+        return Ok(image);
+    }
+    let context = work.join("typecheck-image");
+    std::fs::create_dir_all(&context)?;
+    for (name, text) in TYPECHECK_FILES {
+        std::fs::write(context.join(name), text)?;
+    }
+    if !Command::new("podman").args(["build", "-q", "-t", &image]).arg(&context).status()?.success() {
+        bail!("building the type-check image failed");
+    }
+    Ok(image)
+}
+
+/// Runs a container without network, with `dir` as `/w`.
+fn in_container(image: &str, dir: &Path, command: &[&str]) -> Result<()> {
+    let status = Command::new("podman")
+        .args(["run", "--rm", "--network", "none", "--userns=keep-id", "--security-opt", "label=disable", "--memory", "16g"])
+        .args(["--memory-swap", "16g", "-e", "HOME=/tmp", "-w", "/w", "-v"])
+        .arg(format!("{}:/w", dir.display()))
+        .arg(image)
+        .args(command)
+        .status()?;
+    if !status.success() {
+        bail!("the {image} container failed: {status}");
+    }
+    Ok(())
+}
+
+/// Why a routine did not make it through, or None when its Rust type-checks.
+fn failure(name: &str, rs: Option<&str>, c2rust_log: &str, typed: bool, rustc_log: &str) -> Option<String> {
+    if !rs.is_some_and(|rs| defines(rs, name)) {
+        return Some(cause(c2rust_log));
+    }
+    if typed {
+        return None;
+    }
+    let line = rustc_log.lines().find_map(|l| l.strip_prefix("error")).unwrap_or(": no error message");
+    let (code, message) = match line.strip_prefix('[').and_then(|l| l.split_once("]: ")) {
+        Some((code, message)) => (format!("rustc {code}"), message),
+        None => ("rustc".to_owned(), line.trim_start_matches(": ")),
+    };
+    // Names between backticks differ per routine; drop them so equal causes count together.
+    let message: String = message.split('`').enumerate().map(|(i, part)| if i % 2 == 1 { "`_`" } else { part }).collect();
+    Some(format!("{code}: {message}"))
+}
 
 #[derive(Deserialize)]
 struct Export {
@@ -119,31 +179,30 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
         "ls r_*.c | PATH=/opt/c2rust-sgi:$PATH xargs -P{jobs} -I F sh -c \
          'c2rust transpile --overwrite-existing --translate-const-macros none db/F/compile_commands.json > F.log 2>&1 || true'"
     );
-    let status = Command::new("podman")
-        .args(["run", "--rm", "--network", "none", "--userns=keep-id", "--security-opt", "label=disable", "--memory", "16g"])
-        .args(["--memory-swap", "16g", "-e", "HOME=/tmp", "-w", "/w", "-v"])
-        .arg(format!("{}:/w", out.display()))
-        .args([C2RUST_IMAGE, "sh", "-c", &script])
-        .status()?;
-    if !status.success() {
-        bail!("the c2rust container failed: {status}");
-    }
+    in_container(C2RUST_IMAGE, &out, &["sh", "-c", &script])?;
+    let target = if image.abi == "n64" { "mips64-unknown-linux-gnuabi64" } else { "mips-unknown-linux-gnu" };
+    in_container(&typecheck_image(work)?, &out, &["recomp-typecheck", target, &jobs.to_string()])?;
 
     let mut causes: BTreeMap<String, usize> = BTreeMap::new();
     let mut rows: Vec<Value> = Vec::new();
-    let mut ok = 0;
+    let (mut ok, mut emitted) = (0, 0);
     for row in &routines {
         let stem = format!("r_{}", &row.address[2..]);
-        let translated = std::fs::read_to_string(out.join(format!("{stem}.rs"))).is_ok_and(|rs| defines(&rs, &row.name));
-        let detail = (!translated).then(|| cause(&std::fs::read_to_string(out.join(format!("{stem}.c.log"))).unwrap_or_default()));
+        let read = |suffix: &str| std::fs::read_to_string(out.join(format!("{stem}{suffix}")));
+        let rs = read(".rs").ok();
+        emitted += usize::from(rs.as_deref().is_some_and(|rs| defines(rs, &row.name)));
+        let typed = out.join(format!("{stem}.rs.typed")).exists();
+        let c2rust_log = read(".c.log").unwrap_or_default();
+        let detail = failure(&row.name, rs.as_deref(), &c2rust_log, typed, &read(".rs.rustc.log").unwrap_or_default());
         match &detail {
             None => ok += 1,
             Some(d) => *causes.entry(d.clone()).or_default() += 1,
         }
-        rows.push(json!({"address": row.address, "name": row.name, "status": if translated { "ok" } else { "failed" }, "detail": detail}));
+        let status = if detail.is_none() { "ok" } else { "failed" };
+        rows.push(json!({"address": row.address, "name": row.name, "status": status, "detail": detail}));
     }
     std::fs::write(out.join("results.json"), serde_json::to_string_pretty(&json!({"routines": rows, "causes": causes}))?)?;
-    println!("translated {ok} of {} decompiled routines", routines.len());
+    println!("c2rust emitted {emitted} of {} decompiled routines; {ok} type-check", routines.len());
     let mut causes: Vec<_> = causes.into_iter().collect();
     causes.sort_by(|a, b| b.1.cmp(&a.1));
     for (cause, n) in causes.iter().take(15) {
@@ -177,6 +236,15 @@ mod tests {
         assert_eq!(db[0]["file"], "/w/r_81.c");
         let args: Vec<_> = db[0]["arguments"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
         assert!(args.starts_with(&["clang", "-c", "/w/r_81.c", "--target=mips-unknown-linux-gnu"]));
+    }
+
+    #[test]
+    fn a_routine_counts_only_when_its_rust_type_checks() {
+        let rs = Some("pub unsafe extern \"C\" fn f() {}");
+        assert_eq!(failure("f", rs, "", true, ""), None);
+        let rustc = "error[E0425]: cannot find function `missing` in this scope\n --> r_1.rs:2:5";
+        assert_eq!(failure("f", rs, "", false, rustc).unwrap(), "rustc E0425: cannot find function `_` in this scope");
+        assert_eq!(failure("f", None, "r_1.c:1:1: error: unknown type name 'x'", false, "").unwrap(), "unknown type name '_'");
     }
 
     #[test]
