@@ -151,6 +151,13 @@ fn privileged_calls_and_cp0_statics_go_to_the_runtime_and_lose_their_externs() {
 }
 
 #[test]
+fn a_cp0_static_naming_a_register_argument_is_its_number() {
+    let (t, _) = run("static mut Status: ::core::ffi::c_ulonglong; fn setCopReg(a: uint, b: uint, c: uint);", "setCopReg(0 as uint, ::core::ptr::read_volatile::<::core::ffi::c_ulonglong>(::core::ptr::addr_of!(Status)) as uint, a1); 0");
+    has(&t, "recomp_rt::mtc0::<12>(arg1);");
+    assert!(!t.contains("mfc0"), "{t}");
+}
+
+#[test]
 fn negated_tests_and_leading_breaks_read_forward() {
     let (t, _) = run("", "let mut i: uint = 0; loop { if !(i < a1) { break; } i = i.wrapping_add(1 as uint); } loop { i = i.wrapping_add(1 as uint); if !(i != a1) { break; } } 0");
     has(&t, "while i < arg1 { i = i.wrapping_add(1); }");

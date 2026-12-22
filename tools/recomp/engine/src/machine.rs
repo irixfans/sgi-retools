@@ -342,6 +342,20 @@ impl Machine<'_> {
         Some(self.value_as(call, &Ty::Int { signed: false, bits: if wide { 64 } else { 32 } }, declared))
     }
 
+    /// Where the template takes an argument as a const, a CP0 static there names the register.
+    fn designators(&self, call: &mut syn::ExprCall) {
+        let Some(text) = path_name(&call.func).and_then(|n| self.rules.privileged.get(&n)) else { return };
+        for (i, arg) in call.args.iter_mut().enumerate() {
+            if !text.contains(&format!("::<{{{i}}}>")) {
+                continue;
+            }
+            if let Some(number) = named_static(arg).and_then(|n| self.rules.cp0.registers.get(&n)) {
+                let number = LitInt::new(&number.to_string(), Span::call_site());
+                *arg = parse_quote!(#number);
+            }
+        }
+    }
+
     fn privileged(&self, call: &syn::ExprCall) -> Option<Expr> {
         let mut text = self.rules.privileged.get(&path_name(&call.func)?)?.clone();
         for (i, argument) in call.args.iter().enumerate() {
@@ -490,6 +504,7 @@ impl VisitMut for Machine<'_> {
             }
             Expr::Path(_) => path_name(e).filter(|n| self.statics.contains_key(n)).and_then(|n| self.cp0(&n, None)),
             Expr::Call(c) => {
+                self.designators(c);
                 c.args.iter_mut().for_each(|a| self.visit_expr_mut(a));
                 let name = match unparen(&c.func) {
                     Expr::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default(),
@@ -523,6 +538,15 @@ impl VisitMut for Machine<'_> {
         if let Some(new) = new {
             *e = new;
         }
+    }
+}
+
+/// The static an expression reads, through casts and `read_volatile`.
+fn named_static(e: &Expr) -> Option<String> {
+    match unparen(e) {
+        Expr::Cast(c) => named_static(&c.expr),
+        Expr::Call(c) => c.args.first().and_then(register_behind),
+        e => path_name(e),
     }
 }
 
