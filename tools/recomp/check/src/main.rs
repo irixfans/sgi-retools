@@ -21,6 +21,14 @@ const MIN_CONFIDENCE: u32 = 65;
 #[derive(serde::Deserialize)]
 struct CodeMap {
     functions: Vec<Function>,
+    #[serde(default)]
+    data: Vec<Datum>,
+}
+
+#[derive(serde::Deserialize)]
+struct Datum {
+    address: Address,
+    name: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -34,6 +42,15 @@ struct Function {
 #[derive(serde::Deserialize)]
 struct Address {
     address: String,
+}
+
+/// Where each datum the facts name lives; a name used twice places nothing.
+fn data_names(code_map: &str, abi: Abi) -> Result<HashMap<String, u64>> {
+    let map: CodeMap = serde_json::from_str(code_map).context("code map")?;
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    map.data.iter().filter_map(|d| d.name.as_deref()).for_each(|n| *uses.entry(n).or_default() += 1);
+    let unique = map.data.iter().filter_map(|d| Some((d.name.as_deref().filter(|n| uses[n] == 1)?, &d.address.address)));
+    unique.map(|(name, address)| Ok((name.to_owned(), canonical(abi, hex(address)?)))).collect()
 }
 
 fn image(code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<Image> {
@@ -131,7 +148,8 @@ fn main() -> Result<()> {
     }
     let out = work.join("check");
     std::fs::create_dir_all(&out)?;
-    let extra = Extra::build(runtime.as_deref(), registers.as_deref(), image.abi, &out)?;
+    let mut extra = Extra::build(runtime.as_deref(), registers.as_deref(), image.abi, &out)?;
+    extra.data = data_names(&std::fs::read_to_string(&code_map)?, image.abi)?;
     let next = AtomicUsize::new(0);
     let verdicts = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..jobs)

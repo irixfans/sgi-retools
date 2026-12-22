@@ -64,15 +64,17 @@ pub struct Extra {
     runtime: Option<PathBuf>,
     /// The generated `registers.rs`, which units reach as `crate::registers`.
     registers: Option<PathBuf>,
+    /// Data the facts name, by name.
+    pub data: HashMap<String, u64>,
 }
 
 impl Extra {
     pub fn build(runtime: Option<&Path>, registers: Option<&Path>, abi: Abi, dir: &Path) -> Result<Extra> {
         let registers = registers.map(|r| r.canonicalize().with_context(|| format!("cannot read {}", r.display()))).transpose()?;
-        let Some(source) = runtime else { return Ok(Extra { runtime: None, registers }) };
+        let Some(source) = runtime else { return Ok(Extra { runtime: None, registers, data: HashMap::new() }) };
         let rlib = dir.join("librecomp_rt.rlib");
         tool(rustc(abi).args(["--crate-type", "rlib", "--crate-name", "recomp_rt", "-o"]).arg(&rlib).arg(source))?;
-        Ok(Extra { runtime: Some(rlib), registers })
+        Ok(Extra { runtime: Some(rlib), registers, data: HashMap::new() })
     }
 }
 
@@ -112,6 +114,12 @@ fn tool(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
+/// Where a global lives: at the address its `g_` name carries, or where the facts put a datum of that name.
+fn data_address(name: &str, abi: Abi, extra: &Extra) -> Option<u64> {
+    let carried = name.strip_prefix("g_").and_then(|hex| u64::from_str_radix(hex, 16).ok()).map(|a| canonical(abi, a));
+    carried.or_else(|| extra.data.get(name).copied())
+}
+
 fn build(source: &Path, unit: &Unit, routine: u64, image: &Image, extra: &Extra, dir: &Path) -> Result<Rewrite> {
     let (object_file, elf_file) = (dir.join("r.o"), dir.join("r.elf"));
     let triple = target(image.abi).0;
@@ -140,8 +148,9 @@ fn build(source: &Path, unit: &Unit, routine: u64, image: &Image, extra: &Extra,
         if name.is_empty() || name.starts_with("_R") || name.starts_with("_ZN") {
             continue;
         }
-        let address = match image.routines.get(name) {
-            Some(&(address, _)) => address,
+        let data = unit.statics.iter().any(|s| s == name).then(|| data_address(name, image.abi, extra)).flatten();
+        let address = match image.routines.get(name).map(|r| r.0).or(data) {
+            Some(address) => address,
             None => {
                 let address = canonical(image.abi, region(image.abi, routine, 0x0d00_0000)) + 8 * stubs.len() as u64;
                 stubs.insert(address, name.to_string());
@@ -212,7 +221,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
     if unit.externs.keys().any(|n| PRIVILEGED.contains(&n.as_str())) {
         return Ok(Verdict::Unchecked("privileged instructions".into()));
     }
-    if !unit.statics.is_empty() {
+    if unit.statics.iter().any(|name| data_address(name, image.abi, extra).is_none()) {
         return Ok(Verdict::Unchecked("globals declared by name".into()));
     }
     let rewrite = match build(source, &unit, address, image, extra, dir) {
@@ -297,10 +306,15 @@ mod tests {
 
     /// `first` is a segment the manifest lists ahead of the routine's.
     fn verdict_among(first: Option<(u64, Vec<u8>)>, code: &[u32], data: &[u8], body: &str, tag: &str, extra: &Extra) -> Verdict {
+        let unit = format!("extern \"C\" {{ fn helper(a0: i32) -> i32; }}\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) -> i32 {{ {body} }}\n");
+        verdict_of(first, code, data, &unit, tag, extra)
+    }
+
+    fn verdict_of(first: Option<(u64, Vec<u8>)>, code: &[u32], data: &[u8], unit: &str, tag: &str, extra: &Extra) -> Verdict {
         let dir = std::env::temp_dir().join(format!("sgi-check-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("r.rs");
-        std::fs::write(&source, format!("extern \"C\" {{ fn helper(a0: i32) -> i32; }}\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) -> i32 {{ {body} }}\n")).unwrap();
+        std::fs::write(&source, unit).unwrap();
         let image = Image {
             abi: Abi::O32,
             segments: first.into_iter().chain([(AT, code.iter().flat_map(|w| w.to_be_bytes()).chain(data.iter().copied()).collect())]).collect(),
@@ -313,6 +327,19 @@ mod tests {
         let v = check(&source, AT, &image, extra, 8, &dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         v
+    }
+
+    #[test]
+    fn a_global_named_for_its_address_or_by_the_facts_is_that_datum() {
+        // lui v0,0x8100; lw v0,16(v0); jr ra; nop; then the datum
+        let code = [0x3c02_8100, 0x8c42_0010, 0x03e0_0008, 0];
+        let extra = Extra { data: HashMap::from([("str_table".into(), AT + 16)]), ..Extra::default() };
+        for (name, tag) in [("g_81000010", "by-address"), ("str_table", "by-name")] {
+            let unit = format!("extern \"C\" {{ static mut {name}: u8; }}\n#[no_mangle]\npub unsafe extern \"C\" fn caller() -> i32 {{ core::ptr::read_volatile(core::ptr::addr_of_mut!({name}) as *const i32) }}\n");
+            assert_eq!(verdict_of(None, &code, &1234u32.to_be_bytes(), &unit, tag, &extra), Verdict::Pass, "{name}");
+        }
+        let unit = "extern \"C\" { static mut unheard_of: u8; }\n#[no_mangle]\npub unsafe extern \"C\" fn caller() -> i32 { unheard_of as i32 }\n";
+        assert_eq!(verdict_of(None, &code, &[0; 4], unit, "unknown", &extra), Verdict::Unchecked("globals declared by name".into()));
     }
 
     #[test]
