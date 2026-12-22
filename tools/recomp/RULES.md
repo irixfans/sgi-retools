@@ -1,0 +1,75 @@
+# Rewrite rules file, format 1
+
+Status: draft. The engine is not built yet; anything here can still change. After the first engine commit, a change that
+alters the meaning of an existing file bumps `format`.
+
+The rewrite engine reads c2rust's Rust for one routine and writes idiomatic Rust. A rules file says what the addresses,
+types and pseudo-operations in it mean. The engine takes `--rules FILE` (repeatable); tables merge, and a later file wins
+on the same key. A file may also pull others in with `include`, resolved relative to itself. Included files are read
+first. An unknown key is an error, so a typo cannot silently turn a rule off.
+
+```toml
+format = 1
+include = ["common.toml"]
+
+[image]
+pointer_bits = 32                    # 32 (o32) or 64 (n64); 64-bit window accesses are allowed either way
+# Addresses that name one place are compared by physical address: these are the segments to strip.
+alias_masks = [["0xa0000000", "0xbfffffff", "0x1fffffff"], ["0x80000000", "0x9fffffff", "0x1fffffff"]]
+
+[types]                              # C or Ghidra type name = Rust type
+undefined4 = "u32"
+uint = "u32"
+
+[names]                              # address = routine name; replaces FUN_..., func_0x... and constant calls
+"0x810442dc" = "printf"
+
+[[window]]                           # a device window
+path = "prom_rt::CRIME"              # the Rust value the accessors are called on
+base = "0xb4000000"
+size = "0x10000"
+widths = [32, 64]                    # access widths (bits) the window takes; another width is reported
+variable_shift = 32                  # optional: address terms shifted this far or more select the instance
+registers = "prom_rt::crime"         # module of the register constants
+[window.offsets]                     # offset in the window = constant in `registers`
+"0x8" = "INTMASK"
+"0x100" = { name = "CPU_ENABLE", stride = "0x8", count = 2 }   # a register array
+
+[[struct]]                           # a typed struct pointer that stands for a window
+type = "crime_regs"                  # type name from the image's type header
+window = "prom_rt::CRIME"            # the `path` of a window; the field's offset selects the register
+[struct.fields]                      # field name = offset in the window
+intmask = "0x8"
+
+[[data]]                             # SGI data tables, stored big-endian in both builds
+start = "0x81048e70"
+end = "0x81054100"                   # exclusive
+read = "prom_rt::be_read{bits}"      # called with the address; {bits} is the access width
+
+[privileged]                         # pseudo-operation name in c2rust's output = replacement
+# {N} is argument N, which must be a constant; {aN} is argument N as an expression.
+"getCopReg" = "recomp_rt::mfc0::<{0}>()"
+"cacheOp" = "recomp_rt::cache::<{0}>({a1})"
+
+[[attributes]]                       # first entry whose range holds the routine's address wins; none means no attribute
+start = "0xc00000001fc00000"
+end = "0xc00000001fd00000"
+offset_from = "0xc00000001fc00000"
+lines = ['#[link_section = ".text.fn_{offset:05x}"]', '#[export_name = "rb_fn_{offset:05x}"]']
+```
+
+## What the engine does with them
+
+- A load or store whose address folds to a constant inside a window becomes `path.read32(registers::NAME)` or
+  `path.write64(registers::NAME, v)`. An offset with no name uses the number. The fold follows casts, sums, shifts and a
+  local assigned once from a constant. A device access stays exactly one access of the same width, in the same order.
+- With `variable_shift`, the address parts shifted that far or more (a node number at bits 32 and up, or'ed or added
+  to the base) are not part of the window match. They are passed first: `hub.read64(node << 32, REG)`.
+- An offset inside a register array takes the index: `path.read64(registers::CPU_ENABLE(i))`, where `i` is the
+  constant or variable term that is a multiple of `stride`.
+- A `[[struct]]` rule does the same for `(*p).field` when `p` has that type.
+- A load from a `[[data]]` range becomes the `read` call. A store into one is reported.
+- A constant call target, `FUN_...` or `func_0x...` takes its name from `[names]`; with no entry it keeps the name and is
+  reported.
+- Output that still has a register name, a `fn_<hex>` identifier, `asm!`, an integer cast to a function pointer or a
+  `current_block` state machine is reported per routine, so a lint can count what is left.
