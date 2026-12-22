@@ -415,6 +415,37 @@ pub fn difference(original: &Trace, rewrite: &Trace, result: u64) -> Option<&'st
     }
 }
 
+fn show(value: &Value) -> String {
+    match value {
+        Value::Word(w) => format!("{w:#x}"),
+        Value::Stack => "<stack>".into(),
+        Value::Text(t) => format!("{:?}", String::from_utf8_lossy(t)),
+    }
+}
+
+/// Where the two first part, for someone reading why a routine differs.
+pub fn detail(original: &Trace, rewrite: &Trace, cause: &str) -> String {
+    let call = |c: Option<&(String, Vec<Value>)>| {
+        c.map_or("nothing".into(), |(name, args)| format!("{name}({})", args.iter().map(show).collect::<Vec<_>>().join(", ")))
+    };
+    match cause {
+        "calls" | "call arguments" => {
+            let n = (0..).find(|&n| original.calls.get(n) != rewrite.calls.get(n)).unwrap_or(0);
+            format!("call {n}: {} | {}", call(original.calls.get(n)), call(rewrite.calls.get(n)))
+        }
+        "device accesses" => {
+            let n = (0..).find(|&n| original.device.get(n) != rewrite.device.get(n)).unwrap_or(0);
+            format!("access {n}: {:x?} | {:x?}", original.device.get(n), rewrite.device.get(n))
+        }
+        "memory writes" => {
+            let keys = original.ram.keys().chain(rewrite.ram.keys());
+            let at = keys.filter(|k| original.ram.get(k) != rewrite.ram.get(k)).min();
+            at.map_or(String::new(), |a| format!("byte {a:#x}: {:x?} | {:x?}", original.ram.get(a), rewrite.ram.get(a)))
+        }
+        _ => format!("{:x?} | {:x?}", original.end, rewrite.end),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

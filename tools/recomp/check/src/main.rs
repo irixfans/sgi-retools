@@ -144,7 +144,7 @@ fn main() -> Result<()> {
         *counts.entry(match verdict {
             Verdict::Pass => "pass".into(),
             Verdict::PassRecorded => "pass, recorded calls included".into(),
-            Verdict::Differs(c) => format!("differs: {c}"),
+            Verdict::Differs(c, _) => format!("differs: {c}"),
             Verdict::Unchecked(c) => format!("unchecked: {c}"),
         })
         .or_default() += 1;

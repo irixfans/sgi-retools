@@ -7,7 +7,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use object::{Object, ObjectSection, ObjectSymbol};
 
-use crate::emu::{Case, End, Recorded, Side, difference, execute, mix, plausible};
+use crate::emu::{Case, End, Recorded, Side, detail, difference, execute, mix, plausible};
 use crate::unit::{self, Unit};
 
 const TARGET: &str = "mips-unknown-linux-gnu";
@@ -34,7 +34,8 @@ pub enum Verdict {
     Pass,
     /// Passed, including on calls recorded from a real boot.
     PassRecorded,
-    Differs(String),
+    /// The cause, and where the two first part.
+    Differs(String, String),
     /// Nothing could be compared.
     Unchecked(String),
 }
@@ -216,7 +217,8 @@ pub fn check(source: &Path, address: u32, image: &Image, extra: &Extra, cases: u
         }
         let b = execute(&translated, &case)?;
         if let Some(cause) = difference(&a, &b, unit.signature.result) {
-            return Ok(Verdict::Differs(cause.into()));
+            let replayed = if case.recorded.is_some() { "recorded" } else { "random" };
+            return Ok(Verdict::Differs(cause.into(), format!("{replayed}: {}", detail(&a, &b, cause))));
         }
         compared += 1;
         replayed += u64::from(case.recorded.is_some());
@@ -288,13 +290,13 @@ mod tests {
         let code = [0x27bd_ffe8, 0xafbf_0010, 0x3c04_8100, 0x0c40_0400, 0x2484_0020, 0x8fbf_0010, 0x03e0_0008, 0x27bd_0018];
         let body = |s: &str| format!("helper(b\"{s}\\n\\0\".as_ptr() as i32)");
         assert_eq!(verdict_on(&code, b"hi\n\0", &body("hi"), "text", &Extra::default()), Verdict::Pass);
-        assert_eq!(verdict_on(&code, b"hi\n\0", &body("ho"), "other-text", &Extra::default()), Verdict::Differs("call arguments".into()));
+        assert!(matches!(verdict_on(&code, b"hi\n\0", &body("ho"), "other-text", &Extra::default()), Verdict::Differs(c, _) if c == "call arguments"));
     }
 
     #[test]
     fn a_wrong_result_and_a_wrong_argument_are_caught() {
-        assert_eq!(verdict("helper(x.wrapping_add(1)).wrapping_add(3)", "result"), Verdict::Differs("return value".into()));
-        assert_eq!(verdict("helper(x).wrapping_add(2)", "argument"), Verdict::Differs("call arguments".into()));
-        assert_eq!(verdict("x", "call"), Verdict::Differs("return value".into()));
+        assert!(matches!(verdict("helper(x.wrapping_add(1)).wrapping_add(3)", "result"), Verdict::Differs(c, _) if c == "return value"));
+        assert!(matches!(verdict("helper(x).wrapping_add(2)", "argument"), Verdict::Differs(c, _) if c == "call arguments"));
+        assert!(matches!(verdict("x", "call"), Verdict::Differs(c, _) if c == "return value"));
     }
 }
