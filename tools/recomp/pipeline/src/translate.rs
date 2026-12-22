@@ -54,6 +54,14 @@ fn clang_flags(abi: &str) -> Result<&'static str> {
     })
 }
 
+/// The compile database c2rust reads for one unit, as the container sees it.
+fn compile_db(file: &str, abi: &str) -> Result<Value> {
+    let path = format!("/w/{file}");
+    let mut arguments = vec!["clang", "-c", path.as_str()];
+    arguments.extend(clang_flags(abi)?.split(' '));
+    Ok(json!([{"directory": "/w", "file": path, "arguments": arguments}]))
+}
+
 /// The first compiler error with its names and numbers removed, so equal causes count together.
 pub fn cause(log: &str) -> String {
     let line = log
@@ -100,9 +108,17 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     for row in &routines {
         let f = by_address[&parse_hex(&row.address)?];
         let c = f.c.as_deref().context("an ok routine has no C")?;
-        std::fs::write(out.join(format!("r_{}.c", &row.address[2..])), unit::build(&context, &f.name, c, &f.globals, &f.accesses))?;
+        let file = format!("r_{}.c", &row.address[2..]);
+        std::fs::write(out.join(&file), unit::build(&context, &f.name, c, &f.globals, &f.accesses))?;
+        let db = out.join("db").join(&file);
+        std::fs::create_dir_all(&db)?;
+        std::fs::write(db.join("compile_commands.json"), compile_db(&file, &image.abi)?.to_string())?;
     }
-    let script = format!("ls r_*.c | xargs -P{jobs} -I F sh -c 'c2rust-file F {} > F.log 2>&1 || true'", clang_flags(&image.abi)?);
+    // Without "none", c2rust turns a global's macro into a `const` that reads memory at compile time.
+    let script = format!(
+        "ls r_*.c | PATH=/opt/c2rust-sgi:$PATH xargs -P{jobs} -I F sh -c \
+         'c2rust transpile --overwrite-existing --translate-const-macros none db/F/compile_commands.json > F.log 2>&1 || true'"
+    );
     let status = Command::new("podman")
         .args(["run", "--rm", "--network", "none", "--userns=keep-id", "--security-opt", "label=disable", "--memory", "16g"])
         .args(["--memory-swap", "16g", "-e", "HOME=/tmp", "-w", "/w", "-v"])
@@ -153,6 +169,14 @@ mod tests {
         let a = cause("r_1.c:12:3: error: use of undeclared identifier 'DAT_81'\n1 error generated.");
         let b = cause("r_2.c:40:9: error: use of undeclared identifier 'DAT_99'");
         assert_eq!((a.as_str(), a == b), ("use of undeclared identifier '_'", true));
+    }
+
+    #[test]
+    fn the_compile_database_parses_for_the_target() {
+        let db = compile_db("r_81.c", "o32").unwrap();
+        assert_eq!(db[0]["file"], "/w/r_81.c");
+        let args: Vec<_> = db[0]["arguments"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+        assert!(args.starts_with(&["clang", "-c", "/w/r_81.c", "--target=mips-unknown-linux-gnu"]));
     }
 
     #[test]
