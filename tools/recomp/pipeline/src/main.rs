@@ -1,8 +1,11 @@
 //! The generic stages of the PROM decompile-to-Rust pipeline (docs/designs/prom-recomp-pipeline.md).
 
 mod config;
+mod asm;
+mod counts;
 mod facts;
 mod ghidra;
+mod second;
 mod translate;
 mod unit;
 
@@ -11,9 +14,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
-const USAGE: &str = "usage: sgi-recomp ghidra|translate --image-config FILE (--chips DIR | --facts DIR) --work DIR [--retools DIR] [--cpus N]
+const USAGE: &str = "usage: sgi-recomp ghidra|second-look|translate --image-config FILE (--chips DIR | --facts DIR) --work DIR [--retools DIR] [--cpus N]
   --facts is the --out directory of `promkit build`; --chips reads chips at the pin
-  ghidra also wants --images DIR, the directory holding the PROM images";
+  ghidra also wants --images DIR, the directory holding the PROM images
+  second-look wants --m2c DIR, an m2c checkout, and the output of ghidra in --work";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -24,7 +28,7 @@ fn main() -> Result<()> {
         options.insert(flag, value);
     }
     let path = |name: &str| options.get(name).map(PathBuf::from).with_context(|| format!("{name} is required\n{USAGE}"));
-    if !["ghidra", "translate"].contains(&command.as_str()) {
+    if !["ghidra", "second-look", "translate"].contains(&command.as_str()) {
         bail!("{USAGE}");
     }
     let retools = options.get("--retools").map_or_else(|| PathBuf::from("."), PathBuf::from).canonicalize()?;
@@ -46,6 +50,10 @@ fn main() -> Result<()> {
     if command == "translate" {
         let volatile = image.volatile.iter().map(|[a, b]| Ok((facts::parse_hex(a)?, facts::parse_hex(b)?))).collect::<Result<Vec<_>>>()?;
         return translate::run(&image, &volatile, facts.types.as_deref(), &work, cpus);
+    }
+    if command == "second-look" {
+        let options = second::Options { retools, m2c: path("--m2c")?.canonicalize()?, work, cpus };
+        return second::run(&image, &facts, &options);
     }
     ghidra::run(&image, &facts, &ghidra::Paths { retools, images: path("--images")?, work }, cpus)
 }

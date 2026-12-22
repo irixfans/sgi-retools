@@ -1,0 +1,229 @@
+//! Stage 3: a second look at each routine. m2c decompiles it again from the instructions, and the loads, stores
+//! and calls of the instructions are counted against what each decompiler's C keeps.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::asm::{self, Image};
+use crate::config;
+use crate::counts::{self, Counts};
+use crate::facts::{Facts, parse_hex};
+
+#[derive(Deserialize)]
+struct Manifest {
+    segments: Vec<Segment>,
+}
+
+#[derive(Deserialize)]
+struct Segment {
+    load: String,
+    file: String,
+    #[serde(default)]
+    regions: Vec<Region>,
+}
+
+#[derive(Deserialize)]
+struct Region {
+    address: String,
+    offset: String,
+    length: String,
+}
+
+/// The unpacked image, and each segment's file and load address.
+fn load_image(unpack: &Path, image: &str) -> Result<(Image, Vec<(String, u64)>)> {
+    let path = unpack.join(format!("{image}.prom.json"));
+    let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}; run `ghidra` first", path.display()))?;
+    let manifest: Manifest = serde_json::from_str(&text)?;
+    let (mut spans, mut files) = (Vec::new(), Vec::new());
+    for segment in manifest.segments {
+        let bytes = std::fs::read(unpack.join(&segment.file))?;
+        let load = parse_hex(&segment.load)?;
+        files.push((segment.file, load));
+        if segment.regions.is_empty() {
+            spans.push((load, bytes));
+            continue;
+        }
+        // Regions say where each part of the file runs; rodata and data are not where the offsets suggest.
+        for r in segment.regions {
+            let (offset, length) = (parse_hex(&r.offset)? as usize, parse_hex(&r.length)? as usize);
+            let part = bytes.get(offset..(offset + length).min(bytes.len())).context("region outside its segment")?;
+            spans.push((parse_hex(&r.address)?, part.to_vec()));
+        }
+    }
+    Ok((Image { spans }, files))
+}
+
+/// m2c's verdict on one routine and the line that says why.
+fn verdict(exit: i32, c: &str, err: &str) -> (&'static str, String) {
+    let line = |text: &str, found: &dyn Fn(&str) -> bool| text.lines().map(str::trim).find(|l| found(l)).map(str::to_owned);
+    if exit == 124 {
+        return ("crash", "time limit".to_owned());
+    }
+    if err.contains("Traceback") {
+        return ("crash", err.trim().lines().last().unwrap_or_default().to_owned());
+    }
+    if c.contains("Decompilation failure") || exit != 0 {
+        let why = c.lines().chain(err.lines()).map(str::trim).skip_while(|l| !l.contains("Decompilation failure")).skip(1);
+        return ("refused", why.into_iter().find(|l| !matches!(*l, "" | "/*" | "*/")).map_or_else(|| format!("exit {exit}"), str::to_owned));
+    }
+    let marked = |l: &str| l.contains("M2C_ERROR") || l.contains("Read from unset register") || l.starts_with("// Error:");
+    line(c, &marked).map_or(("clean", String::new()), |l| ("error", l))
+}
+
+#[derive(Serialize)]
+struct Row {
+    address: String,
+    name: String,
+    size: u64,
+    m2c: &'static str,
+    message: String,
+    asm: Counts,
+    ghidra: Option<Counts>,
+    /// What Ghidra's C has fewer of than the instructions.
+    ghidra_dropped: Vec<&'static str>,
+    m2c_c: Option<Counts>,
+    m2c_dropped: Vec<&'static str>,
+}
+
+fn re_run(retools: &Path, work: &Path, m2c: &Path, script: &str) -> Result<()> {
+    let status = Command::new(retools.join("tools/re-run"))
+        .arg("--no-prune-images")
+        .arg("--workspace")
+        .arg(work)
+        .arg("--sibling")
+        .arg(format!("m2c={}", m2c.display()))
+        .args(["--", "sh", "-euc", script])
+        .stdout(Stdio::inherit())
+        .status()?;
+    if !status.success() {
+        bail!("re-run failed: {status}");
+    }
+    Ok(())
+}
+
+pub struct Options {
+    pub retools: PathBuf,
+    pub m2c: PathBuf,
+    pub work: PathBuf,
+    pub cpus: usize,
+}
+
+pub fn run(image: &config::Image, facts: &Facts, options: &Options) -> Result<()> {
+    let Options { retools, m2c, work, cpus } = options;
+    let n64 = image.abi == "n64";
+    let (bytes, files) = load_image(&work.join("unpack"), &image.image)?;
+    let out = work.join("m2c");
+    if out.exists() {
+        std::fs::remove_dir_all(&out)?;
+    }
+    for sub in ["asm", "c"] {
+        std::fs::create_dir_all(out.join(sub))?;
+    }
+    let registers = if n64 { "n32" } else { "32" };
+    let disassemble: String = files
+        .iter()
+        .map(|(file, load)| {
+            format!("mips64-linux-gnuabi64-objdump -D -z -b binary -m mips:10000 -EB --adjust-vma={load:#x} -M gpr-names={registers},cp0-names=numeric 'unpack/{file}' >> m2c/listing.txt\n")
+        })
+        .collect();
+    re_run(retools, work, m2c, &disassemble)?;
+    let listing = asm::parse_listing(&std::fs::read_to_string(out.join("listing.txt"))?);
+
+    let entries: BTreeMap<u64, String> = facts.routines.iter().map(|r| (r.address, r.name.clone())).collect();
+    let gp = if n64 { asm::find_gp(&bytes) } else { None };
+    let context = asm::Context { image: &bytes, listing: &listing, entries: &entries, gp, n64 };
+    let mut jobs = String::new();
+    for r in &facts.routines {
+        if let Some(text) = asm::routine(&context, r.address, r.size) {
+            std::fs::write(out.join(format!("asm/{:#x}.s", r.address)), text)?;
+            jobs += &format!("{:#x} {}\n", r.address, r.name);
+        }
+    }
+    std::fs::write(out.join("jobs"), jobs)?;
+    let target = if n64 { "mipsn32" } else { "mips-ido-c" };
+    std::fs::write(
+        out.join("one.sh"),
+        format!("s=0; timeout 120 python3 /siblings/m2c/m2c.py -t {target} --function=\"$2\" asm/$1.s >c/$1.c 2>c/$1.err || s=$?; echo $s >c/$1.rc\n"),
+    )?;
+    re_run(retools, work, m2c, &format!("cd m2c; xargs -P {cpus} -n 2 sh one.sh < jobs"))?;
+
+    let names: HashSet<&str> = facts.routines.iter().map(|r| r.name.as_str()).collect();
+    let starts: HashSet<u64> = entries.keys().copied().collect();
+    let count = |path: PathBuf| std::fs::read_to_string(path).ok().and_then(|c| counts::c_counts(&c, &names).ok());
+    let mut rows = Vec::new();
+    for r in &facts.routines {
+        let words: Vec<u32> = (r.address..r.address + r.size).step_by(4).map_while(|a| bytes.word(a)).collect();
+        let asm = counts::asm_counts(&words, r.address, n64, &starts);
+        let read = |suffix| std::fs::read_to_string(out.join(format!("c/{:#x}.{suffix}", r.address))).unwrap_or_default();
+        let (m2c, message) = match read("rc").trim().parse() {
+            Ok(exit) => verdict(exit, &read("c"), &read("err")),
+            Err(_) => ("skipped", "not in the image".to_owned()),
+        };
+        let ghidra = count(work.join(format!("ghidra/c/{:#x}.c", r.address)));
+        let m2c_c = matches!(m2c, "clean" | "error").then(|| count(out.join(format!("c/{:#x}.c", r.address)))).flatten();
+        let dropped = |c: Option<Counts>| c.map_or_else(Vec::new, |c| counts::dropped(asm, c));
+        rows.push(Row {
+            address: format!("{:#x}", r.address),
+            name: r.name.clone(),
+            size: r.size,
+            m2c,
+            message,
+            asm,
+            ghidra,
+            ghidra_dropped: dropped(ghidra),
+            m2c_c,
+            m2c_dropped: dropped(m2c_c),
+        });
+    }
+
+    let mut summary: BTreeMap<String, usize> = BTreeMap::new();
+    for row in &rows {
+        *summary.entry(format!("m2c {}", row.m2c)).or_default() += 1;
+        *summary.entry(if row.ghidra.is_some() { "ghidra counted" } else { "ghidra not counted" }.to_owned()).or_default() += 1;
+        for kind in &row.ghidra_dropped {
+            *summary.entry(format!("ghidra dropped {kind}")).or_default() += 1;
+            if row.m2c_c.is_some() && !row.m2c_dropped.contains(kind) {
+                *summary.entry(format!("ghidra dropped {kind}, m2c kept them")).or_default() += 1;
+            }
+        }
+        if !row.ghidra_dropped.is_empty() {
+            *summary.entry("ghidra flagged".to_owned()).or_default() += 1;
+        }
+    }
+    std::fs::write(out.join("results.json"), serde_json::to_string_pretty(&json!({"summary": summary, "routines": rows}))?)?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_image_is_read_through_its_regions() {
+        let dir = std::env::temp_dir().join(format!("sgi-second-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("s.bin"), [1, 2, 3, 4, 0, 0, 5, 6]).unwrap();
+        let manifest = r#"{"segments":[{"load":"0x1000","file":"s.bin","regions":[
+            {"address":"0x1000","offset":"0x0","length":"0x4"},{"address":"0x1004","offset":"0x6","length":"0x2"}]}]}"#;
+        std::fs::write(dir.join("p.prom.json"), manifest).unwrap();
+        let (image, files) = load_image(&dir, "p").unwrap();
+        assert_eq!(image.read(0x1004, 2), Some(&[5u8, 6][..]));
+        assert_eq!(files, [("s.bin".to_owned(), 0x1000)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn verdicts_tell_refusals_and_crashes_from_marked_c() {
+        assert_eq!(verdict(0, "void f(void) {}", "").0, "clean");
+        assert_eq!(verdict(0, "x = M2C_ERROR(/* why */);", "").0, "error");
+        assert_eq!(verdict(1, "/*\nDecompilation failure:\n\nbad instruction\n*/", ""), ("refused", "bad instruction".to_owned()));
+        assert_eq!(verdict(1, "", "Traceback (most recent call last):\nKeyError: 1\n"), ("crash", "KeyError: 1".to_owned()));
+        assert_eq!(verdict(124, "", "").0, "crash");
+    }
+}
