@@ -143,10 +143,11 @@ fn registers(units: &[String], skipped: &mut Vec<String>) -> Result<BTreeMap<Str
         if unit.schema != "defs-flat/1" {
             bail!("register description schema {}, want defs-flat/1", unit.schema);
         }
-        // rows with a space of their own (PCI configuration, sequencer RAM) are not in the window
-        for row in unit.rows.into_iter().filter(|r| r.kind == "register" && r.space.as_ref().is_none_or(|s| *s == r.unit)) {
+        // a row's space names the window its offsets count from; spaces no region has (PCI configuration) drop out
+        for row in unit.rows.into_iter().filter(|r| r.kind == "register") {
             let Some(offset) = row.offset else { continue };
-            let entry = all.entry(row.unit.clone()).or_insert_with(|| Registers { offsets: BTreeMap::new(), widths: BTreeSet::new() });
+            let space = row.space.clone().unwrap_or_else(|| row.unit.clone());
+            let entry = all.entry(space).or_insert_with(|| Registers { offsets: BTreeMap::new(), widths: BTreeSet::new() });
             entry.widths.extend(row.width);
             let name = identifier(&row.name);
             if let Some((taken, _)) = entry.offsets.get(&offset) {
@@ -388,6 +389,7 @@ kind = "registers"
                 {"unit":"UNIT","kind":"register","name":"status","offset":1,"width":8,"count":1,"stride":1,"space":"UNIT"},
                 {"unit":"UNIT","kind":"field","name":"data.bit","hi":0,"lo":0}"#),
             unit("bridge-chip", r#"{"unit":"UNIT","kind":"register","name":"bank","offset":512,"width":64,"count":8,"stride":8,"space":null}"#),
+            unit("copier", r#"{"unit":"UNIT","kind":"register","name":"go","offset":768,"width":64,"count":1,"stride":8,"space":"bridge-chip"}"#),
         ];
         let project = Project { runtime: "rt".into(), registers: "regs".into() };
         generate(&Inputs { abi: "o32", platform: "ip32", address_map: MAP, units: &units, code_map: CODE, project: &project }).unwrap()
@@ -418,6 +420,8 @@ kind = "registers"
         assert_eq!(uart["0x0"].as_str(), Some("DATA"));
         let bank = r["window"][0]["offsets"]["0x200"].as_table().unwrap();
         assert_eq!((bank["name"].as_str(), bank["stride"].as_str(), bank["count"].as_integer()), (Some("BANK"), Some("0x8"), Some(8)));
+        // a unit whose space is another unit's has its registers in that unit's window
+        assert_eq!(r["window"][0]["offsets"]["0x300"].as_str(), Some("GO"));
         assert!(run().skipped.iter().any(|s| s.contains("ALIAS shares")));
     }
 
