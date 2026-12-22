@@ -429,7 +429,8 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         if pc == extend(STOP) || s.returning.take() == Some(pc) {
             return;
         }
-        let name = callees.get(&pc).cloned().unwrap_or_else(|| format!("FUN_{pc:08x}"));
+        // as the pipeline and engine spell an unnamed routine
+        let name = callees.get(&pc).cloned().unwrap_or_else(|| format!("fn_{:x}", if abi == Abi::O32 { pc & 0xffff_ffff } else { pc }));
         let back = uc.reg_read(R::RA).unwrap_or(0);
         if signatures.contains_key(&name) || !builtin(uc, &mut s, &name) {
             let sig = signatures.get(&name).cloned().unwrap_or_default();
