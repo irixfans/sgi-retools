@@ -354,7 +354,7 @@ def check_hand(out):
         return [tuple(l.split('\t')[1:]) for l in open(os.path.join(out, 'hand.tsv')).read().splitlines()
                 if l.split('\t')[0] == name]
     pair = [('0x%x' % (BASE + 0x400), '0x%x' % (BASE + 0x410), 'hand_a'), ('0x%x' % (BASE + 0x410), '0x%x' % (BASE + 0x420), 'hand_b')]
-    want = {'pre': pair, 'restored': pair,
+    want = {'pre': pair, 'restored': pair, 'data': pair,
             'merged': [('0x%x' % (BASE + 0x400), '0x%x' % (BASE + 0x420), 'FUN_bfc00400')],
             'drop': [pair[1]]}
     bad = 0

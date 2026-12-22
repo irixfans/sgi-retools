@@ -5,6 +5,7 @@
 // post-script with "restore", it checks every body after analysis, puts back any that moved, and drops and
 // reports any automatic function that overlaps one. The report line is
 //   ReHandFunctions: N functions, M restored, K dropped
+// A function Ghidra refuses to create is reported and the rest are still set.
 // @category RE
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -15,6 +16,7 @@ import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSetView;
+import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.symbol.SourceType;
 import java.nio.charset.StandardCharsets;
@@ -29,7 +31,7 @@ public class ReHandFunctions extends GhidraScript {
         String[] a = getScriptArgs();
         boolean restore = a.length > 1 && a[1].equals("restore");
         JsonArray list = JsonParser.parseString(Files.readString(Paths.get(a[0]), StandardCharsets.UTF_8)).getAsJsonArray();
-        int restored = 0, dropped = 0;
+        int restored = 0, dropped = 0, failed = 0;
         for (JsonElement element : list) {
             JsonObject item = element.getAsJsonObject();
             Address entry = toAddr(Long.parseUnsignedLong(item.get("entry").getAsString().substring(2), 16));
@@ -39,10 +41,12 @@ public class ReHandFunctions extends GhidraScript {
             Function now = getFunctionAt(entry);
             if (restore && now != null && now.getBody().equals(body)) continue;
             if (!restore) {
+                // Analysis may have typed data where the body starts; a function cannot go there.
+                for (Data d : currentProgram.getListing().getDefinedData(body, true)) clearListing(d.getMinAddress(), d.getMaxAddress());
                 new DisassembleCommand(body, null, true).applyTo(currentProgram, monitor);
             }
             List<Function> overlapping = new ArrayList<>();
-            for (Function f : currentProgram.getFunctionManager().getFunctions(body, true)) overlapping.add(f);
+            currentProgram.getFunctionManager().getFunctionsOverlapping(body).forEachRemaining(overlapping::add);
             Function containing = getFunctionContaining(entry);
             if (containing != null && !overlapping.contains(containing)) overlapping.add(containing);
             for (Function f : overlapping) {
@@ -53,12 +57,19 @@ public class ReHandFunctions extends GhidraScript {
                 }
                 currentProgram.getFunctionManager().removeFunction(f.getEntryPoint());
             }
-            currentProgram.getFunctionManager().createFunction(name, entry, body, SourceType.USER_DEFINED);
+            try {
+                currentProgram.getFunctionManager().createFunction(name, entry, body, SourceType.USER_DEFINED);
+            } catch (Exception e) {
+                println("ReHandFunctions: failed " + name + " at " + entry + ": " + e.getMessage());
+                failed++;
+                continue;
+            }
             if (restore) {
                 println("ReHandFunctions: restored " + name + " at " + entry);
                 restored++;
             }
         }
-        println("ReHandFunctions: " + list.size() + " functions, " + restored + " restored, " + dropped + " dropped");
+        println("ReHandFunctions: " + list.size() + " functions, " + restored + " restored, " + dropped + " dropped"
+            + (failed > 0 ? ", " + failed + " failed" : ""));
     }
 }

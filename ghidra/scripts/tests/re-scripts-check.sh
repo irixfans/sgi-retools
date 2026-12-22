@@ -51,6 +51,8 @@ run='proj=$(mktemp -d); cd /work
     m="-import in/mips.bin -loader BinaryLoader -loader-baseAddr 0xbfc00000 -processor MIPS:BE:64:64-32addr -noanalysis -scriptPath /work/scripts"
     analyzeHeadless "$proj" hpre $m -preScript ReHandFunctions.java in/hand-pair.json \
         -postScript HandProbe.java dump pre /work/hand.tsv -deleteProject > /work/headless-hand-pre.txt 2>&1
+    analyzeHeadless "$proj" hdata $m -preScript HandProbe.java data -preScript ReHandFunctions.java in/hand-pair.json \
+        -postScript HandProbe.java dump data /work/hand.tsv -deleteProject > /work/headless-hand-data.txt 2>&1
     analyzeHeadless "$proj" hpost $m -postScript HandProbe.java auto -postScript HandProbe.java dump merged /work/hand.tsv \
         -postScript ReHandFunctions.java in/hand-pair.json restore -postScript HandProbe.java dump restored /work/hand.tsv \
         -deleteProject > /work/headless-hand-post.txt 2>&1
