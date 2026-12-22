@@ -51,6 +51,15 @@ read = "prom_rt::be_read{bits}"      # called with the address; {bits} is the ac
 "getCopReg" = "recomp_rt::mfc0::<{0}>()"
 "cacheOp" = "recomp_rt::cache::<{0}>({a1})"
 
+[cp0]                                # CP0 registers c2rust shows as extern statics, such as `Status`
+read32 = "recomp_rt::mfc0::<{0}>()"  # {0} = register number, {a1} = the value written
+write32 = "recomp_rt::mtc0::<{0}>({a1})"
+read64 = "recomp_rt::dmfc0::<{0}>()"
+write64 = "recomp_rt::dmtc0::<{0}>({a1})"
+[cp0.registers]                      # static's name = register number
+Status = 12
+PRId = 15
+
 [[attributes]]                       # first entry whose range holds the routine's address wins; none means no attribute
 start = "0xc00000001fc00000"
 end = "0xc00000001fd00000"
@@ -68,6 +77,10 @@ lines = ['#[link_section = ".text.fn_{offset:05x}"]', '#[export_name = "rb_fn_{o
 - An offset inside a register array takes the index: `path.read64(registers::CPU_ENABLE(i))`, where `i` is the
   constant or variable term that is a multiple of `stride`.
 - A `[[struct]]` rule does the same for `(*p).field` when `p` has that type.
+- A read or write of a static named in `[cp0.registers]` becomes the `[cp0]` call, and its `extern` declaration is
+  dropped. The statics are all declared 64-bit, so the width comes from the routine's CP0 instructions, not the type.
+- A global c2rust shows as a dereference of a constant address, whatever Ghidra named it (`DAT_`, `_DAT_`, `uRam` and
+  so on), is that address: windows, `[[data]]` ranges and alias masks apply to it.
 - A load from a `[[data]]` range becomes the `read` call. A store into one is reported.
 - A constant call target, `FUN_...` or `func_0x...` takes its name from `[names]`; with no entry it keeps the name and is
   reported.
