@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use quote::ToTokens;
 
-use crate::emu::Signature;
+use crate::emu::{Abi, Signature};
 
 pub struct Unit {
     pub name: String,
@@ -17,31 +17,35 @@ pub struct Unit {
     pub statics: Vec<String>,
 }
 
-fn mask(ty: &syn::Type, aliases: &HashMap<String, syn::Type>) -> u64 {
-    let syn::Type::Path(path) = ty else { return u32::MAX.into() };
+fn mask(ty: &syn::Type, aliases: &HashMap<String, syn::Type>, abi: Abi) -> u64 {
+    // pointers and longs are as wide as the registers of the ABI
+    let word = if abi == Abi::N64 { u64::MAX } else { u32::MAX.into() };
+    let syn::Type::Path(path) = ty else { return word };
     let name = path.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default();
     match name.as_str() {
         "c_char" | "c_schar" | "c_uchar" | "i8" | "u8" | "bool" => 0xff,
         "c_short" | "c_ushort" | "i16" | "u16" => 0xffff,
         "c_longlong" | "c_ulonglong" | "i64" | "u64" | "f64" | "c_double" => u64::MAX,
-        _ => aliases.get(&name).map_or(u32::MAX.into(), |t| mask(t, aliases)),
+        "c_long" | "c_ulong" | "isize" | "usize" | "intptr_t" | "uintptr_t" => word,
+        "c_int" | "c_uint" | "i32" | "u32" => u32::MAX.into(),
+        _ => aliases.get(&name).map_or(word, |t| mask(t, aliases, abi)),
     }
 }
 
-fn signature(sig: &syn::Signature, aliases: &HashMap<String, syn::Type>) -> Signature {
+fn signature(sig: &syn::Signature, aliases: &HashMap<String, syn::Type>, abi: Abi) -> Signature {
     let params = sig.inputs.iter().filter_map(|a| match a {
-        syn::FnArg::Typed(t) => Some(mask(&t.ty, aliases)),
+        syn::FnArg::Typed(t) => Some(mask(&t.ty, aliases, abi)),
         syn::FnArg::Receiver(_) => None,
     });
     let result = match &sig.output {
         syn::ReturnType::Default => 0,
-        syn::ReturnType::Type(_, t) => mask(t, aliases),
+        syn::ReturnType::Type(_, t) => mask(t, aliases, abi),
     };
     Signature { params: params.collect(), result }
 }
 
 /// `#![feature]` lines and `let ref mut` are all the Rust in a unit that syn needs no help with.
-pub fn parse(text: &str) -> Result<Unit> {
+pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
     let file = syn::parse_file(text).context("unit does not parse")?;
     let aliases: HashMap<String, syn::Type> = file
         .items
@@ -58,7 +62,7 @@ pub fn parse(text: &str) -> Result<Unit> {
         for foreign in &block.items {
             match foreign {
                 syn::ForeignItem::Fn(f) => {
-                    externs.insert(f.sig.ident.to_string(), signature(&f.sig, &aliases));
+                    externs.insert(f.sig.ident.to_string(), signature(&f.sig, &aliases, abi));
                 }
                 syn::ForeignItem::Static(s) => statics.push(s.ident.to_string()),
                 _ => {}
@@ -76,7 +80,7 @@ pub fn parse(text: &str) -> Result<Unit> {
     let pointers = routine.sig.inputs.iter().map(|a| matches!(a, syn::FnArg::Typed(t) if matches!(*t.ty, syn::Type::Ptr(_)))).collect();
     Ok(Unit {
         name: routine.sig.ident.to_string(),
-        signature: signature(&routine.sig, &aliases),
+        signature: signature(&routine.sig, &aliases, abi),
         pointers,
         externs,
         statics,

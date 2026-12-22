@@ -16,4 +16,4 @@ For rewritten units, `--runtime` names the `recomp_rt` source and `--registers` 
 `--calls` replays calls from [the recorder](../record/README.md) before the random ones.
 
 A pass means no difference on the inputs tried. A routine whose original never returns on them is
-reported as unchecked, as is one that needs privileged instructions. So far only 32-bit big-endian images (the O2) work.
+reported as unchecked, as is one that needs privileged instructions. Big-endian images of either width work; a PROM loaded past 4 GB is taken as n64.

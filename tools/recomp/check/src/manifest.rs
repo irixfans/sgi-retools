@@ -31,7 +31,7 @@ pub fn hex(text: &str) -> Result<u64> {
 }
 
 /// A segment's regions need not be contiguous in its file, so each is placed on its own.
-pub fn load(manifest: &Path) -> Result<Vec<(u32, Vec<u8>)>> {
+pub fn load(manifest: &Path) -> Result<Vec<(u64, Vec<u8>)>> {
     let text = std::fs::read_to_string(manifest).with_context(|| format!("cannot read {}", manifest.display()))?;
     let parsed: Manifest = serde_json::from_str(&text).with_context(|| format!("{}", manifest.display()))?;
     let dir = manifest.parent().unwrap_or(Path::new("."));
@@ -41,14 +41,14 @@ pub fn load(manifest: &Path) -> Result<Vec<(u32, Vec<u8>)>> {
         let path = dir.join(&segment.file);
         let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
         if segment.regions.is_empty() {
-            out.push((hex(load)? as u32, bytes));
+            out.push((hex(load)?, bytes));
             continue;
         }
         for region in &segment.regions {
             let start = hex(&region.offset)? as usize;
             let part = bytes.get(start..start + hex(&region.length)? as usize);
             let part = part.with_context(|| format!("{}: a region runs past the end", segment.file))?;
-            out.push((hex(&region.address)? as u32, part.to_vec()));
+            out.push((hex(&region.address)?, part.to_vec()));
         }
     }
     Ok(out)
