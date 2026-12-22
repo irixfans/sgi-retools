@@ -503,6 +503,17 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     Ok(trace)
 }
 
+/// The lowest written byte that differs, where two stored stack addresses count as equal.
+fn first_write_apart(original: &BTreeMap<u64, u8>, rewrite: &BTreeMap<u64, u8>) -> Option<u64> {
+    // Each build lays out its own frames, so only the fact of pointing into the stack is comparable.
+    let stack = |ram: &BTreeMap<u64, u8>, at: u64| {
+        let word = (0..4).try_fold(0u64, |w, i| Some(w << 8 | u64::from(*ram.get(&(at + i))?)));
+        word.is_some_and(|w| w >> 30 == 2 && STACK.contains(&(w & 0x1fff_ffff)))
+    };
+    let keys = original.keys().chain(rewrite.keys());
+    keys.filter(|&&k| original.get(&k) != rewrite.get(&k) && !(stack(original, k & !3) && stack(rewrite, k & !3))).min().copied()
+}
+
 /// The first difference a caller or a device could tell apart, as a short cause.
 pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> Option<&'static str> {
     match (&original.end, &rewrite.end) {
@@ -523,7 +534,7 @@ pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> O
         Some("call arguments")
     } else if original.device != rewrite.device {
         Some("device accesses")
-    } else if original.ram != rewrite.ram {
+    } else if first_write_apart(&original.ram, &rewrite.ram).is_some() {
         Some("memory writes")
     } else {
         None
@@ -553,9 +564,8 @@ pub fn detail(original: &Trace, rewrite: &Trace, cause: &str) -> String {
             format!("access {n}: {:x?} | {:x?}", original.device.get(n), rewrite.device.get(n))
         }
         "memory writes" => {
-            let keys = original.ram.keys().chain(rewrite.ram.keys());
-            let at = keys.filter(|k| original.ram.get(k) != rewrite.ram.get(k)).min();
-            at.map_or(String::new(), |a| format!("byte {a:#x}: {:x?} | {:x?}", original.ram.get(a), rewrite.ram.get(a)))
+            let at = first_write_apart(&original.ram, &rewrite.ram);
+            at.map_or(String::new(), |a| format!("byte {a:#x}: {:x?} | {:x?}", original.ram.get(&a), rewrite.ram.get(&a)))
         }
         _ => format!("{:x?} | {:x?}", original.end, rewrite.end),
     }
@@ -583,6 +593,19 @@ mod tests {
 
     const JR_RA: u32 = 0x03e0_0008;
     const NOP: u32 = 0;
+
+    #[test]
+    fn frames_may_differ_in_a_stored_stack_address() {
+        let store = |word: u32| {
+            let mut t = run(&[JR_RA, NOP], 0);
+            t.ram = (0..4).map(|i| (0x100 + i, word.to_be_bytes()[i as usize])).collect();
+            t
+        };
+        let differ = |a, b| difference(&store(a), &store(b), Abi::O32, 0);
+        assert_eq!(differ(0x806f_ff80, 0x806f_ff64), None);
+        assert_eq!(differ(0x806f_ff80, 0x8106_0000), Some("memory writes"));
+        assert_eq!(differ(0x80, 0x64), Some("memory writes"));
+    }
 
     #[test]
     fn returns_v0() {
