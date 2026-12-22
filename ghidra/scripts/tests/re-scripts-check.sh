@@ -62,7 +62,7 @@ run='proj=$(mktemp -d); cd /work
         -postScript HandProbe.java dump named /work/hand.tsv -deleteProject > /work/headless-hand-name.txt 2>&1
     # Prototypes from a header type, one of them unparsable: the good one is applied, the other noted.
     mkdir -p /work/proto && echo '"'"'typedef unsigned int reg_t;'"'"' > /work/proto/t.h
-    echo '"'"'{"all": false, "names": [], "glob": [], "addresses": ["0xbfc00400"], "timeout": 60, "types": {"headers": ["/work/proto/t.h"], "prototypes": [{"address": "0xbfc00400", "prototype": "reg_t widen(reg_t a, int b)"}, {"address": "0xbfc00410", "prototype": "int ("}]}}'"'"' > /work/proto/export.json
+    echo '"'"'{"all": false, "names": [], "glob": [], "addresses": ["0xbfc00400"], "timeout": 60, "types": {"headers": ["/work/proto/t.h"], "globals": [{"address": "0x80100000", "type": "int", "name": "in_ram"}], "prototypes": [{"address": "0xbfc00400", "prototype": "reg_t widen(reg_t a, int b)"}, {"address": "0xbfc00410", "prototype": "int ("}]}}'"'"' > /work/proto/export.json
     analyzeHeadless "$proj" proto $m -postScript FixtureSetup.java in/mips-functions.tsv \
         -postScript ReDecompileExport.java /work/proto -deleteProject > /work/headless-proto.txt 2>&1
     # The export itself, for the identifier check: every function of the MIPS fixture.

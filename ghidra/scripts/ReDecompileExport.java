@@ -48,6 +48,9 @@ import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.script.GhidraScript;
 import ghidra.app.util.cparser.C.CParser;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.mem.MemoryBlock;
+import ghidra.program.model.address.AddressRange;
+import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.*;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
@@ -373,6 +376,7 @@ public class ReDecompileExport extends GhidraScript {
             Address address = toAddr(Long.parseUnsignedLong(entry.get("address").getAsString().substring(2), 16));
             int transaction = currentProgram.startTransaction("re apply global");
             try {
+                mapMissing(address, type.getLength());
                 clearListing(address, address.add(type.getLength() - 1));
                 createData(address, type);
                 if (entry.has("name")) {
@@ -383,6 +387,19 @@ public class ReDecompileExport extends GhidraScript {
             finally {
                 currentProgram.endTransaction(transaction, true);
             }
+        }
+    }
+
+    /* A variable in zero-filled RAM lies outside the image, and data needs memory under it. */
+    private void mapMissing(Address address, int length) throws Exception {
+        long page = address.getOffset() & ~0xfffL;
+        long end = (address.getOffset() + length - 1) | 0xfffL;
+        AddressSet missing = new AddressSet(address.getNewAddress(page), address.getNewAddress(end))
+            .subtract(currentProgram.getMemory());
+        for (AddressRange range : missing) {
+            MemoryBlock block = currentProgram.getMemory().createUninitializedBlock(
+                "ram_" + Long.toHexString(range.getMinAddress().getOffset()), range.getMinAddress(), range.getLength(), false);
+            block.setWrite(true);
         }
     }
 
@@ -445,6 +462,7 @@ public class ReDecompileExport extends GhidraScript {
     /* The widest access at each memory address, for names the C makes up that the symbol list lacks. */
     private List<Map<String, Object>> accesses(HighFunction high) {
         Map<Address, Integer> widest = new TreeMap<>();
+        Map<Address, String> pointers = new TreeMap<>();
         if (high != null) {
             java.util.Iterator<PcodeOpAST> ops = high.getPcodeOps();
             while (ops.hasNext()) {
@@ -453,19 +471,30 @@ public class ReDecompileExport extends GhidraScript {
                 int first = op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.BRANCH
                     || op.getOpcode() == PcodeOp.CBRANCH ? 1 : 0;
                 for (int i = first; i < op.getNumInputs(); i++) {
-                    access(widest, op.getInput(i));
+                    access(widest, pointers, op.getInput(i));
                 }
-                access(widest, op.getOutput());
+                access(widest, pointers, op.getOutput());
             }
         }
         List<Map<String, Object>> out = new ArrayList<>();
-        widest.forEach((address, size) -> out.add(Map.of("address", hex(address), "size", size)));
+        widest.forEach((address, size) -> {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("address", hex(address));
+            row.put("size", size);
+            if (pointers.containsKey(address)) {
+                row.put("type", pointers.get(address));
+            }
+            out.add(row);
+        });
         return out;
     }
 
-    private void access(Map<Address, Integer> widest, Varnode v) {
+    private void access(Map<Address, Integer> widest, Map<Address, String> pointers, Varnode v) {
         if (v != null && v.getAddress().isMemoryAddress()) {
             widest.merge(v.getAddress(), v.getSize(), Math::max);
+            if (v.getHigh() != null && v.getHigh().getDataType() instanceof Pointer) {
+                pointers.put(v.getAddress(), v.getHigh().getDataType().getDisplayName());
+            }
         }
     }
 

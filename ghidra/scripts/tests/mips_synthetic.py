@@ -353,9 +353,10 @@ def write_hand(out):
 def check_proto(out):
     import json
     row = json.loads(open(os.path.join(out, 'functions.jsonl')).readline())
-    notes = json.load(open(os.path.join(out, 'types.json')))['notes']
-    ok = 'reg_t' in row['signature'] and not any('calling convention' in w for w in row['warnings']) and any('does not parse' in n for n in notes)
-    print('%s prototypes: applied with a header type, an unparsable one noted%s'
+    summary = json.load(open(os.path.join(out, 'types.json')))
+    notes = summary['notes']
+    ok = summary['globals_typed'] == 1 and 'reg_t' in row['signature'] and not any('calling convention' in w for w in row['warnings']) and any('does not parse' in n for n in notes)
+    print('%s prototypes: applied with a header type, an unparsable one noted, a global outside the image typed%s'
           % ('PASS' if ok else 'FAIL', '' if ok else ' (%s, %s)' % (row['signature'], notes)))
     return 0 if ok else 1
 
