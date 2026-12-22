@@ -28,7 +28,7 @@ pub fn types_spec(facts: &Facts) -> Value {
         .collect();
     json!({
         "headers": facts.types.as_ref().map(|_| vec!["types.h"]).unwrap_or_default(),
-        "globals": facts.data.iter().map(|d| json!({"address": d.address, "type": d.ty, "name": d.name})).collect::<Vec<_>>(),
+        "globals": facts.data.iter().map(|d| json!({"address": d.address.address, "type": d.ty, "name": d.name})).collect::<Vec<_>>(),
         "prototypes": prototypes,
     })
 }

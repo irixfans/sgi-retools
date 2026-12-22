@@ -21,7 +21,7 @@ pub struct Routine {
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Datum {
-    pub address: String,
+    pub address: Address,
     #[serde(rename = "type")]
     pub ty: String,
     pub name: String,
@@ -52,9 +52,9 @@ struct Entry {
     prototype: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Address {
-    address: String,
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Address {
+    pub address: String,
 }
 
 pub fn parse_hex(text: &str) -> Result<u64> {
@@ -154,6 +154,13 @@ mod tests {
     fn overlapping_routines_are_refused() {
         let text = map(&[row("0x1000", "0x20", ""), row("0x1010", "0x10", "")].join(","));
         assert!(parse_code_map(&text).unwrap_err().to_string().contains("overlap"));
+    }
+
+    #[test]
+    fn data_addresses_have_the_same_shape_as_routine_ones() {
+        let text = r#"{"functions":[],"data":[{"address":{"address":"0x81049234","segment":"s"},"name":"str_81049234","size":"0x8","type":"char[8]"}]}"#;
+        let (_, data) = parse_code_map(text).unwrap();
+        assert_eq!((data[0].address.address.as_str(), data[0].ty.as_str()), ("0x81049234", "char[8]"));
     }
 
     #[test]

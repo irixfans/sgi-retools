@@ -20,6 +20,50 @@ pub struct Global {
 pub struct Access {
     pub address: String,
     pub size: u64,
+    /// Ghidra's type of the value, when it is a pointer.
+    #[serde(rename = "type")]
+    pub ty: Option<String>,
+}
+
+/// The CP0 registers Ghidra reads and writes as plain variables.
+const CP0: &[&str] = &[
+    "Index", "Random", "EntryLo0", "EntryLo1", "Context", "PageMask", "Wired", "BadVAddr", "Count", "EntryHi",
+    "Compare", "Status", "Cause", "EPC", "PRId", "Config", "LLAddr", "WatchLo", "WatchHi", "XContext", "ErrCtl",
+    "CacheErr", "TagLo", "TagHi", "ErrorEPC",
+];
+
+/// Rewrites Ghidra's `name._offset_size_` as a cast, which is not C otherwise.
+fn subfields(c: &str, volatile: &BTreeSet<&str>) -> String {
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let mut out = String::with_capacity(c.len());
+    let mut rest = c;
+    while let Some(dot) = rest.find("._") {
+        let (before, after) = rest.split_at(dot);
+        let start = before.trim_end_matches(word).len();
+        let name = &before[start..];
+        let mut parts = after[2..].splitn(3, '_');
+        let field = match (parts.next(), parts.next(), parts.next()) {
+            (Some(offset), Some(size), Some(tail)) if !name.is_empty() => {
+                offset.parse::<u64>().ok().zip(size.parse::<u32>().ok().filter(|n| *n != 3).and_then(|n| sized(n, false))).map(|(o, t)| (o, t, tail))
+            }
+            _ => None,
+        };
+        match field {
+            Some((offset, ty, tail)) => {
+                let q = if volatile.contains(name) { "volatile " } else { "" };
+                out.push_str(&before[..start]);
+                out.push_str(&format!("(*({q}{ty} *)((char *)&{name} + {offset}))"));
+                rest = tail;
+            }
+            None => {
+                out.push_str(before);
+                out.push_str("._");
+                rest = &after[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Pseudo-operations Ghidra prints for instructions with no C form, and how to declare them.
@@ -149,6 +193,12 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     if let Some(types) = ctx.types {
         out.push_str(types);
         out.push('\n');
+        // Ghidra gives a struct without fields one byte and does pointer arithmetic on it.
+        for line in types.lines() {
+            if let Some(tag) = line.strip_prefix("struct ").and_then(|l| l.strip_suffix(';')).filter(|t| !t.contains(' ')) {
+                out.push_str(&format!("struct {tag} {{ char _opaque; }};\n"));
+            }
+        }
     }
     for id in &used {
         if let Some(define) = helper(id) {
@@ -163,9 +213,13 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
         }
     }
     let suffix = if ctx.pointer_bytes == 8 { "UL" } else { "U" };
+    let mut volatiles = BTreeSet::new();
     // A constant address, so the rewrite rules and the checker see every access.
     let mut define = |name: &str, ty: &str, address: u64| {
         let volatile = if is_volatile(address, ctx.volatile) { "volatile " } else { "" };
+        if !volatile.is_empty() {
+            volatiles.insert(name.to_owned());
+        }
         out.push_str(&format!("#define {name} (*({volatile}__typeof__({ty}) *){address:#x}{suffix})\n"));
     };
     let mut declared = BTreeSet::new();
@@ -177,9 +231,11 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     }
     for id in used.iter().filter(|id| !declared.contains(*id)) {
         let Some((address, signed)) = made_up(id) else { continue };
-        let Some(size) = accesses.iter().find(|a| hex(&a.address) == address).map(|a| a.size) else { continue };
+        let Some(access) = accesses.iter().find(|a| hex(&a.address) == address) else { continue };
+        let size = access.size;
         let known = globals.iter().find(|g| hex(&g.address) == address && g.size == size && !g.ty.starts_with("undefined"));
-        if let Some(ty) = known.map(|g| c_type(&g.ty, size)).or_else(|| sized(size as u32, signed).map(str::to_owned)) {
+        let pointer = access.ty.as_deref().map(|t| c_type(t, size));
+        if let Some(ty) = pointer.or_else(|| known.map(|g| c_type(&g.ty, size))).or_else(|| sized(size as u32, signed).map(str::to_owned)) {
             define(id, &ty, address);
         }
     }
@@ -189,7 +245,10 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
             out.push_str(";\n");
         }
     }
-    out.push_str(c);
+    for id in CP0.iter().filter(|id| used.contains(*id) && !declared.contains(*id) && !ctx.signatures.contains_key(*id)) {
+        out.push_str(&format!("extern volatile unsigned long long {id};\n"));
+    }
+    out.push_str(&subfields(c, &volatiles.iter().map(String::as_str).collect()));
     out
 }
 
@@ -226,7 +285,7 @@ mod tests {
         let signatures = BTreeMap::new();
         let ctx = Context { signatures: &signatures, volatile: &[(0xbf00_0000, 0xbfc0_0000)], types: None, pointer_bytes: 4 };
         let globals = [global("UNK_bf000038", "0xbf000038", "undefined8", 8), global("DAT_81000000", "0x81000000", "undefined", 1)];
-        let access = |a: &str, size| Access { address: a.into(), size };
+        let access = |a: &str, size| Access { address: a.into(), size, ty: None };
         let accesses = [access("0xbf000038", 8), access("0x81000000", 4), access("0x81000010", 2)];
         let c = "void me(void) { uRambf000038 = _DAT_81000000 + iRam0000000081000010 + lRam81000020 + uRegister00000f0; }";
         let unit = build(&ctx, "me", c, &globals, &accesses);
@@ -235,6 +294,38 @@ mod tests {
         assert!(unit.contains("#define iRam0000000081000010 (*(__typeof__(short) *)0x81000010U)"));
         // No width, no declaration: better a compile error than a guess.
         assert!(!unit.contains("#define lRam81000020") && !unit.contains("#define uRegister"));
+    }
+
+    #[test]
+    fn opaque_structs_get_the_one_byte_body_ghidra_assumes() {
+        let signatures = BTreeMap::new();
+        let types = "struct _C;\ntypedef struct _C C;\nstruct D { int a; };\n";
+        let ctx = Context { signatures: &signatures, volatile: &[], types: Some(types), pointer_bytes: 4 };
+        let unit = build(&ctx, "me", "void me(void) {}", &[], &[]);
+        assert!(unit.contains("struct _C { char _opaque; };"));
+        assert!(!unit.contains("struct D { char _opaque; };"));
+    }
+
+    #[test]
+    fn subfields_and_cp0_registers_become_c() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[(0xbf00_0000, 0xbfc0_0000)], types: None, pointer_bytes: 4 };
+        let globals = [global("DAT_bf000000", "0xbf000000", "undefined8", 8)];
+        let c = "void me(void) { DAT_bf000000._4_4_ = uStack_8._0_2_ + Status; x = uStack_8._1_3_; }";
+        let unit = build(&ctx, "me", c, &globals, &[]);
+        assert!(unit.contains("(*(volatile uint *)((char *)&DAT_bf000000 + 4)) = (*(ushort *)((char *)&uStack_8 + 0)) + Status;"));
+        assert!(unit.contains("extern volatile unsigned long long Status;"));
+        // Three bytes have no C type.
+        assert!(unit.contains("x = uStack_8._1_3_;"));
+    }
+
+    #[test]
+    fn a_global_that_holds_a_pointer_keeps_its_pointer_type() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 4 };
+        let access = Access { address: "0x81000000".into(), size: 4, ty: Some("code *".into()) };
+        let unit = build(&ctx, "me", "void me(void) { (*_DAT_81000000)(); }", &[], &[access]);
+        assert!(unit.contains("#define _DAT_81000000 (*(__typeof__(code *) *)0x81000000U)"));
     }
 
     #[test]
