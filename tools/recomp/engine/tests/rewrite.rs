@@ -63,7 +63,7 @@ fn has(text: &str, wanted: &str) {
 fn c_types_and_aliases_become_primitives_and_the_aliases_go() {
     let (t, _) = run("fn g(a: *mut ::core::ffi::c_char) -> uint;", "let mut x: uint = 0 as uint; x = g(::core::ptr::null_mut::<::core::ffi::c_char>()); x as ::core::ffi::c_int");
     has(&t, "fn g(a: *mut i8) -> u32;");
-    has(&t, "pub unsafe extern \"C\" fn f(a0: i32, a1: u32) -> i32");
+    has(&t, "pub unsafe extern \"C\" fn f(arg0: i32, arg1: u32) -> i32");
     has(&t, "let mut x: u32 = 0;");
     assert!(!t.contains("pub type") && !t.contains("c_uint"), "{t}");
 }
@@ -71,15 +71,15 @@ fn c_types_and_aliases_become_primitives_and_the_aliases_go() {
 #[test]
 fn literal_casts_lose_the_cast_and_the_suffix_where_the_context_types_them() {
     let (t, _) = run("", "let mut x: uint = 0; x = a1.wrapping_add(0xdc as uint) & 0xffffff90 as ::core::ffi::c_uint; if a0 == -(1 as ::core::ffi::c_int) { return 40 as ::core::ffi::c_int; } x as uint as ::core::ffi::c_int");
-    has(&t, "x = a1.wrapping_add(0xdc) & 0xffffff90;");
-    has(&t, "if a0 == -1 { return 40; }");
+    has(&t, "x = arg1.wrapping_add(0xdc) & 0xffffff90;");
+    has(&t, "if arg0 == -1 { return 40; }");
     has(&t, "x as i32 }");
 }
 
 #[test]
 fn fresh_place_temporaries_are_folded_into_the_store() {
     let (t, _) = run("", "let mut x: uint = 1; let ref mut fresh0 = *(a0 as *mut uint); *fresh0 = x; 0");
-    has(&t, "*(a0 as *mut u32) = x;");
+    has(&t, "*(arg0 as *mut u32) = x;");
     assert!(!t.contains("fresh0"), "{t}");
 }
 
@@ -100,7 +100,7 @@ fn device_accesses_go_through_the_window_with_the_same_width_and_order() {
     );
     has(&t, "v = crate::registers::CRIME.read32(crate::registers::crime::INTMASK);");
     has(&t, "crate::registers::CRIME.write32( crate::registers::crime::INTMASK, crate::registers::CRIME.read32(crate::registers::crime::INTMASK) | 4, );");
-    has(&t, "crate::registers::CRIME.write32(crate::registers::crime::BANK(a1), v);");
+    has(&t, "crate::registers::CRIME.write32(crate::registers::crime::BANK(arg1), v);");
     has(&t, "crate::registers::CRIME.read32(0x20) as i32");
     assert!(left.is_empty(), "{left:?}");
 }
@@ -115,14 +115,14 @@ fn a_width_the_window_refuses_is_left_and_reported() {
 #[test]
 fn a_local_holding_a_constant_base_still_names_the_register_and_shifted_terms_pick_the_node() {
     let (t, _) = run("", "let mut b: uint = 0; b = 0xb4000000 as uint; *(b.wrapping_add(8 as uint) as *mut uint) = a1; *((0xc0000000 as uint as ::core::ffi::c_ulonglong | (a0 as ::core::ffi::c_ulonglong) << 32) as *mut uint) as ::core::ffi::c_int");
-    has(&t, "crate::registers::CRIME.write32(crate::registers::crime::INTMASK, a1);");
-    has(&t, "crate::registers::HUB.read32((a0 as u64) << 32, crate::registers::hub::ID)");
+    has(&t, "crate::registers::CRIME.write32(crate::registers::crime::INTMASK, arg1);");
+    has(&t, "crate::registers::HUB.read32((arg0 as u64) << 32, crate::registers::hub::ID)");
 }
 
 #[test]
 fn table_loads_are_big_endian_reads_and_other_globals_stay_addresses() {
     let (t, left) = run("", "*(0x81070000 as ::core::ffi::c_uint as *mut uint) = *((0x81048010 as ::core::ffi::c_uint).wrapping_add(a1) as *mut uint); *(0x81048004 as ::core::ffi::c_uint as *mut ::core::ffi::c_short) as ::core::ffi::c_int");
-    has(&t, "*(0x81070000usize as *mut u32) = recomp_rt::be_read32( 0x81048010u32.wrapping_add(a1) as usize, );");
+    has(&t, "*(0x81070000usize as *mut u32) = recomp_rt::be_read32( 0x81048010u32.wrapping_add(arg1) as usize, );");
     has(&t, "recomp_rt::be_read16(0x81048004) as i16 as i32");
     assert!(left.iter().any(|l| l.contains("global 0x81070000")), "{left:?}");
 }
@@ -134,7 +134,7 @@ fn constant_and_unnamed_calls_take_their_names() {
         "fn_81000100(a1); FUN_81000200(); ::core::mem::transmute::<::libc::intptr_t, unsafe extern \"C\" fn()>(0xbfc00100 as ::core::ffi::c_uint as ::libc::intptr_t)(); 0",
     );
     has(&t, "fn printf(a: u32);");
-    has(&t, "printf(a1);");
+    has(&t, "printf(arg1);");
     has(&t, "fn fn_81000200();");
     has(&t, "reset();");
     has(&t, "fn reset();");
@@ -144,7 +144,7 @@ fn constant_and_unnamed_calls_take_their_names() {
 #[test]
 fn privileged_calls_and_cp0_statics_go_to_the_runtime_and_lose_their_externs() {
     let (t, _) = run("static mut Status: ::core::ffi::c_ulonglong; fn setCopReg(a: uint, b: uint, c: uint);", "setCopReg(0 as uint, 12 as uint, a1); Status = (Status as uint | 1 as uint) as ::core::ffi::c_ulonglong; 0");
-    has(&t, "recomp_rt::mtc0::<12>(a1);");
+    has(&t, "recomp_rt::mtc0::<12>(arg1);");
     has(&t, "recomp_rt::mtc0::<12>(");
     has(&t, "recomp_rt::mfc0::<12>()");
     assert!(!t.contains("static") && !t.contains("setCopReg"), "{t}");
@@ -153,8 +153,8 @@ fn privileged_calls_and_cp0_statics_go_to_the_runtime_and_lose_their_externs() {
 #[test]
 fn negated_tests_and_leading_breaks_read_forward() {
     let (t, _) = run("", "let mut i: uint = 0; loop { if !(i < a1) { break; } i = i.wrapping_add(1 as uint); } loop { i = i.wrapping_add(1 as uint); if !(i != a1) { break; } } 0");
-    has(&t, "while i < a1 { i = i.wrapping_add(1); }");
-    has(&t, "if i == a1 { break; }");
+    has(&t, "while i < arg1 { i = i.wrapping_add(1); }");
+    has(&t, "if i == arg1 { break; }");
 }
 
 #[test]
@@ -168,4 +168,16 @@ fn a_variadic_routine_keeps_the_feature_it_needs() {
 fn unknown_keys_and_formats_are_errors() {
     assert!(Rules::parse("format = 2").is_err());
     assert!(Rules::parse("format = 1\n[imag]\npointer_bits = 32").is_err());
+}
+
+#[test]
+fn parameters_named_for_registers_get_plain_names_and_other_locals_keep_theirs() {
+    let unit = format!(
+        "{HEAD}extern \"C\" {{ fn printf(a0: uint); }}\n#[no_mangle]\npub unsafe extern \"C\" fn f(mut a0: uint, param_2: uint) -> uint {{\n    let mut in_v1: uint = 0;\n    a0 = a0.wrapping_add(param_2);\n    printf(a0);\n    return a0.wrapping_add(in_v1);\n}}\n"
+    );
+    let text = rewrite(&unit, &Rules::parse(RULES).unwrap(), 0x8100_0000).unwrap().text;
+    for want in ["mut arg0: u32", "arg1: u32", "printf(arg0)", "in_v1"] {
+        assert!(text.contains(want), "missing {want}\n{text}");
+    }
+    assert!(!text.contains("a0") && !text.contains("param_2"), "{text}");
 }

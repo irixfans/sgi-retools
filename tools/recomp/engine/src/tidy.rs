@@ -195,3 +195,42 @@ pub fn function(f: &mut syn::ItemFn, env: &Env) {
         pass.unsuffix(tail, result);
     }
 }
+
+/// `a0` and `param_1` name where an argument arrived, not what it is.
+fn plain(name: &str) -> Option<String> {
+    let number = match name.strip_prefix("param_") {
+        Some(n) => n.parse::<u32>().ok()?.checked_sub(1)?,
+        None => name.strip_prefix('a')?.parse().ok()?,
+    };
+    Some(format!("arg{number}"))
+}
+
+struct Renames(std::collections::HashMap<String, String>);
+
+impl syn::visit_mut::VisitMut for Renames {
+    fn visit_ident_mut(&mut self, ident: &mut proc_macro2::Ident) {
+        if let Some(to) = self.0.get(&ident.to_string()) {
+            *ident = proc_macro2::Ident::new(to, ident.span());
+        }
+    }
+}
+
+fn renames(signature: &syn::Signature) -> Renames {
+    let names = signature.inputs.iter().filter_map(|a| match a {
+        syn::FnArg::Typed(t) => match &*t.pat {
+            syn::Pat::Ident(p) => Some(p.ident.to_string()),
+            _ => None,
+        },
+        syn::FnArg::Receiver(_) => None,
+    });
+    Renames(names.filter_map(|n| plain(&n).map(|to| (n, to))).collect())
+}
+
+/// Rename the routine's parameters wherever its body uses them.
+pub fn parameters(function: &mut syn::ItemFn) {
+    syn::visit_mut::VisitMut::visit_item_fn_mut(&mut renames(&function.sig), function);
+}
+
+pub fn declaration(signature: &mut syn::Signature) {
+    syn::visit_mut::VisitMut::visit_signature_mut(&mut renames(signature), signature);
+}

@@ -119,6 +119,7 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     machine.visit_block_mut(&mut function.block);
     left.extend(std::mem::take(&mut machine.left));
     tidy::function(&mut function, &env);
+    tidy::parameters(&mut function);
     for attributes in rules.attributes.iter().filter(|a| (a.start..a.end).contains(&address)).take(1) {
         for line in &attributes.lines {
             let line = line.replace("{offset:05x}", &format!("{:05x}", address - attributes.offset_from));
@@ -136,6 +137,11 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
                 _ => true,
             });
             block.items = kept.collect();
+            for item in &mut block.items {
+                if let ForeignItem::Fn(f) = item {
+                    tidy::declaration(&mut f.sig);
+                }
+            }
             let mut seen = BTreeSet::new();
             block.items.retain(|f| match f {
                 ForeignItem::Fn(f) => seen.insert(f.sig.ident.to_string()),
