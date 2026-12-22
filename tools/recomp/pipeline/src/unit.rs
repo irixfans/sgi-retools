@@ -176,6 +176,39 @@ fn is_volatile(address: u64, volatile: &[(u64, u64)]) -> bool {
     volatile.iter().any(|&(lo, hi)| lo <= address && address < hi)
 }
 
+/// Ghidra takes a struct without fields for a single byte, and casts, compares and indexes it as one.
+fn without_opaque_structs(types: &str) -> String {
+    let bodies: BTreeSet<&str> = types.lines().filter_map(|l| l.strip_prefix("struct ")?.split_once('{')).map(|(tag, _)| tag.trim()).collect();
+    types
+        .lines()
+        .map(|line| {
+            let opaque = line.strip_prefix("typedef struct ").and_then(|l| l.strip_suffix(';')).and_then(|l| l.split_once(' '));
+            match opaque {
+                Some((tag, name)) if !bodies.contains(tag) && !name.contains(['{', '*', ' ']) => format!("typedef unsigned char {name};\n"),
+                _ => format!("{line}\n"),
+            }
+        })
+        .collect()
+}
+
+/// A typedef for Ghidra's types of 3, 5, 6 or 7 bytes, which C lacks.
+fn odd_width(name: &str) -> Option<String> {
+    let (base, size) = name.split_at(name.len().checked_sub(1)?);
+    let ty = match (base, size) {
+        ("undefined" | "uint", "3") => "unsigned int",
+        ("int", "3") => "int",
+        ("undefined" | "uint", "5" | "6" | "7") => "unsigned long long",
+        ("int", "5" | "6" | "7") => "long long",
+        _ => return None,
+    };
+    Some(format!("typedef {ty} {name};\n"))
+}
+
+/// A global's name as Ghidra's C prints it.
+fn printed(name: &str) -> String {
+    name.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_")
+}
+
 /// What one unit may refer to.
 pub struct Context<'a> {
     /// Every exported function's name and C signature.
@@ -191,13 +224,11 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     let used = identifiers(c);
     let mut out = String::from(PRELUDE);
     if let Some(types) = ctx.types {
-        out.push_str(types);
-        out.push('\n');
-        // Ghidra gives a struct without fields one byte and does pointer arithmetic on it.
-        for line in types.lines() {
-            if let Some(tag) = line.strip_prefix("struct ").and_then(|l| l.strip_suffix(';')).filter(|t| !t.contains(' ')) {
-                out.push_str(&format!("struct {tag} {{ char _opaque; }};\n"));
-            }
+        out.push_str(&without_opaque_structs(types));
+    }
+    for id in &used {
+        if let Some(define) = odd_width(id).filter(|_| !c.contains(&format!("{id} *"))) {
+            out.push_str(&define);
         }
     }
     for id in &used {
@@ -224,9 +255,10 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     };
     let mut declared = BTreeSet::new();
     for g in globals {
-        if used.contains(g.name.as_str()) && !ctx.signatures.contains_key(g.name.as_str()) {
-            define(&g.name, &c_type(&g.ty, g.size), hex(&g.address));
-            declared.insert(g.name.as_str());
+        let printed = printed(&g.name);
+        if let Some(name) = used.get(printed.as_str()).filter(|n| !ctx.signatures.contains_key(*n)) {
+            define(name, &c_type(&g.ty, g.size), hex(&g.address));
+            declared.insert(*name);
         }
     }
     for id in used.iter().filter(|id| !declared.contains(*id)) {
@@ -297,13 +329,32 @@ mod tests {
     }
 
     #[test]
-    fn opaque_structs_get_the_one_byte_body_ghidra_assumes() {
+    fn a_struct_without_fields_becomes_the_byte_ghidra_takes_it_for() {
         let signatures = BTreeMap::new();
-        let types = "struct _C;\ntypedef struct _C C;\nstruct D { int a; };\n";
+        let types = "struct _C;\ntypedef struct _C C;\ntypedef struct D D;\nstruct D { int a; };\n";
         let ctx = Context { signatures: &signatures, volatile: &[], types: Some(types), pointer_bytes: 4 };
         let unit = build(&ctx, "me", "void me(void) {}", &[], &[]);
-        assert!(unit.contains("struct _C { char _opaque; };"));
-        assert!(!unit.contains("struct D { char _opaque; };"));
+        assert!(unit.contains("typedef unsigned char C;"));
+        assert!(unit.contains("typedef struct D D;"));
+    }
+
+    #[test]
+    fn odd_widths_are_declared_unless_something_is_reached_through_them() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 8 };
+        let unit = build(&ctx, "me", "void me(void) { undefined7 a; uint3 b; int5 *p; }", &[], &[]);
+        assert!(unit.contains("typedef unsigned long long undefined7;"));
+        // Seven bytes written through a pointer would become eight.
+        assert!(!unit.contains(" int5;"));
+    }
+
+    #[test]
+    fn a_global_is_found_under_the_name_the_c_prints() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 8 };
+        let globals = [global("PTR_s_x_c0+0x10_c1", "0xc1", "undefined *", 8)];
+        let unit = build(&ctx, "me", "void me(void) { f(PTR_s_x_c0_0x10_c1); }", &globals, &[]);
+        assert!(unit.contains("#define PTR_s_x_c0_0x10_c1 (*(__typeof__(undefined *) *)0xc1UL)"));
     }
 
     #[test]

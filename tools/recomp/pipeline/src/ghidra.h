@@ -6,7 +6,6 @@ typedef unsigned long ulong;
 typedef unsigned long long undefined8, ulonglong, qword;
 typedef long long longlong;
 typedef _Bool bool;
-typedef unsigned int uint3;
 /* From Ghidra's library signatures for routines named after C library ones. */
 typedef __SIZE_TYPE__ size_t;
 typedef char *__gnuc_va_list;
