@@ -75,6 +75,56 @@ fn ends_flow(w: u32) -> bool {
     (w >> 26 == 0 && w & 63 == 8) || w == 0x4200_0018 || w >> 26 == 2 || branch(w, 0).is_some_and(|b| b.1)
 }
 
+/// Whether `w` reads and whether it writes `register`; None where control leaves the straight line.
+fn touches(w: u32, register: u32) -> Option<(bool, bool)> {
+    let (op, rs, rt) = fields(w);
+    let (rd, funct) = ((w >> 11) & 31, w & 63);
+    let (reads, writes) = match op {
+        0 => match funct {
+            8 | 9 => return None,
+            0 | 2 | 3 | 56 | 58 | 59 | 60 | 62 | 63 => ([rt, 0], rd),
+            24..=31 | 48..=54 => ([rs, rt], 0),
+            _ => ([rs, rt], rd),
+        },
+        8..=14 | 24..=27 | 32..=39 | 55 => ([rs, 0], rt),
+        15 => ([0, 0], rt),
+        16 if rs < 2 => ([0, 0], rt),
+        16 => ([rt, 0], 0),
+        40..=47 | 63 => ([rs, rt], 0),
+        _ => return None,
+    };
+    Some((reads.contains(&register), writes == register))
+}
+
+/// Callees some caller reads `v1` from before writing it: they return 64 bits in `v0:v1`.
+pub fn pair_results(image: &Image, routines: &[(u64, u64)]) -> BTreeSet<u64> {
+    const V1: u32 = 3;
+    let mut found = BTreeSet::new();
+    for &(start, size) in routines {
+        for pc in (start..start + size).step_by(4) {
+            let Some(call) = image.word(pc).filter(|w| w >> 26 == 3) else { continue };
+            let mut last = false;
+            for at in (pc + 8..start + size).step_by(4) {
+                let Some(w) = image.word(at) else { break };
+                let Some((reads, writes)) = touches(w, V1) else {
+                    // A branch's delay slot still runs before control leaves.
+                    if std::mem::replace(&mut last, true) || !matches!(w >> 26, 1 | 4..=7 | 20..=23) {
+                        break;
+                    }
+                    continue;
+                };
+                if reads {
+                    found.insert(jump_target(call, pc));
+                }
+                if reads || writes || last {
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
 /// The value the image builds in $gp most often, from `lui $gp` and the shifts and adds that finish it.
 pub fn find_gp(image: &Image) -> Option<u64> {
     let mut seen: BTreeMap<u64, u32> = BTreeMap::new();
@@ -360,6 +410,18 @@ fn string(image: &Image, at: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_caller_reading_v1_after_a_call_means_a_pair() {
+        // jal 0x1000; nop; move a0,v1; jal 0x2000; nop; li v1,1; move a0,v1
+        let words: [u32; 7] = [0x0c00_0400, 0, 0x0060_2021, 0x0c00_0800, 0, 0x2403_0001, 0x0060_2021];
+        let image = Image { spans: vec![(0, words.iter().flat_map(|w| w.to_be_bytes()).collect())] };
+        assert_eq!(pair_results(&image, &[(0, 28)]), BTreeSet::from([0x1000]));
+        // jal 0x1000; nop; bnez v0; sw v1,68(sp)
+        let words: [u32; 4] = [0x0c00_0400, 0, 0x1440_0003, 0xafa3_0044];
+        let image = Image { spans: vec![(0, words.iter().flat_map(|w| w.to_be_bytes()).collect())] };
+        assert_eq!(pair_results(&image, &[(0, 16)]), BTreeSet::from([0x1000]));
+    }
 
     fn asm(at: u64, words: &[(u32, &str, &str)], data: &[(u64, &[u8])], n64: bool, gp: Option<u64>) -> String {
         let mut spans = vec![(at, words.iter().flat_map(|w| w.0.to_be_bytes()).collect())];

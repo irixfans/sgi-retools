@@ -50,6 +50,7 @@ Options (after OBJECT, a path inside the workspace):
                                           "__GLCOcontextRec *"; repeatable. Rules apply in the order
                                           given, calling conventions first
   --return-type GLOB:TYPE                 set the return type of the functions named GLOB
+  --return-pair GLOB                      o32: the functions named GLOB return 64 bits in v0:v1
   --hand-functions FILE                   a JSON list of {"entry": "0x..", "end": "0x..", "name": ".."}
                                           (end exclusive, machine addresses): create each function with
                                           exactly that body before analysis, and after it put back any body
@@ -308,6 +309,7 @@ def parser():
     p.add_argument('--callconv-file', metavar='FILE')
     p.add_argument('--param-type', action='append', default=[], metavar='GLOB:INDEX:TYPE')
     p.add_argument('--return-type', action='append', default=[], metavar='GLOB:TYPE')
+    p.add_argument('--return-pair', action='append', default=[], metavar='GLOB')
     p.add_argument('--hand-functions', metavar='FILE')
     p.add_argument('--pre-script', action='append', default=[], metavar='FILE')
     p.add_argument('--post-script', action='append', default=[], metavar='FILE')
@@ -365,6 +367,7 @@ def retype_rules(args):
         if not (glob and colon and name):
             die('--return-type wants GLOB:TYPE, got %r' % item)
         rules.append('return\t%s\t%s' % (glob, name))
+    rules += ['pair\t%s' % glob for glob in args.return_pair]
     return rules
 
 

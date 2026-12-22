@@ -35,7 +35,7 @@ struct Region {
 }
 
 /// The unpacked image, and each segment's file and load address.
-fn load_image(unpack: &Path, image: &str) -> Result<(Image, Vec<(String, u64)>)> {
+pub(crate) fn load_image(unpack: &Path, image: &str) -> Result<(Image, Vec<(String, u64)>)> {
     let path = unpack.join(format!("{image}.prom.json"));
     let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}; run `ghidra` first", path.display()))?;
     let manifest: Manifest = serde_json::from_str(&text)?;

@@ -8,8 +8,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::asm;
 use crate::config::Image;
 use crate::facts::{Facts, Routine, parse_hex};
+use crate::second::load_image;
 use crate::translate::{header, lost_result};
 
 /// The `--hand-functions` list: each routine's exact body.
@@ -34,10 +36,12 @@ fn declares_something(header: &str) -> bool {
 }
 
 /// The `--types` spec: the chips header, typed data and prototypes.
-pub fn types_spec(facts: &Facts) -> Value {
+pub fn types_spec(facts: &Facts, pairs: &BTreeSet<u64>) -> Value {
     let prototypes: Vec<Value> = facts
         .routines
         .iter()
+        // A prototype is applied after the retype rules and would undo a pair result the binary shows.
+        .filter(|r| !pairs.contains(&r.address))
         .filter_map(|r| r.prototype.as_ref().map(|p| json!({"address": format!("{:#x}", r.address), "prototype": p})))
         .collect();
     json!({
@@ -135,7 +139,6 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     std::fs::copy(paths.images.join(&image.image), input.join(&image.image))
         .with_context(|| format!("cannot copy {}", image.image))?;
     std::fs::write(input.join("boundaries.json"), boundaries(&facts.routines).to_string())?;
-    std::fs::write(input.join("types.json"), types_spec(facts).to_string())?;
     if let Some(types) = &facts.types {
         std::fs::write(input.join("types.h"), types)?;
     }
@@ -152,6 +155,13 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
             "unpack".into(),
         ],
     )?;
+    let pairs = if image.abi == "o32" {
+        let ranges: Vec<(u64, u64)> = facts.routines.iter().map(|r| (r.address, r.size)).collect();
+        asm::pair_results(&load_image(&paths.work.join("unpack"), name)?.0, &ranges)
+    } else {
+        BTreeSet::new()
+    };
+    std::fs::write(input.join("types.json"), types_spec(facts, &pairs).to_string())?;
     let mut args: Vec<String> = vec![
         "--ghidra-export".into(),
         format!("in/{name}"),
@@ -172,17 +182,23 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     }
     // Retyping a result can expose the same loss in what that routine calls, hence more than two passes.
     let value = if image.abi == "n64" { "undefined8" } else { "undefined4" };
-    let mut retyped = BTreeSet::new();
+    let mut applied = BTreeSet::new();
+    args.extend(facts.routines.iter().filter(|r| pairs.contains(&r.address)).flat_map(|r| ["--return-pair".to_string(), r.name.clone()]));
     let (file, export) = loop {
         let shown = re_run(paths, &args)?;
         let file = shown.lines().last().context("ghidra-export named no output file")?.to_string();
         let export: Export = serde_json::from_str(&std::fs::read_to_string(paths.work.join(&file))?)?;
-        let lost: Vec<String> = lost_results(&export).into_iter().filter(|n| retyped.insert(n.clone())).collect();
-        if lost.is_empty() {
+        let mut rules: Vec<[String; 2]> = lost_results(&export).into_iter().map(|n| ["--return-type".into(), format!("{n}:{value}")]).collect();
+        // o32 passes 64 bits as two registers, but Ghidra lets one register be a 64-bit parameter.
+        if image.abi == "o32" {
+            rules.extend(wide_params(&export).into_iter().map(|r| ["--param-type".into(), r]));
+        }
+        rules.retain(|r| applied.insert(r.clone()));
+        if rules.is_empty() {
             break (file, export);
         }
-        println!("decompiling again with a result for: {}", lost.join(", "));
-        args.extend(lost.iter().flat_map(|n| ["--return-type".to_string(), format!("{n}:{value}")]));
+        println!("decompiling again with {} corrected types", rules.len());
+        args.extend(rules.into_iter().flatten());
     };
     let out = paths.work.join("ghidra");
     write(facts, &export, &out)?;
@@ -199,6 +215,24 @@ fn lost_results(export: &Export) -> Vec<String> {
         .filter(|f| f.c.as_deref().and_then(header).is_some_and(|h| lost_result(&h, &f.name, bodies())))
         .map(|f| f.name.clone())
         .collect()
+}
+
+/// `--param-type` rules for every parameter declared 64 bits wide.
+fn wide_params(export: &Export) -> Vec<String> {
+    let mut rules = Vec::new();
+    for f in &export.functions {
+        let Some(head) = f.c.as_deref().and_then(header) else { continue };
+        let Some((_, params)) = head.split_once('(') else { continue };
+        for (i, param) in params.trim_end_matches(')').split(',').enumerate() {
+            let narrow = match param.split_whitespace().collect::<Vec<_>>()[..] {
+                ["ulonglong", name] if !name.starts_with('*') => "uint",
+                ["longlong" | "undefined8", name] if !name.starts_with('*') => "int",
+                _ => continue,
+            };
+            rules.push(format!("{}:{i}:{narrow}", f.name));
+        }
+    }
+    rules
 }
 
 fn write(facts: &Facts, export: &Export, out: &Path) -> Result<()> {
@@ -231,6 +265,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn narrows_arguments_one_register_cannot_pass() {
+        let c = "void f(ulonglong param_1,int param_2,undefined8 *param_3,longlong param_4)\n{\n}\n";
+        let export: Export = serde_json::from_value(json!({"functions": [{"address": "0x0", "name": "f", "c": c}]})).unwrap();
+        assert_eq!(wide_params(&export), ["f:0:uint", "f:3:int"]);
+    }
+
+    #[test]
     fn finds_the_void_routines_someone_reads() {
         let export: Export = serde_json::from_value(json!({"functions": [
             {"address": "0x0", "name": "read", "c": "void read(void)\n{\n}\n"},
@@ -259,10 +300,10 @@ mod tests {
     #[test]
     fn spec_names_the_header_only_when_chips_has_one() {
         let mut facts = Facts { routines: vec![routine(0x1000, "a", Some("int a(void)"))], ..Facts::default() };
-        assert_eq!(types_spec(&facts)["headers"], json!([]));
-        assert_eq!(types_spec(&facts)["prototypes"][0]["prototype"], "int a(void)");
+        assert_eq!(types_spec(&facts, &BTreeSet::new())["headers"], json!([]));
+        assert_eq!(types_spec(&facts, &BTreeSet::new())["prototypes"][0]["prototype"], "int a(void)");
         facts.types = Some("typedef int x;".into());
-        assert_eq!(types_spec(&facts)["headers"], json!(["types.h"]));
+        assert_eq!(types_spec(&facts, &BTreeSet::new())["headers"], json!(["types.h"]));
     }
 
     #[test]

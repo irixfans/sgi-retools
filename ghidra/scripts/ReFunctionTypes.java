@@ -7,6 +7,7 @@
  *   callconv CONVENTION GLOB      set the calling convention of every function named GLOB
  *   param GLOB INDEX TYPE         set the type of parameter INDEX (from 0) of each such function
  *   return GLOB TYPE              set the return type of each such function
+ *   pair GLOB                     MIPS o32: each such function returns 64 bits in v0:v1
  *
  * GLOB is a function name with * as the wildcard, or @0xADDR for one function. CONVENTION is a
  * convention of the program's compiler spec, with or without its leading underscores and in either
@@ -34,9 +35,11 @@ import java.util.regex.Pattern;
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DataTypeManager;
+import ghidra.program.model.data.UnsignedLongLongDataType;
 import ghidra.program.model.lang.PrototypeModel;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Parameter;
+import ghidra.program.model.listing.VariableStorage;
 import ghidra.program.model.symbol.SourceType;
 import ghidra.util.data.DataTypeParser;
 
@@ -89,7 +92,7 @@ public class ReFunctionTypes extends GhidraScript {
 			rules++;
 			String[] f = line.split("\t");
 			if (!(f[0].equals("callconv") && f.length == 3) && !(f[0].equals("param") && f.length == 4)
-					&& !(f[0].equals("return") && f.length == 3)) {
+					&& !(f[0].equals("return") && f.length == 3) && !(f[0].equals("pair") && f.length == 2)) {
 				failed.add("not a rule: " + line.replace('\t', ' '));
 				continue;
 			}
@@ -114,6 +117,16 @@ public class ReFunctionTypes extends GhidraScript {
 						function.setCallingConvention(name);
 						convention++;
 					}
+				}
+			}
+			else if (f[0].equals("pair")) {
+				// The compiler spec has no register pair for a 64-bit result, so place it by hand.
+				for (Function function : functions) {
+					function.setCustomVariableStorage(true);
+					function.setReturn(UnsignedLongLongDataType.dataType, new VariableStorage(currentProgram,
+						currentProgram.getRegister("v0_lo"), currentProgram.getRegister("v1_lo")),
+						SourceType.USER_DEFINED);
+					returns++;
 				}
 			}
 			else {

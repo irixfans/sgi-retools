@@ -146,6 +146,10 @@ class PlanLanguage(unittest.TestCase):
         _, _, rules = self.prepare_pe('--return-type', '@0x1000:undefined4', '--param-type', 'f:0:int')
         self.assertEqual(rules, 'param\tf\t0\tint\nreturn\t@0x1000\tundefined4\n')
 
+    def test_return_pair_rules(self):
+        _, _, rules = self.prepare_pe('--return-pair', 'shr64')
+        self.assertEqual(rules, 'pair\tshr64\n')
+
     def test_bad_callconv_and_param_type_are_refused(self):
         for args in (['--callconv', 'fastcall'], ['--callconv', ':x'], ['--param-type', 'f:x:T'],
                      ['--param-type', 'f:1:'], ['--param-type', 'f']):
