@@ -13,31 +13,29 @@ use crate::config::Image;
 use crate::facts::parse_hex;
 use crate::unit::{self, Access, Global};
 
-/// The patched transpiler (jamesb/c2rust, branch sgi-volatile).
-const C2RUST_IMAGE: &str = "localhost/c2rust-sgi-volatile";
-
-/// The recipe of the type-check image (tools/recomp/typecheck).
+/// The recipes of the images the stage runs in (tools/recomp/c2rust and tools/recomp/typecheck).
+const C2RUST_FILES: &[(&str, &str)] = &[("Containerfile", include_str!("../../c2rust/Containerfile"))];
 const TYPECHECK_FILES: &[(&str, &str)] = &[
     ("Containerfile", include_str!("../../typecheck/Containerfile")),
     ("sysroot.sh", include_str!("../../typecheck/sysroot.sh")),
     ("typecheck.sh", include_str!("../../typecheck/typecheck.sh")),
 ];
 
-/// The type-check image for this recipe, built if it is not there yet.
-fn typecheck_image(work: &Path) -> Result<String> {
+/// The image for a recipe, tagged by its contents and built if it is not there yet.
+fn image_of(name: &str, files: &[(&str, &str)], work: &Path) -> Result<String> {
     let mut hasher = DefaultHasher::new();
-    TYPECHECK_FILES.hash(&mut hasher);
-    let image = format!("localhost/recomp-typecheck:{:016x}", hasher.finish());
+    files.hash(&mut hasher);
+    let image = format!("localhost/{name}:{:016x}", hasher.finish());
     if Command::new("podman").args(["image", "exists", &image]).status()?.success() {
         return Ok(image);
     }
-    let context = work.join("typecheck-image");
+    let context = work.join(format!("{name}-image"));
     std::fs::create_dir_all(&context)?;
-    for (name, text) in TYPECHECK_FILES {
-        std::fs::write(context.join(name), text)?;
+    for (file, text) in files {
+        std::fs::write(context.join(file), text)?;
     }
     if !Command::new("podman").args(["build", "-q", "-t", &image]).arg(&context).status()?.success() {
-        bail!("building the type-check image failed");
+        bail!("building the {name} image failed");
     }
     Ok(image)
 }
@@ -176,12 +174,12 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     }
     // Without "none", c2rust turns a global's macro into a `const` that reads memory at compile time.
     let script = format!(
-        "ls r_*.c | PATH=/opt/c2rust-sgi:$PATH xargs -P{jobs} -I F sh -c \
+        "ls r_*.c | xargs -P{jobs} -I F sh -c \
          'c2rust transpile --overwrite-existing --translate-const-macros none db/F/compile_commands.json > F.log 2>&1 || true'"
     );
-    in_container(C2RUST_IMAGE, &out, &["sh", "-c", &script])?;
+    in_container(&image_of("recomp-c2rust", C2RUST_FILES, work)?, &out, &["sh", "-c", &script])?;
     let target = if image.abi == "n64" { "mips64-unknown-linux-gnuabi64" } else { "mips-unknown-linux-gnu" };
-    in_container(&typecheck_image(work)?, &out, &["recomp-typecheck", target, &jobs.to_string()])?;
+    in_container(&image_of("recomp-typecheck", TYPECHECK_FILES, work)?, &out, &["recomp-typecheck", target, &jobs.to_string()])?;
 
     let mut causes: BTreeMap<String, usize> = BTreeMap::new();
     let mut rows: Vec<Value> = Vec::new();
