@@ -1,6 +1,6 @@
 //! Stage 2: decompile every chips routine of one image with Ghidra.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::config::Image;
 use crate::facts::{Facts, Routine, parse_hex};
+use crate::translate::{header, lost_result};
 
 /// The `--hand-functions` list: each routine's exact body.
 pub fn boundaries(routines: &[Routine]) -> Value {
@@ -54,6 +55,8 @@ pub struct Export {
 #[derive(Deserialize)]
 pub struct Function {
     pub address: String,
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub complete: bool,
     pub c: Option<String>,
@@ -167,13 +170,35 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
         args.push("--volatile".into());
         args.push(format!("{start}-{end}"));
     }
-    let shown = re_run(paths, &args)?;
-    let file = shown.lines().last().context("ghidra-export named no output file")?;
-    let export: Export = serde_json::from_str(&std::fs::read_to_string(paths.work.join(file))?)?;
+    // Retyping a result can expose the same loss in what that routine calls, hence more than two passes.
+    let value = if image.abi == "n64" { "undefined8" } else { "undefined4" };
+    let mut retyped = BTreeSet::new();
+    let (file, export) = loop {
+        let shown = re_run(paths, &args)?;
+        let file = shown.lines().last().context("ghidra-export named no output file")?.to_string();
+        let export: Export = serde_json::from_str(&std::fs::read_to_string(paths.work.join(&file))?)?;
+        let lost: Vec<String> = lost_results(&export).into_iter().filter(|n| retyped.insert(n.clone())).collect();
+        if lost.is_empty() {
+            break (file, export);
+        }
+        println!("decompiling again with a result for: {}", lost.join(", "));
+        args.extend(lost.iter().flat_map(|n| ["--return-type".to_string(), format!("{n}:{value}")]));
+    };
     let out = paths.work.join("ghidra");
     write(facts, &export, &out)?;
-    std::fs::copy(paths.work.join(file), out.join("decompile.json"))?;
+    std::fs::copy(paths.work.join(&file), out.join("decompile.json"))?;
     Ok(())
+}
+
+/// Routines decompiled as void whose result a caller reads.
+fn lost_results(export: &Export) -> Vec<String> {
+    let bodies = || export.functions.iter().filter_map(|f| f.c.as_deref());
+    export
+        .functions
+        .iter()
+        .filter(|f| f.c.as_deref().and_then(header).is_some_and(|h| lost_result(&h, &f.name, bodies())))
+        .map(|f| f.name.clone())
+        .collect()
 }
 
 fn write(facts: &Facts, export: &Export, out: &Path) -> Result<()> {
@@ -204,6 +229,16 @@ fn write(facts: &Facts, export: &Export, out: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_void_routines_someone_reads() {
+        let export: Export = serde_json::from_value(json!({"functions": [
+            {"address": "0x0", "name": "read", "c": "void read(void)\n{\n}\n"},
+            {"address": "0x4", "name": "quiet", "c": "void quiet(void)\n{\n  v = read();\n  quiet();\n}\n"},
+        ]}))
+        .unwrap();
+        assert_eq!(lost_results(&export), ["read"]);
+    }
 
     fn routine(address: u64, name: &str, prototype: Option<&str>) -> Routine {
         Routine { address, size: 0x10, name: name.into(), prototype: prototype.map(str::to_owned) }

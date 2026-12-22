@@ -24,8 +24,8 @@ public class ReFunctionTypesCheck extends GhidraScript {
 		currentProgram.getDataTypeManager().addDataType(new StructureDataType("Ctx", 8), null);
 		runScript("ReFunctionTypes.java", new String[] { args[0] });
 		try (PrintWriter out = new PrintWriter(args[1])) {
-			out.printf("alpha_one\t%s\t%s%n", f.getCallingConventionName(),
-				f.getParameter(0).getDataType().getName());
+			out.printf("alpha_one\t%s\t%s\t%s%n", f.getCallingConventionName(),
+				f.getParameter(0).getDataType().getName(), f.getReturnType().getName());
 		}
 	}
 }

@@ -160,8 +160,8 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
         .iter()
         .zip(&headers)
         .map(|(f, h)| {
-            // The decompiler can call a passed-through result void; its callers still need the old type.
-            let lost = |h: &&str| h.starts_with("void ") && export.functions.iter().any(|c| c.c.as_deref().is_some_and(|c| reads_result(c, &f.name)));
+            // A routine still void though someone reads it keeps the old type, so its callers compile.
+            let lost = |h: &&str| lost_result(h, &f.name, export.functions.iter().filter_map(|f| f.c.as_deref()));
             (f.name.as_str(), h.as_deref().filter(|h| !lost(h)).unwrap_or(&f.signature))
         })
         .collect();
@@ -220,6 +220,11 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     Ok(())
 }
 
+/// Whether the routine defined by `header` is void although one of `bodies` reads its result.
+pub(crate) fn lost_result<'a>(header: &str, name: &str, mut bodies: impl Iterator<Item = &'a str>) -> bool {
+    header.starts_with("void ") && bodies.any(|c| reads_result(c, name))
+}
+
 /// Whether any call of `name` in the body is more than a statement of its own.
 fn reads_result(c: &str, name: &str) -> bool {
     let Some(code) = uncommented(c) else { return false };
@@ -245,7 +250,7 @@ fn uncommented(c: &str) -> Option<String> {
 }
 
 /// The prototype a decompiled routine is defined with.
-fn header(c: &str) -> Option<String> {
+pub(crate) fn header(c: &str) -> Option<String> {
     let code = uncommented(c)?;
     let (head, _) = code.split_once('{')?;
     Some(head.split_whitespace().collect::<Vec<_>>().join(" "))

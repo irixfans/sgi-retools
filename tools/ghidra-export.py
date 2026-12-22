@@ -49,6 +49,7 @@ Options (after OBJECT, a path inside the workspace):
                                           named GLOB, TYPE a type already in the program such as
                                           "__GLCOcontextRec *"; repeatable. Rules apply in the order
                                           given, calling conventions first
+  --return-type GLOB:TYPE                 set the return type of the functions named GLOB
   --hand-functions FILE                   a JSON list of {"entry": "0x..", "end": "0x..", "name": ".."}
                                           (end exclusive, machine addresses): create each function with
                                           exactly that body before analysis, and after it put back any body
@@ -306,6 +307,7 @@ def parser():
     p.add_argument('--callconv', action='append', default=[], metavar='CONV:GLOB[,GLOB]')
     p.add_argument('--callconv-file', metavar='FILE')
     p.add_argument('--param-type', action='append', default=[], metavar='GLOB:INDEX:TYPE')
+    p.add_argument('--return-type', action='append', default=[], metavar='GLOB:TYPE')
     p.add_argument('--hand-functions', metavar='FILE')
     p.add_argument('--pre-script', action='append', default=[], metavar='FILE')
     p.add_argument('--post-script', action='append', default=[], metavar='FILE')
@@ -358,6 +360,11 @@ def retype_rules(args):
         if not m:
             die('--param-type wants GLOB:INDEX:TYPE, got %r' % item)
         rules.append('param\t%s\t%s\t%s' % m.groups())
+    for item in args.return_type:
+        glob, colon, name = item.rpartition(':')
+        if not (glob and colon and name):
+            die('--return-type wants GLOB:TYPE, got %r' % item)
+        rules.append('return\t%s\t%s' % (glob, name))
     return rules
 
 

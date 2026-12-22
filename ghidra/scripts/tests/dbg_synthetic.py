@@ -294,18 +294,20 @@ def check_returning(before, after, log):
 
 
 TYPE_RULES = ['callconv\tfastcall\talpha*', 'param\talpha_one\t0\tCtx *', 'param\talpha_one\t3\tint',
-              'param\tnosuch\t0\tint', 'callconv\tnosuchconv\talpha*', 'param\talpha_one\t0\tNoSuchType *']
+              'param\tnosuch\t0\tint', 'callconv\tnosuchconv\talpha*', 'param\talpha_one\t0\tNoSuchType *',
+              'return\talpha_one\tshort']
 
 
 def check_types(out, log):
     """ReFunctionTypes.java applies what it can and reports each rule it cannot."""
     bad = []
-    if open(out).read().rstrip('\n') != 'alpha_one\t__fastcall\tCtx *':
-        bad.append('alpha_one has %r, want __fastcall and a Ctx * parameter' % open(out).read())
+    if open(out).read().rstrip('\n') != 'alpha_one\t__fastcall\tCtx *\tshort':
+        bad.append('alpha_one has %r, want __fastcall, a Ctx * parameter and a short result' % open(out).read())
     text = open(log).read()
     for want in ('FAILED no function matches param nosuch 0 int', 'FAILED no calling convention nosuchconv',
                  'FAILED alpha_one has no parameter 3', 'FAILED type NoSuchType *',
-                 'ReFunctionTypes: 6 rules, 1 calling conventions changed, 1 parameters typed, 4 failed'):
+                 'ReFunctionTypes: 7 rules, 1 calling conventions changed, 1 parameters typed, 1 return types set, '
+                 '4 failed'):
         if want not in text:
             bad.append('no line with: ' + want)
     for b in bad:

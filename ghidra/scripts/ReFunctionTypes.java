@@ -6,6 +6,7 @@
  *
  *   callconv CONVENTION GLOB      set the calling convention of every function named GLOB
  *   param GLOB INDEX TYPE         set the type of parameter INDEX (from 0) of each such function
+ *   return GLOB TYPE              set the return type of each such function
  *
  * GLOB is a function name with * as the wildcard, or @0xADDR for one function. CONVENTION is a
  * convention of the program's compiler spec, with or without its leading underscores and in either
@@ -80,14 +81,15 @@ public class ReFunctionTypes extends GhidraScript {
 		DataTypeParser parser = new DataTypeParser(types, types, null,
 			DataTypeParser.AllowedDataTypes.ALL);
 		List<String> failed = new ArrayList<>();
-		int convention = 0, typed = 0, rules = 0;
+		int convention = 0, typed = 0, returns = 0, rules = 0;
 		for (String line : Files.readAllLines(Paths.get(args[0]))) {
 			if (line.isBlank() || line.startsWith("#")) {
 				continue;
 			}
 			rules++;
 			String[] f = line.split("\t");
-			if (!(f[0].equals("callconv") && f.length == 3) && !(f[0].equals("param") && f.length == 4)) {
+			if (!(f[0].equals("callconv") && f.length == 3) && !(f[0].equals("param") && f.length == 4)
+					&& !(f[0].equals("return") && f.length == 3)) {
 				failed.add("not a rule: " + line.replace('\t', ' '));
 				continue;
 			}
@@ -115,12 +117,20 @@ public class ReFunctionTypes extends GhidraScript {
 				}
 			}
 			else {
+				String spelled = f[f.length - 1];
 				DataType type;
 				try {
-					type = parser.parse(f[3]);
+					type = parser.parse(spelled);
 				}
 				catch (Exception e) {
-					failed.add("type " + f[3] + ": " + e.getMessage());
+					failed.add("type " + spelled + ": " + e.getMessage());
+					continue;
+				}
+				if (f[0].equals("return")) {
+					for (Function function : functions) {
+						function.setReturnType(type, SourceType.USER_DEFINED);
+						returns++;
+					}
 					continue;
 				}
 				int index = Integer.parseInt(f[2]);
@@ -139,6 +149,7 @@ public class ReFunctionTypes extends GhidraScript {
 			println("ReFunctionTypes: FAILED " + message);
 		}
 		println(String.format("ReFunctionTypes: %d rules, %d calling conventions changed, "
-			+ "%d parameters typed, %d failed", rules, convention, typed, failed.size()));
+			+ "%d parameters typed, %d return types set, %d failed", rules, convention, typed, returns,
+			failed.size()));
 	}
 }
