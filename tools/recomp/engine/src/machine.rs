@@ -495,7 +495,10 @@ impl VisitMut for Machine<'_> {
                     Expr::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()).unwrap_or_default(),
                     _ => String::new(),
                 };
+                let register = c.args.first().and_then(register_behind).filter(|n| self.statics.contains_key(n));
                 let volatile = match (name.as_str(), c.args.len()) {
+                    ("read_volatile", 1) if register.is_some() => self.cp0(register.as_deref().unwrap_or_default(), None),
+                    ("write_volatile", 2) if register.is_some() => self.cp0(register.as_deref().unwrap_or_default(), Some(c.args[1].clone())),
                     ("read_volatile", 1) => self.load(&c.args[0]),
                     ("write_volatile", 2) => self.store(&c.args[0].clone(), &c.args[1].clone(), None),
                     _ => None,
@@ -521,6 +524,13 @@ impl VisitMut for Machine<'_> {
             *e = new;
         }
     }
+}
+
+/// The static whose address `addr_of!` or `addr_of_mut!` takes.
+fn register_behind(pointer: &Expr) -> Option<String> {
+    let Expr::Macro(m) = unparen(pointer) else { return None };
+    m.mac.path.segments.last().filter(|s| s.ident == "addr_of" || s.ident == "addr_of_mut")?;
+    Some(m.mac.parse_body::<syn::Ident>().ok()?.to_string())
 }
 
 /// Locals whose one assignment is a constant in the body's own statements, before any other use.

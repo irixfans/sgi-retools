@@ -202,3 +202,11 @@ fn addresses_of_known_data_become_symbols_after_windows_and_tables() {
     has(&t, "0x81070000");
     assert!(out.left.iter().any(|l| l == "global 0x81070000") && !out.left.iter().any(|l| l.contains("81060004")), "{:?}", out.left);
 }
+
+#[test]
+fn volatile_accesses_to_a_cp0_static_go_to_the_runtime_too() {
+    let (t, _) = run("static mut Status: ::core::ffi::c_ulonglong;", "::core::ptr::write_volatile(::core::ptr::addr_of_mut!(Status), a1 as ::core::ffi::c_ulonglong); ::core::ptr::read_volatile::<::core::ffi::c_ulonglong>(::core::ptr::addr_of!(Status)) as ::core::ffi::c_int");
+    has(&t, "recomp_rt::mtc0::<12>(arg1);");
+    has(&t, "recomp_rt::mfc0::<12>()");
+    assert!(!t.contains("Status") && !t.contains("volatile"), "{t}");
+}
