@@ -224,7 +224,8 @@ def plan(manifest, image, program=None, facts=None, job=None):
     first = next(b for b in blocks if b[5] is not None)
     entry = BOOT_ROM if any(lo <= BOOT_ROM < hi for lo, hi in spans) else next(
         (_int(s['entry']) for s in progs[program] if s['entry']), first[1])
-    out = {'program': program, 'language': WIDE if wide else NARROW, 'base': first[1], 'entry': entry,
+    # The 32-bit PROMs are o32; Ghidra's default for their language is o64.
+    out = {'program': program, 'language': WIDE if wide else NARROW, 'cspec': None if wide else 'o32', 'base': first[1], 'entry': entry,
            'blocks': len(blocks), 'size': sum(b[2] for b in blocks), 'rows': len(rows), 'skipped': skipped,
            'programs': sorted(progs), 'primary': None}
     if job:

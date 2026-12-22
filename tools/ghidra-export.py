@@ -487,7 +487,7 @@ def prepare(argv):
         if window and args.load & window:
             die('--load %#x overlaps the window %#x' % (args.load, window))
         flat = {'load': args.load, 'window': window, 'processor': args.processor, 'sn2': args.sn2_prom, 'sgi': sgi}
-        relocatable, language, spec = False, args.processor, None
+        relocatable, language, spec = False, args.processor, sgi['cspec'] if sgi else None
     else:
         for opt in ('load', 'window'):
             if getattr(args, opt) is not None:

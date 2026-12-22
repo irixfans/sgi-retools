@@ -53,6 +53,7 @@ class Plan(unittest.TestCase):
     def test_a_rom_is_one_block_at_the_boot_address_in_the_narrow_language(self):
         out = self.plan()
         self.assertEqual((out['language'], out['base'], out['entry'], out['skipped']), (ghidra_plan.NARROW, 0xbfc00000, 0xbfc00000, 0))
+        self.assertEqual(out['cspec'], 'o32')    # Ghidra's default for this language is o64
         self.assertEqual(self.rows('blocks.tsv'), [['image', '0xbfc00000', '16384', 'rwx', '00-image.bin']])
         with open(os.path.join(self.dir, 'job', 'prom', '00-image.bin'), 'rb') as f, open(self.image, 'rb') as g:
             self.assertEqual(f.read(), g.read())
@@ -129,6 +130,7 @@ class Plan(unittest.TestCase):
             json.dump(doc, f)
         out = ghidra_plan.plan(wide, self.image, job=os.path.join(self.dir, 'job'), facts=self.manifest)
         self.assertEqual((out['language'], out['base'], out['rows']), (ghidra_plan.WIDE, 0xc000000011c00000, 0))
+        self.assertIsNone(out['cspec'])
         self.assertGreater(out['skipped'], 0)
 
 
