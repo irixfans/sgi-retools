@@ -1,0 +1,452 @@
+//! Writes a rules file (RULES.md) and its register constants from stage-1 facts and register descriptions.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use toml::{Table, Value};
+
+/// What the project that consumes the rules decides: its own paths and placement attributes.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    /// The runtime crate, e.g. `recomp_rt`.
+    pub runtime: String,
+    /// The module the generated register constants and windows are built as.
+    pub registers: String,
+}
+
+pub struct Inputs<'a> {
+    pub abi: &'a str,
+    pub platform: &'a str,
+    /// chips `devices/address-map.toml`.
+    pub address_map: &'a str,
+    /// The `defs-flat/1` register description of every unit found.
+    pub units: &'a [String],
+    /// The image's `code.json`.
+    pub code_map: &'a str,
+    pub project: &'a Project,
+}
+
+pub struct Output {
+    pub rules: String,
+    pub registers: String,
+    /// Regions and registers that no rule covers, and why.
+    pub skipped: Vec<String>,
+}
+
+/// Names below this matcher confidence are not used, as in the decompile stage.
+const MIN_CONFIDENCE: u32 = 65;
+
+/// MIPS IV CP0 registers by the names Ghidra gives them.
+const CP0: &[(&str, i64)] = &[
+    ("Index", 0), ("Random", 1), ("EntryLo0", 2), ("EntryLo1", 3), ("Context", 4), ("PageMask", 5), ("Wired", 6), ("BadVAddr", 8),
+    ("Count", 9), ("EntryHi", 10), ("Compare", 11), ("Status", 12), ("Cause", 13), ("EPC", 14), ("PRId", 15), ("Config", 16),
+    ("LLAddr", 17), ("WatchLo", 18), ("WatchHi", 19), ("XContext", 20), ("ErrCtl", 26), ("CacheErr", 27), ("TagLo", 28),
+    ("TagHi", 29), ("ErrorEPC", 30),
+];
+
+/// C and Ghidra integer types.
+const TYPES: &[(&str, &str)] = &[
+    ("undefined", "u8"), ("undefined1", "u8"), ("undefined2", "u16"), ("undefined4", "u32"), ("undefined8", "u64"),
+    ("byte", "u8"), ("ushort", "u16"), ("uint", "u32"), ("ulong", "u32"), ("ulonglong", "u64"), ("longlong", "i64"), ("sbyte", "i8"),
+];
+
+/// Ghidra's pseudo-operations; `{0}` is a runtime-crate path prefix, filled in per project.
+const PRIVILEGED: &[(&str, &str)] = &[
+    ("cacheOp", "cache::<{0}>({a1} as usize)"), ("setCopReg", "mtc0::<{1}>({a2} as u32)"), ("SYNC", "sync()"),
+    ("TLB_write_indexed_entry", "tlbwi()"), ("TLB_write_random_entry", "tlbwr()"), ("TLB_read_indexed_entry", "tlbr()"),
+    ("TLB_probe_for_matching_entry", "tlbp()"),
+];
+
+#[derive(Deserialize)]
+struct Map {
+    region: Vec<Region>,
+}
+
+#[derive(Deserialize)]
+struct Region {
+    platform: String,
+    name: String,
+    base: u64,
+    length: Option<u64>,
+    unit: String,
+    access_widths: Option<Vec<i64>>,
+}
+
+#[derive(Deserialize)]
+struct Unit {
+    schema: String,
+    rows: Vec<Row>,
+}
+
+#[derive(Deserialize)]
+struct Row {
+    unit: String,
+    kind: String,
+    name: String,
+    offset: Option<u64>,
+    width: Option<i64>,
+    count: Option<u64>,
+    stride: Option<u64>,
+    space: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CodeMap {
+    functions: Vec<Function>,
+    #[serde(default)]
+    data: Vec<Datum>,
+}
+
+#[derive(Deserialize)]
+struct Function {
+    address: Address,
+    name: Option<String>,
+    confidence: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct Datum {
+    address: Address,
+    size: String,
+    #[serde(rename = "type")]
+    ty: String,
+}
+
+#[derive(Deserialize)]
+struct Address {
+    address: String,
+}
+
+/// The registers of one unit that a window can name, in offset order.
+struct Registers {
+    offsets: BTreeMap<u64, (String, Option<(u64, u64)>)>,
+    widths: BTreeSet<i64>,
+}
+
+fn hex(text: &str) -> Result<u64> {
+    let digits = text.strip_prefix("0x").with_context(|| format!("not a hex number: {text}"))?;
+    u64::from_str_radix(digits, 16).with_context(|| format!("not a hex number: {text}"))
+}
+
+fn identifier(name: &str) -> String {
+    let id: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    if id.starts_with(|c: char| c.is_ascii_digit()) { format!("R_{id}") } else { id }
+}
+
+fn registers(units: &[String], skipped: &mut Vec<String>) -> Result<BTreeMap<String, Registers>> {
+    let mut all: BTreeMap<String, Registers> = BTreeMap::new();
+    for text in units {
+        let unit: Unit = serde_json::from_str(text).context("register description")?;
+        if unit.schema != "defs-flat/1" {
+            bail!("register description schema {}, want defs-flat/1", unit.schema);
+        }
+        // rows with a space of their own (PCI configuration, sequencer RAM) are not in the window
+        for row in unit.rows.into_iter().filter(|r| r.kind == "register" && r.space.is_none()) {
+            let Some(offset) = row.offset else { continue };
+            let entry = all.entry(row.unit.clone()).or_insert_with(|| Registers { offsets: BTreeMap::new(), widths: BTreeSet::new() });
+            entry.widths.extend(row.width);
+            let name = identifier(&row.name);
+            if let Some((taken, _)) = entry.offsets.get(&offset) {
+                skipped.push(format!("{}: {name} shares offset {offset:#x} with {taken}", row.unit));
+            } else if entry.offsets.values().any(|(n, _)| *n == name) {
+                skipped.push(format!("{}: a second register named {name}", row.unit));
+            } else {
+                let array = match (row.count, row.stride) {
+                    (Some(count), Some(stride)) if count > 1 => Some((stride, count)),
+                    _ => None,
+                };
+                entry.offsets.insert(offset, (name, array));
+            }
+        }
+    }
+    Ok(all)
+}
+
+fn text(value: impl Into<String>) -> Value {
+    Value::String(value.into())
+}
+
+fn table<const N: usize>(pairs: [(&str, Value); N]) -> Table {
+    pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+}
+
+pub fn generate(inputs: &Inputs) -> Result<Output> {
+    let (bits, wide) = match inputs.abi {
+        "o32" => (32, false),
+        "n64" => (64, true),
+        other => bail!("unknown ABI {other}"),
+    };
+    let Project { runtime, registers: module } = inputs.project;
+    let mut skipped = Vec::new();
+    let units = registers(inputs.units, &mut skipped)?;
+
+    let map: Map = toml::from_str(inputs.address_map).context("address map")?;
+    let mut regions: Vec<Region> = map.region.into_iter().filter(|r| r.platform == inputs.platform && r.unit != "none").collect();
+    regions.sort_by_key(|r| r.base);
+    let mut windows = Vec::new();
+    let mut instances = Vec::new();
+    for region in &regions {
+        let Some(length) = region.length else {
+            skipped.push(format!("{} at {:#x}: no extent", region.name, region.base));
+            continue;
+        };
+        if wide {
+            // the Origins' device bases are per node; the map has no formula for them yet
+            skipped.push(format!("{}: 64-bit windows are not generated", region.name));
+        } else if let Some(registers) = units.get(&region.unit) {
+            windows.push((region, length, registers));
+        } else {
+            skipped.push(format!("{}: no registers described for {}", region.name, region.unit));
+        }
+    }
+    let mut window_rules = Vec::new();
+    let mut used: BTreeMap<&str, &Registers> = BTreeMap::new();
+    for (region, length, registers) in &windows {
+        let unit = region.unit.as_str();
+        used.insert(unit, registers);
+        let twins: Vec<u64> = windows.iter().filter(|w| w.0.unit == region.unit).map(|w| w.0.base).collect();
+        let mut ident = identifier(unit);
+        if twins.len() > 1 {
+            write!(ident, "_{}", twins.iter().position(|b| *b == region.base).unwrap_or(0))?;
+        }
+        // KSEG1, where an o32 PROM reaches its devices
+        let base = 0xa000_0000 | region.base;
+        let mut widths = registers.widths.clone();
+        widths.extend(region.access_widths.iter().flatten());
+        let offsets: Table = registers
+            .offsets
+            .iter()
+            .filter(|(offset, _)| **offset < *length)
+            .map(|(offset, (name, array))| {
+                let value = match array {
+                    Some((stride, count)) => Value::Table(table([
+                        ("name", text(name)),
+                        ("stride", text(format!("{stride:#x}"))),
+                        ("count", Value::Integer(*count as i64)),
+                    ])),
+                    None => text(name),
+                };
+                (format!("{offset:#x}"), value)
+            })
+            .collect();
+        window_rules.push(Value::Table(table([
+            ("path", text(format!("{module}::{ident}"))),
+            ("base", text(format!("{base:#x}"))),
+            ("size", text(format!("{length:#x}"))),
+            ("widths", Value::Array(widths.into_iter().map(Value::Integer).collect())),
+            ("registers", text(format!("{module}::{unit}"))),
+            ("offsets", Value::Table(offsets)),
+        ])));
+        instances.push((ident, base));
+    }
+
+    let code: CodeMap = serde_json::from_str(inputs.code_map).context("code map")?;
+    let mut uses: BTreeMap<&str, usize> = BTreeMap::new();
+    code.functions.iter().filter_map(|f| f.name.as_deref()).for_each(|n| *uses.entry(n).or_default() += 1);
+    let mut names = Table::new();
+    for f in &code.functions {
+        if let Some(name) = f.name.as_deref().filter(|n| f.confidence.unwrap_or(0) >= MIN_CONFIDENCE && uses[n] == 1) {
+            names.insert(f.address.address.clone(), text(name));
+        }
+    }
+    // tables of integers: bytes read the same either way, so strings need no rule
+    let mut ranges = Vec::new();
+    for d in code.data.iter().filter(|d| !d.ty.starts_with("char")) {
+        let start = hex(&d.address.address)?;
+        ranges.push((start, start + hex(&d.size)?));
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    let data = merged.iter().map(|(start, end)| {
+        Value::Table(table([
+            ("start", text(format!("{start:#x}"))),
+            ("end", text(format!("{end:#x}"))),
+            ("read", text(format!("{runtime}::be_read{{bits}}"))),
+        ]))
+    });
+
+    let cp0_call = |call: &str| text(format!("{runtime}::{call}"));
+    let cp0 = table([
+        ("read32", cp0_call("mfc0::<{0}>()")),
+        ("write32", cp0_call("mtc0::<{0}>({a1})")),
+        ("read64", cp0_call("dmfc0::<{0}>()")),
+        ("write64", cp0_call("dmtc0::<{0}>({a1})")),
+        ("registers", Value::Table(CP0.iter().map(|(n, r)| (n.to_string(), Value::Integer(*r))).collect())),
+    ]);
+    let masks = [["0x80000000", "0x9fffffff", "0x1fffffff"], ["0xa0000000", "0xbfffffff", "0x1fffffff"]];
+    let wide_masks = [["0xffffffff80000000", "0xffffffff9fffffff", "0x1fffffff"], ["0xffffffffa0000000", "0xffffffffbfffffff", "0x1fffffff"]];
+    let masks = if wide { wide_masks } else { masks };
+    let image = table([
+        ("pointer_bits", Value::Integer(bits)),
+        ("alias_masks", Value::Array(masks.iter().map(|m| Value::Array(m.iter().map(|s| text(*s)).collect())).collect())),
+    ]);
+    let rules = table([
+        ("format", Value::Integer(1)),
+        ("image", Value::Table(image)),
+        ("types", Value::Table(TYPES.iter().map(|(c, r)| (c.to_string(), text(*r))).collect())),
+        ("names", Value::Table(names)),
+        ("window", Value::Array(window_rules)),
+        ("data", Value::Array(data.collect())),
+        ("privileged", Value::Table(PRIVILEGED.iter().map(|(n, call)| (n.to_string(), cp0_call(call))).collect())),
+        ("cp0", Value::Table(cp0)),
+    ]);
+
+    let mut out = String::from("// Generated by sgi-rulesgen; do not edit.\n#![allow(non_snake_case, dead_code)]\n\n");
+    for (ident, base) in &instances {
+        writeln!(out, "pub const {ident}: {runtime}::Window = {runtime}::Window::new({base:#x});")?;
+    }
+    for (unit, registers) in used {
+        writeln!(out, "\npub mod {unit} {{")?;
+        for (offset, (name, array)) in &registers.offsets {
+            match array {
+                Some((stride, _)) => writeln!(out, "    pub const fn {name}(i: u32) -> u32 {{\n        {offset:#x} + i * {stride:#x}\n    }}")?,
+                None => writeln!(out, "    pub const {name}: u32 = {offset:#x};")?,
+            }
+        }
+        out.push_str("}\n");
+    }
+    Ok(Output { rules: toml::to_string(&rules)?, registers: out, skipped })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAP: &str = r#"
+[[region]]
+platform = "ip32"
+name = "second port"
+base = 0x1f398000
+length = 0x8000
+unit = "uart"
+kind = "registers"
+
+[[region]]
+platform = "ip32"
+name = "first port"
+base = 0x1f390000
+length = 0x8000
+unit = "uart"
+kind = "registers"
+
+[[region]]
+platform = "ip32"
+name = "bridge"
+base = 0x14000000
+length = 0x1000
+unit = "bridge-chip"
+kind = "registers"
+access_widths = [32, 64]
+
+[[region]]
+platform = "ip32"
+name = "no extent"
+base = 0x1a001000
+unit = "uart"
+kind = "registers"
+
+[[region]]
+platform = "ip27"
+name = "another machine"
+base = 0x0
+length = 0x10
+unit = "uart"
+kind = "registers"
+"#;
+
+    fn unit(name: &str, rows: &str) -> String {
+        format!(r#"{{"schema":"defs-flat/1","rows":[{rows}]}}"#).replace("UNIT", name)
+    }
+
+    const CODE: &str = r#"{
+"functions": [
+  {"address":{"address":"0x81000000"},"size":"0x10","name":"start","confidence":70},
+  {"address":{"address":"0x81000010"},"size":"0x10","name":"guess","confidence":50},
+  {"address":{"address":"0x81000020"},"size":"0x10","name":"twin","confidence":70},
+  {"address":{"address":"0x81000030"},"size":"0x10","name":"twin","confidence":70}
+],
+"data": [
+  {"address":{"address":"0x81048010"},"size":"0x10","name":"b","type":"unsigned int[4]"},
+  {"address":{"address":"0x81048000"},"size":"0x10","name":"a","type":"unsigned short[8]"},
+  {"address":{"address":"0x81048100"},"size":"0x8","name":"s","type":"char[8]"}
+]}"#;
+
+    fn run() -> Output {
+        let units = [
+            unit("uart", r#"{"unit":"UNIT","kind":"register","name":"data","offset":0,"width":8,"count":1,"stride":1,"space":null},
+                {"unit":"UNIT","kind":"register","name":"alias","offset":0,"width":8,"count":1,"stride":1,"space":null},
+                {"unit":"UNIT","kind":"register","name":"config","offset":4,"width":8,"count":1,"stride":1,"space":"pci"},
+                {"unit":"UNIT","kind":"field","name":"data.bit","hi":0,"lo":0}"#),
+            unit("bridge-chip", r#"{"unit":"UNIT","kind":"register","name":"bank","offset":512,"width":64,"count":8,"stride":8,"space":null}"#),
+        ];
+        let project = Project { runtime: "rt".into(), registers: "regs".into() };
+        generate(&Inputs { abi: "o32", platform: "ip32", address_map: MAP, units: &units, code_map: CODE, project: &project }).unwrap()
+    }
+
+    fn rules() -> toml::Table {
+        run().rules.parse().unwrap()
+    }
+
+    #[test]
+    fn one_window_per_region_with_an_extent_named_by_unit_and_base_order() {
+        let r = rules();
+        let windows = r["window"].as_array().unwrap();
+        let got: Vec<(&str, &str)> = windows.iter().map(|w| (w["path"].as_str().unwrap(), w["base"].as_str().unwrap())).collect();
+        assert_eq!(got, [("regs::BRIDGE_CHIP", "0xb4000000"), ("regs::UART_0", "0xbf390000"), ("regs::UART_1", "0xbf398000")]);
+        assert_eq!(windows[0]["widths"].as_array().unwrap().iter().map(|w| w.as_integer().unwrap()).collect::<Vec<_>>(), [32, 64]);
+        assert_eq!(windows[1]["registers"].as_str(), Some("regs::uart"));
+        assert!(run().skipped.iter().any(|s| s.contains("no extent")), "{:?}", run().skipped);
+    }
+
+    #[test]
+    fn offsets_come_from_register_rows_of_the_window_space() {
+        let r = rules();
+        let uart = r["window"][1]["offsets"].as_table().unwrap();
+        assert_eq!(uart.len(), 1);
+        assert_eq!(uart["0x0"].as_str(), Some("DATA"));
+        let bank = r["window"][0]["offsets"]["0x200"].as_table().unwrap();
+        assert_eq!((bank["name"].as_str(), bank["stride"].as_str(), bank["count"].as_integer()), (Some("BANK"), Some("0x8"), Some(8)));
+        assert!(run().skipped.iter().any(|s| s.contains("ALIAS shares")));
+    }
+
+    #[test]
+    fn the_register_module_defines_every_constant_and_window_once() {
+        let m = run().registers;
+        for line in ["pub const BRIDGE_CHIP: rt::Window = rt::Window::new(0xb4000000);", "pub const UART_1: rt::Window = rt::Window::new(0xbf398000);",
+                     "pub mod uart {", "pub const DATA: u32 = 0x0;", "pub const fn BANK(i: u32) -> u32 {", "0x200 + i * 0x8"] {
+            assert!(m.contains(line), "missing {line}\n{m}");
+        }
+        assert_eq!(m.matches("pub mod uart {").count(), 1);
+    }
+
+    #[test]
+    fn names_are_the_confident_unique_ones_and_data_is_merged_integer_ranges() {
+        let r = rules();
+        let names = r["names"].as_table().unwrap();
+        assert_eq!(names.len(), 1);
+        assert_eq!(names["0x81000000"].as_str(), Some("start"));
+        let data = r["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!((data[0]["start"].as_str(), data[0]["end"].as_str()), (Some("0x81048000"), Some("0x81048020")));
+        assert_eq!(data[0]["read"].as_str(), Some("rt::be_read{bits}"));
+    }
+
+    #[test]
+    fn privileged_calls_and_cp0_statics_go_to_the_runtime() {
+        let r = rules();
+        assert_eq!(r["image"]["pointer_bits"].as_integer(), Some(32));
+        assert_eq!(r["privileged"]["cacheOp"].as_str(), Some("rt::cache::<{0}>({a1} as usize)"));
+        assert_eq!(r["privileged"]["setCopReg"].as_str(), Some("rt::mtc0::<{1}>({a2} as u32)"));
+        assert_eq!(r["cp0"]["read32"].as_str(), Some("rt::mfc0::<{0}>()"));
+        assert_eq!(r["cp0"]["registers"]["Status"].as_integer(), Some(12));
+    }
+}
