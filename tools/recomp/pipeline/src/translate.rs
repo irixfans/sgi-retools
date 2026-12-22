@@ -153,7 +153,18 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     let ghidra = work.join("ghidra");
     let results: Results = serde_json::from_str(&std::fs::read_to_string(ghidra.join("results.json"))?)?;
     let export: Export = serde_json::from_str(&std::fs::read_to_string(ghidra.join("decompile.json")).context("run the ghidra stage first")?)?;
-    let signatures: BTreeMap<&str, &str> = export.functions.iter().map(|f| (f.name.as_str(), f.signature.as_str())).collect();
+    // The decompiled header can differ from the recorded prototype, and callers must match it.
+    let headers: Vec<Option<String>> = export.functions.iter().map(|f| f.c.as_deref().and_then(header)).collect();
+    let signatures: BTreeMap<&str, &str> = export
+        .functions
+        .iter()
+        .zip(&headers)
+        .map(|(f, h)| {
+            // The decompiler can call a passed-through result void; its callers still need the old type.
+            let lost = |h: &&str| h.starts_with("void ") && export.functions.iter().any(|c| c.c.as_deref().is_some_and(|c| reads_result(c, &f.name)));
+            (f.name.as_str(), h.as_deref().filter(|h| !lost(h)).unwrap_or(&f.signature))
+        })
+        .collect();
     let by_address: HashMap<u64, &Function> = export.functions.iter().map(|f| Ok((parse_hex(&f.address)?, f))).collect::<Result<_>>()?;
     let context = unit::Context { signatures: &signatures, volatile, types, pointer_bytes: if image.abi == "n64" { 8 } else { 4 } };
 
@@ -209,6 +220,37 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     Ok(())
 }
 
+/// Whether any call of `name` in the body is more than a statement of its own.
+fn reads_result(c: &str, name: &str) -> bool {
+    let Some(code) = uncommented(c) else { return false };
+    let Some((_, body)) = code.split_once('{') else { return false };
+    let call = format!("{name}(");
+    body.match_indices(&call).any(|(at, _)| {
+        let before = &body[..at];
+        let word = before.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        let before = before.trim_end();
+        !word && !(before.is_empty() || before.ends_with([';', '{', '}', ':']))
+    })
+}
+
+fn uncommented(c: &str) -> Option<String> {
+    let mut rest = c;
+    let mut code = String::new();
+    while let Some((before, comment)) = rest.split_once("/*") {
+        code.push_str(before);
+        rest = comment.split_once("*/")?.1;
+    }
+    code.push_str(rest);
+    Some(code)
+}
+
+/// The prototype a decompiled routine is defined with.
+fn header(c: &str) -> Option<String> {
+    let code = uncommented(c)?;
+    let (head, _) = code.split_once('{')?;
+    Some(head.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 /// Whether c2rust's output holds a definition of `name`.
 fn defines(rs: &str, name: &str) -> bool {
     rs.split("fn ").skip(1).any(|s| {
@@ -220,6 +262,19 @@ fn defines(rs: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callers_declare_what_the_routine_defines() {
+        let c = "\n/* WARNING: (ram,0x81) */\n\nvoid clear(ulonglong param_1,\n           int param_2)\n\n{\n  return;\n}\n";
+        assert_eq!(header(c).as_deref(), Some("void clear(ulonglong param_1, int param_2)"));
+        assert_eq!(header("no body"), None);
+    }
+
+    #[test]
+    fn a_void_result_someone_reads_is_not_void() {
+        let c = "int f(void)\n{\n  a();\n  /* note */\n  b(1);\n  x = c();\n  if ((int)d() == 0) {\n    return e();\n  }\n}\n";
+        assert_eq!(["a", "b", "c", "d", "e"].map(|n| reads_result(c, n)), [false, false, true, true, true]);
+    }
 
     #[test]
     fn equal_causes_read_the_same() {
