@@ -39,6 +39,8 @@ pub struct Image {
     pub routines: HashMap<String, (u64, u64)>,
     pub names: HashMap<u64, String>,
     pub recorded: HashMap<u64, Vec<Recorded>>,
+    /// The $gp the image's code expects.
+    pub gp: u64,
     /// Print both traces of a case that differs.
     pub trace: bool,
 }
@@ -226,6 +228,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         body: address..address + size,
         callees: &image.names,
         signatures: &unit.externs,
+        gp: image.gp,
     };
     let translated = Side {
         abi: image.abi,
@@ -234,6 +237,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         body: rewrite.text,
         callees: &callees,
         signatures: &unit.externs,
+        gp: image.gp,
     };
     let real = image.recorded.get(&address).map_or(&[][..], Vec::as_slice).iter().enumerate().map(|(n, r)| Case {
         args: r.args.iter().map(|a| canonical(Abi::O32, (*a).into())).collect(),
@@ -303,6 +307,7 @@ mod tests {
             routines: HashMap::from([("caller".into(), (AT, 4 * code.len() as u64)), ("helper".into(), (HELPER, 8))]),
             names: HashMap::from([(AT, "caller".into()), (HELPER, "helper".into())]),
             recorded: HashMap::new(),
+            gp: 0,
             trace: false,
         };
         let v = check(&source, AT, &image, extra, 8, &dir).unwrap();
@@ -326,6 +331,7 @@ mod tests {
                 routines: HashMap::from([("caller".into(), (HIGH, 28)), ("helper".into(), (HIGH + 0x1000, 8))]),
                 names: HashMap::from([(HIGH, "caller".into()), (HIGH + 0x1000, "helper".into())]),
                 recorded: HashMap::new(),
+                gp: 0,
                 trace: false,
             };
             let v = check(&source, HIGH, &image, &Extra::default(), 8, &dir).unwrap();
@@ -355,7 +361,7 @@ mod tests {
             let body = format!("((x >> 5) & 0x3f) ^ (x & !0xff00 | 0x1200) ^ x.swap_bytes() ^ (x as i8 as {ty}) ^ x.rotate_right(9)");
             std::fs::write(&source, format!("#[no_mangle]\npub unsafe extern \"C\" fn f(x: {ty}) -> {ty} {{ {body} }}\n")).unwrap();
             let unit = unit::parse(&std::fs::read_to_string(&source).unwrap(), abi).unwrap();
-            let image = Image { abi, segments: Vec::new(), routines: HashMap::new(), names: HashMap::new(), recorded: HashMap::new(), trace: false };
+            let image = Image { abi, segments: Vec::new(), routines: HashMap::new(), names: HashMap::new(), recorded: HashMap::new(), gp: 0, trace: false };
             let rewrite = build(&source, &unit, AT, &image, &Extra::default(), &dir).unwrap();
             for (at, bytes) in rewrite.segments.iter().filter(|s| rewrite.text.contains(&s.0)) {
                 for (i, w) in bytes.chunks_exact(4).enumerate() {

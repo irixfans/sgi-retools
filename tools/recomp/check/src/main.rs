@@ -54,7 +54,8 @@ fn image(code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<Image> {
         routines.insert(name.clone(), (address, hex(&f.size)?));
         names.insert(address, name);
     }
-    Ok(Image { abi, segments, routines, names, recorded: HashMap::new(), trace: false })
+    let gp = if abi == Abi::N64 { emu::global_pointer(&segments) } else { 0 };
+    Ok(Image { abi, segments, routines, names, recorded: HashMap::new(), gp, trace: false })
 }
 
 /// Each loaded routine's address and bytes, a line apiece.

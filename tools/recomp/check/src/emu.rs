@@ -42,6 +42,8 @@ pub struct Side<'a> {
     pub body: Range<u64>,
     pub callees: &'a HashMap<u64, String>,
     pub signatures: &'a HashMap<String, Signature>,
+    /// The image's $gp, which its code loads addresses through; 0 where it sets none.
+    pub gp: u64,
 }
 
 #[derive(Clone)]
@@ -128,6 +130,35 @@ fn physical(address: u64) -> u64 {
 
 fn extend(address: u32) -> u64 {
     address as i32 as i64 as u64
+}
+
+/// The value the image builds in $gp most often, from `lui gp` and the shifts and adds that finish it.
+/// The pipeline's second look reads the image the same way.
+pub fn global_pointer(segments: &[(u64, Vec<u8>)]) -> u64 {
+    let mut seen: BTreeMap<u64, u32> = BTreeMap::new();
+    for (_, bytes) in segments {
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_be_bytes(w.try_into().unwrap())).collect();
+        for (i, &w) in words.iter().enumerate().filter(|(_, w)| *w >> 16 == 0x3c1c) {
+            let signed = |w: u32| i64::from(w as u16 as i16);
+            let mut value = (signed(w) << 16) as u64;
+            let mut used = 0;
+            for &n in &words[i + 1..] {
+                let shift = (n >> 6) & 31;
+                value = match n {
+                    _ if n >> 16 == 0x279c || n >> 16 == 0x679c => value.wrapping_add_signed(signed(n)),
+                    _ if n >> 16 == 0x379c => value | u64::from(n & 0xffff),
+                    _ if n & 0xffff_f83f == 0x001c_e038 => value << shift,
+                    _ if n & 0xffff_f83f == 0x001c_e03c => value << (shift + 32),
+                    _ => break,
+                };
+                used += 1;
+            }
+            if used > 0 {
+                *seen.entry(value).or_default() += 1;
+            }
+        }
+    }
+    seen.into_iter().max_by_key(|s| s.1).map_or(0, |s| s.0)
 }
 
 /// A value a register or memory word may plausibly hold: a flag, a small number, a pointer or noise.
@@ -369,6 +400,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         uc.ctl_set_tlb_type(TlbType::VIRTUAL).map_err(e)?;
         uc.add_tlb_hook(1, 0, |_, address, _| Some(TlbEntry { paddr: physical(address), perms: Prot::ALL })).map_err(e)?;
     }
+    uc.reg_write(R::GP, side.gp).map_err(e)?;
     uc.reg_write(R::SP, extend(STACK_TOP)).map_err(e)?;
     uc.reg_write(R::RA, extend(STOP)).map_err(e)?;
     uc.reg_write(R::CP0_STATUS, 0x3440_00e0).map_err(e)?;
@@ -545,7 +577,7 @@ mod tests {
         let callees = HashMap::from([(extend(0x8100_1000), "helper".to_string())]);
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u32::MAX.into()], result: u32::MAX.into() })]);
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
-        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures };
+        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0 };
         execute(&side, case).unwrap()
     }
 
@@ -629,7 +661,7 @@ mod tests {
         let callees = HashMap::from([(HIGH + 0x1000, "helper".to_string())]);
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u64::MAX], result: u64::MAX })]);
         let body = HIGH..HIGH + 4 * words.len() as u64;
-        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH, body, callees: &callees, signatures: &signatures };
+        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH, body, callees: &callees, signatures: &signatures, gp: 0 };
         execute(&side, &Case { args: vec![a0], seed: 7, recorded: None }).unwrap()
     }
 
@@ -639,6 +671,21 @@ mod tests {
         let t = wide(&[0x67bd_fff0, 0xffbf_0008, 0x0ff0_0400, 0x6484_0001, 0xdfbf_0008, JR_RA, 0x67bd_0010], 0x1234_5678_9abc_def0);
         assert_eq!(t.calls, [("helper".to_string(), vec![Value::Word(0x1234_5678_9abc_def1)])]);
         assert!(matches!(t.end, End::Returned(..)), "{:?}", t.end);
+    }
+
+    #[test]
+    fn the_global_pointer_is_the_one_the_image_builds_and_loads_go_through_it() {
+        // lui gp,0xc000; dsll32 gp,gp,0; lui at,0x1fc0; daddu gp,gp,at; jr ra; lw v0,32(gp); two words of data
+        let words = [0x3c1c_c000u32, 0x001c_e03c, 0x3c01_1fc0, 0x0381_e02d, JR_RA, 0x8f82_0020, 0, 0, 1234];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        // lui gp,0x1fc0; daddiu gp,gp,0x7ff0
+        let built = [(HIGH, [0x3c1c_1fc0u32, 0x679c_7ff0].iter().flat_map(|w| w.to_be_bytes()).collect())];
+        assert_eq!(global_pointer(&built), 0x1fc0_7ff0);
+        let segments = [(HIGH, bytes)];
+        let (callees, signatures) = (HashMap::new(), HashMap::new());
+        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH + 16, body: HIGH..HIGH + 24, callees: &callees, signatures: &signatures, gp: HIGH };
+        let end = execute(&side, &Case { args: Vec::new(), seed: 7, recorded: None }).unwrap().end;
+        assert!(matches!(end, End::Returned(1234, _)), "{end:?}");
     }
 
     #[test]
