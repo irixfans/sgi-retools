@@ -3,6 +3,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake libclang-
 RUN rustup component add rust-src
 COPY --chmod=755 typecheck/sysroot.sh /usr/local/bin/recomp-sysroot
 # core for the ISA the units are built for; the default MIPS32r2 will not link with them
-RUN CARGO_TARGET_MIPS_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Ctarget-cpu=mips2 -Ctarget-feature=+soft-float,+noabicalls -Crelocation-model=static" \
-    CARGO_TARGET_MIPS64_UNKNOWN_LINUX_GNUABI64_RUSTFLAGS="-Ctarget-cpu=mips3 -Ctarget-feature=+soft-float,+noabicalls -Crelocation-model=static" \
+RUN CARGO_TARGET_MIPS_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Ctarget-cpu=mips2 -Ctarget-feature=+soft-float,+noabicalls,-mips32r2,+mips2 -Crelocation-model=static" \
+    CARGO_TARGET_MIPS64_UNKNOWN_LINUX_GNUABI64_RUSTFLAGS="-Ctarget-cpu=mips3 -Ctarget-feature=+soft-float,+noabicalls,-mips64r2,-mips32r2,+mips3 -Crelocation-model=static" \
     recomp-sysroot

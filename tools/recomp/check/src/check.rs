@@ -10,11 +10,12 @@ use object::{Object, ObjectSection, ObjectSymbol};
 use crate::emu::{Abi, Case, End, Recorded, Side, detail, difference, execute, mix, plausible};
 use crate::unit::{self, Unit};
 
-/// The rustc target and ISA of an image's ABI.
-fn target(abi: Abi) -> (&'static str, &'static str) {
+/// The rustc target, CPU and ISA features of an image's ABI. The targets turn release 2 on by their own
+/// features, which no SGI processor has and a CPU choice alone leaves in place.
+fn target(abi: Abi) -> (&'static str, &'static str, &'static str) {
     match abi {
-        Abi::O32 => ("mips-unknown-linux-gnu", "mips2"),
-        Abi::N64 => ("mips64-unknown-linux-gnuabi64", "mips3"),
+        Abi::O32 => ("mips-unknown-linux-gnu", "mips2", "-mips32r2,+mips2"),
+        Abi::N64 => ("mips64-unknown-linux-gnuabi64", "mips3", "-mips64r2,-mips32r2,+mips3"),
     }
 }
 
@@ -75,12 +76,13 @@ impl Extra {
 
 /// rustc for the image's ISA, without the standard library.
 fn rustc(abi: Abi) -> Command {
-    let (triple, cpu) = target(abi);
+    let (triple, cpu, isa) = target(abi);
     let mut command = Command::new("rustc");
     command
         .args(["--sysroot", "/opt/sysroot", "--target", triple, "-Zcrate-attr=no_std", "--edition", "2021", "-A", "warnings"])
-        .args(["-Copt-level=2", "-Crelocation-model=static", "-Ctarget-feature=+soft-float,+noabicalls"])
+        .args(["-Copt-level=2", "-Crelocation-model=static"])
         .arg(format!("-Ctarget-cpu={cpu}"))
+        .arg(format!("-Ctarget-feature=+soft-float,+noabicalls,{isa}"))
         .args(["-Cpanic=abort", "-Ccodegen-units=1"]);
     command
 }
@@ -341,6 +343,31 @@ mod tests {
         let rom = (0xffff_ffff_bfc0_0000, vec![0; 16]);
         let body = "helper(x.wrapping_add(1)).wrapping_add(2)";
         assert_eq!(verdict_among(Some(rom), &code, &[], body, "region", &Extra::default()), Verdict::Pass);
+    }
+
+    #[test]
+    fn rewrites_use_no_instruction_newer_than_the_sgi_processors() {
+        for (abi, ty) in [(Abi::O32, "u32"), (Abi::N64, "u64")] {
+            let dir = std::env::temp_dir().join(format!("sgi-check-isa-{ty}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("r.rs");
+            // field extraction, insertion, byte swaps and sign extension all have release 2 instructions
+            let body = format!("((x >> 5) & 0x3f) ^ (x & !0xff00 | 0x1200) ^ x.swap_bytes() ^ (x as i8 as {ty}) ^ x.rotate_right(9)");
+            std::fs::write(&source, format!("#[no_mangle]\npub unsafe extern \"C\" fn f(x: {ty}) -> {ty} {{ {body} }}\n")).unwrap();
+            let unit = unit::parse(&std::fs::read_to_string(&source).unwrap(), abi).unwrap();
+            let image = Image { abi, segments: Vec::new(), routines: HashMap::new(), names: HashMap::new(), recorded: HashMap::new(), trace: false };
+            let rewrite = build(&source, &unit, AT, &image, &Extra::default(), &dir).unwrap();
+            for (at, bytes) in rewrite.segments.iter().filter(|s| rewrite.text.contains(&s.0)) {
+                for (i, w) in bytes.chunks_exact(4).enumerate() {
+                    let word = u32::from_be_bytes(w.try_into().unwrap());
+                    // SPECIAL2 and SPECIAL3, and the rotates SPECIAL hides behind an operand bit
+                    let rotate = word >> 26 == 0
+                        && (matches!(word & 63, 2 | 0x3a | 0x3e) && word >> 21 & 31 == 1 || matches!(word & 63, 6 | 0x16) && word >> 6 & 31 == 1);
+                    assert!(!matches!(word >> 26, 0x1c | 0x1f) && !rotate, "{abi:?} {:#x}: {word:08x}", at + 4 * i as u64);
+                }
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
