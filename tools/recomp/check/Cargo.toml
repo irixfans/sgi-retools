@@ -12,7 +12,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 syn = { version = "2", features = ["full"] }
 quote = "1"
-unicorn-engine = { git = "https://github.com/jamesbraid/unicorn", rev = "07175118008b8535b5d1c20dd54dbf200b2f9475", default-features = false, features = ["arch_mips"] }
+unicorn-engine = { git = "https://github.com/jamesbraid/unicorn", rev = "fffde517af9400c2ccc51defd656c7e57bddf145", default-features = false, features = ["arch_mips"] }
 
 # its own workspace: the other recomp crates build without cmake
 [workspace]

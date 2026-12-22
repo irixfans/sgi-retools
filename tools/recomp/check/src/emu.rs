@@ -589,9 +589,11 @@ mod tests {
         // addiu sp,-24; sw ra,16(sp); lui at,0x8030; jal helper; lw t0,0(at); lw ra,16(sp); jr ra; addiu sp,24
         let t = run(&[0x27bd_ffe8, 0xafbf_0010, 0x3c01_8030, 0x0c40_0400, 0x8c28_0000, 0x8fbf_0010, JR_RA, 0x27bd_0018], 0);
         assert_eq!(t.calls.len(), 1, "{:?}", t.calls);
+        assert!(matches!(t.end, End::Returned(..)), "{:?}", t.end);
         // and a store: addiu sp,-24; sw ra,16(sp); jal helper; sw a0,28(sp)
         let t = run(&[0x27bd_ffe8, 0xafbf_0010, 0x0c40_0400, 0xafa4_1000, 0x8fbf_0010, JR_RA, 0x27bd_0018], 0);
         assert_eq!(t.calls.len(), 1, "{:?}", t.calls);
+        assert!(matches!(t.end, End::Returned(..)), "{:?}", t.end);
     }
 
     #[test]
