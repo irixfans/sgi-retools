@@ -175,7 +175,7 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     // Without "none", c2rust turns a global's macro into a `const` that reads memory at compile time.
     let script = format!(
         "ls r_*.c | xargs -P{jobs} -I F sh -c \
-         'c2rust transpile --overwrite-existing --translate-const-macros none db/F/compile_commands.json > F.log 2>&1 || true'"
+         'c2rust transpile --overwrite-existing --translate-const-macros none --disable-rustfmt db/F/compile_commands.json > F.log 2>&1 || true'"
     );
     in_container(&image_of("recomp-c2rust", C2RUST_FILES, work)?, &out, &["sh", "-c", &script])?;
     let target = if image.abi == "n64" { "mips64-unknown-linux-gnuabi64" } else { "mips-unknown-linux-gnu" };
