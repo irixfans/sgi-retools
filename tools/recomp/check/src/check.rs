@@ -18,10 +18,11 @@ fn target(abi: Abi) -> (&'static str, &'static str) {
     }
 }
 
-/// Where rewrites and their unknown callees go: the PROM's own 256 MB jump region, so calls link straight
-/// to the original addresses.
-fn region(image: &Image, offset: u64) -> u64 {
-    (image.segments.first().map_or(0, |s| s.0) & !0x0fff_ffff) | offset
+/// Where a routine's rewrite and its unknown callees go: the routine's own 256 MB jump region, so calls
+/// link straight to the original addresses.
+fn region(abi: Abi, routine: u64, offset: u64) -> u64 {
+    let address = routine & !0x0fff_ffff | offset;
+    if abi == Abi::O32 { address & 0xffff_ffff } else { address }
 }
 
 /// Ghidra's names for instructions that C cannot express.
@@ -37,6 +38,8 @@ pub struct Image {
     pub routines: HashMap<String, (u64, u64)>,
     pub names: HashMap<u64, String>,
     pub recorded: HashMap<u64, Vec<Recorded>>,
+    /// Print both traces of a case that differs.
+    pub trace: bool,
 }
 
 #[derive(Debug, PartialEq, serde::Serialize)]
@@ -105,7 +108,7 @@ fn tool(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-fn build(source: &Path, unit: &Unit, image: &Image, extra: &Extra, dir: &Path) -> Result<Rewrite> {
+fn build(source: &Path, unit: &Unit, routine: u64, image: &Image, extra: &Extra, dir: &Path) -> Result<Rewrite> {
     let (object_file, elf_file) = (dir.join("r.o"), dir.join("r.elf"));
     let triple = target(image.abi).0;
     let mut compile = rustc(image.abi);
@@ -136,7 +139,7 @@ fn build(source: &Path, unit: &Unit, image: &Image, extra: &Extra, dir: &Path) -
         let address = match image.routines.get(name) {
             Some(&(address, _)) => address,
             None => {
-                let address = region(image, 0x0e00_0000) + 8 * stubs.len() as u64;
+                let address = canonical(image.abi, region(image.abi, routine, 0x0d00_0000)) + 8 * stubs.len() as u64;
                 stubs.insert(address, name.to_string());
                 address
             }
@@ -149,7 +152,7 @@ fn build(source: &Path, unit: &Unit, image: &Image, extra: &Extra, dir: &Path) -
     let libraries = std::fs::read_dir(format!("/opt/sysroot/lib/rustlib/{triple}/lib"))?.map(|e| Ok(e?.path())).collect::<Result<Vec<_>>>()?;
     tool(Command::new(linker)
         .args(["-flavor", "gnu", "--gc-sections", "--unresolved-symbols=ignore-all", "-e", &unit.name])
-        .arg(format!("-Ttext={:#x}", if image.abi == Abi::O32 { region(image, 0x0f00_0000) & 0xffff_ffff } else { region(image, 0x0f00_0000) }))
+        .arg(format!("-Ttext={:#x}", region(image.abi, routine, 0x0e00_0000)))
         .args(symbols)
         .arg("-o")
         .arg(&elf_file)
@@ -208,7 +211,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
     if !unit.statics.is_empty() {
         return Ok(Verdict::Unchecked("globals declared by name".into()));
     }
-    let rewrite = match build(source, &unit, image, extra, dir) {
+    let rewrite = match build(source, &unit, address, image, extra, dir) {
         Ok(r) => r,
         Err(e) => return Ok(Verdict::Unchecked(format!("does not build: {e}"))),
     };
@@ -244,6 +247,9 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         }
         let b = execute(&translated, &case)?;
         if let Some(cause) = difference(&a, &b, image.abi, unit.signature.result) {
+            if image.trace {
+                eprintln!("args {:x?}\nrewrite entry {:#x} text {:x?}\noriginal {a:#x?}\nrewrite {b:#x?}", case.args, translated.entry, translated.body);
+            }
             let replayed = if case.recorded.is_some() { "recorded" } else { "random" };
             return Ok(Verdict::Differs(cause.into(), format!("{replayed}: {}", detail(&a, &b, cause))));
         }
@@ -280,16 +286,22 @@ mod tests {
 
     /// `data` follows the routine in the image.
     fn verdict_on(code: &[u32], data: &[u8], body: &str, tag: &str, extra: &Extra) -> Verdict {
+        verdict_among(None, code, data, body, tag, extra)
+    }
+
+    /// `first` is a segment the manifest lists ahead of the routine's.
+    fn verdict_among(first: Option<(u64, Vec<u8>)>, code: &[u32], data: &[u8], body: &str, tag: &str, extra: &Extra) -> Verdict {
         let dir = std::env::temp_dir().join(format!("sgi-check-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("r.rs");
         std::fs::write(&source, format!("extern \"C\" {{ fn helper(a0: i32) -> i32; }}\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) -> i32 {{ {body} }}\n")).unwrap();
         let image = Image {
             abi: Abi::O32,
-            segments: vec![(AT, code.iter().flat_map(|w| w.to_be_bytes()).chain(data.iter().copied()).collect())],
+            segments: first.into_iter().chain([(AT, code.iter().flat_map(|w| w.to_be_bytes()).chain(data.iter().copied()).collect())]).collect(),
             routines: HashMap::from([("caller".into(), (AT, 4 * code.len() as u64)), ("helper".into(), (HELPER, 8))]),
             names: HashMap::from([(AT, "caller".into()), (HELPER, "helper".into())]),
             recorded: HashMap::new(),
+            trace: false,
         };
         let v = check(&source, AT, &image, extra, 8, &dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
@@ -312,6 +324,7 @@ mod tests {
                 routines: HashMap::from([("caller".into(), (HIGH, 28)), ("helper".into(), (HIGH + 0x1000, 8))]),
                 names: HashMap::from([(HIGH, "caller".into()), (HIGH + 0x1000, "helper".into())]),
                 recorded: HashMap::new(),
+                trace: false,
             };
             let v = check(&source, HIGH, &image, &Extra::default(), 8, &dir).unwrap();
             std::fs::remove_dir_all(dir).unwrap();
@@ -319,6 +332,15 @@ mod tests {
         };
         assert_eq!(run("helper(x.wrapping_add(1))", "wide"), Verdict::Pass);
         assert!(matches!(run("helper(x.wrapping_add(2))", "wide-wrong"), Verdict::Differs(c, _) if c == "call arguments"));
+    }
+
+    #[test]
+    fn a_rewrite_links_in_the_region_of_its_routine_whatever_the_manifest_lists_first() {
+        let mut code: Vec<u32> = ORIGINAL.to_vec();
+        code.push(0x27bd_0018);
+        let rom = (0xffff_ffff_bfc0_0000, vec![0; 16]);
+        let body = "helper(x.wrapping_add(1)).wrapping_add(2)";
+        assert_eq!(verdict_among(Some(rom), &code, &[], body, "region", &Extra::default()), Verdict::Pass);
     }
 
     #[test]

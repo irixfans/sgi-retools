@@ -14,7 +14,7 @@ use check::{Extra, Image, Verdict, canonical, check};
 use emu::Abi;
 use manifest::hex;
 
-const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --prom FILE.prom.json [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE] [--calls FILE]";
+const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --prom FILE.prom.json [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE] [--calls FILE] [--trace 0xADDR]";
 /// Names below this matcher confidence are not used, as in the decompile stage.
 const MIN_CONFIDENCE: u32 = 65;
 
@@ -54,7 +54,7 @@ fn image(code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<Image> {
         routines.insert(name.clone(), (address, hex(&f.size)?));
         names.insert(address, name);
     }
-    Ok(Image { abi, segments, routines, names, recorded: HashMap::new() })
+    Ok(Image { abi, segments, routines, names, recorded: HashMap::new(), trace: false })
 }
 
 /// Each loaded routine's address and bytes, a line apiece.
@@ -79,6 +79,7 @@ fn watch_list(image: &Image) -> String {
 fn main() -> Result<()> {
     let (mut work, mut code_map, mut segments) = (None, None, Vec::new());
     let (mut runtime, mut registers, mut routines, mut calls) = (None, None, None, None);
+    let mut only = None;
     let (mut cases, mut jobs) = (16, std::thread::available_parallelism()?.get().min(16));
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -91,6 +92,7 @@ fn main() -> Result<()> {
             "--registers" => registers = Some(PathBuf::from(value)),
             "--routines" => routines = Some(PathBuf::from(value)),
             "--calls" => calls = Some(PathBuf::from(value)),
+            "--trace" => only = Some(hex(&value)?),
             "--cases" => cases = value.parse()?,
             "--jobs" => jobs = value.parse()?,
             _ => bail!("{USAGE}"),
@@ -120,6 +122,12 @@ fn main() -> Result<()> {
         }
     }
     units.sort();
+    if let Some(only) = only {
+        let only = canonical(image.abi, only);
+        units.retain(|u| u.0 == only);
+        image.trace = true;
+        jobs = 1;
+    }
     let out = work.join("check");
     std::fs::create_dir_all(&out)?;
     let extra = Extra::build(runtime.as_deref(), registers.as_deref(), image.abi, &out)?;
@@ -144,7 +152,9 @@ fn main() -> Result<()> {
         workers.into_iter().map(|w| w.join().expect("a checker thread panicked")).collect::<Result<Vec<_>>>()
     })?;
     let verdicts: BTreeMap<String, Verdict> = verdicts.into_iter().flatten().collect();
-    std::fs::write(out.join("results.json"), serde_json::to_string_pretty(&verdicts)?)?;
+    // one routine's trace must not replace the results of a whole run
+    let results = if only.is_some() { "trace.json" } else { "results.json" };
+    std::fs::write(out.join(results), serde_json::to_string_pretty(&verdicts)?)?;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for verdict in verdicts.values() {
         *counts.entry(match verdict {
