@@ -113,6 +113,8 @@ struct Datum {
     size: String,
     #[serde(rename = "type")]
     ty: String,
+    name: Option<String>,
+    writable: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -257,7 +259,13 @@ pub fn generate(inputs: &Inputs) -> Result<Output> {
     let mut ranges = Vec::new();
     for d in code.data.iter().filter(|d| !d.ty.starts_with("char")) {
         let start = hex(&d.address.address)?;
-        ranges.push((start, start + hex(&d.size)?));
+        let name = d.name.as_deref().unwrap_or("?");
+        match d.writable {
+            Some(false) => ranges.push((start, start + hex(&d.size)?)),
+            // a written table holds the machine's own byte order once stored to, so no fixed read rule fits it
+            Some(true) => skipped.push(format!("{name}: written at run time, its initial values need a byte order")),
+            None => skipped.push(format!("{name}: may be written through a pointer, so it has no read rule")),
+        }
     }
     ranges.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::new();
@@ -376,9 +384,11 @@ kind = "registers"
   {"address":{"address":"0x81000030"},"size":"0x10","name":"twin","confidence":70}
 ],
 "data": [
-  {"address":{"address":"0x81048010"},"size":"0x10","name":"b","type":"unsigned int[4]"},
-  {"address":{"address":"0x81048000"},"size":"0x10","name":"a","type":"unsigned short[8]"},
-  {"address":{"address":"0x81048100"},"size":"0x8","name":"s","type":"char[8]"}
+  {"address":{"address":"0x81048010"},"size":"0x10","name":"b","type":"unsigned int[4]","writable":false},
+  {"address":{"address":"0x81048000"},"size":"0x10","name":"a","type":"unsigned short[8]","writable":false},
+  {"address":{"address":"0x81048100"},"size":"0x8","name":"s","type":"char[8]","writable":false},
+  {"address":{"address":"0x81048200"},"size":"0x4","name":"counter","type":"unsigned int","writable":true},
+  {"address":{"address":"0x81048300"},"size":"0x4","name":"unsure","type":"unsigned int"}
 ]}"#;
 
     fn run() -> Output {
@@ -445,6 +455,15 @@ kind = "registers"
         assert_eq!(data.len(), 1);
         assert_eq!((data[0]["start"].as_str(), data[0]["end"].as_str()), (Some("0x81048000"), Some("0x81048020")));
         assert_eq!(data[0]["read"].as_str(), Some("rt::be_read{bits}"));
+    }
+
+    #[test]
+    fn only_tables_nothing_writes_are_read_big_endian() {
+        let skipped = run().skipped;
+        for line in ["counter: written at run time", "unsure: may be written"] {
+            assert!(skipped.iter().any(|s| s.contains(line)), "{skipped:?}");
+        }
+        assert_eq!(rules()["data"].as_array().unwrap().len(), 1);
     }
 
     #[test]

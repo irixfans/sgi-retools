@@ -17,6 +17,9 @@ sgi-rulesgen --chips CHIPS@REV --registers CRIME@REV --platform ip32 \
 ```
 
 `DIR` gets `rules.toml` and `registers.rs`. A region or register no rule covers is printed as `skipped:` with its reason.
+Only integer tables chips marks `writable: false` are read big-endian; the others are listed as skipped. For a table that is
+not a string, `false` is evidence rather than proof: a store through `$gp` or a loaded pointer is not seen.
+
 64-bit images get no windows yet: the address map has no formula for the per-node bases.
 
 Test with `tools/recomp/cargo test -p sgi-rulesgen`.
