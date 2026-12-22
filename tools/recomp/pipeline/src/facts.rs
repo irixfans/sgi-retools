@@ -1,0 +1,158 @@
+//! Stage 1 facts, read from chips at the pinned commit.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+/// Names below this matcher confidence are left as `fn_<address>`.
+const MIN_CONFIDENCE: u32 = 65;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Routine {
+    pub address: u64,
+    pub size: u64,
+    /// The chips name when it is confident and unique, else `fn_<address>`.
+    pub name: String,
+    pub prototype: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Datum {
+    pub address: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub name: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Facts {
+    pub routines: Vec<Routine>,
+    pub data: Vec<Datum>,
+    /// The image's C type header, when chips has one.
+    pub types: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CodeMap {
+    functions: Vec<Entry>,
+    #[serde(default)]
+    data: Vec<Datum>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    address: Address,
+    size: String,
+    name: Option<String>,
+    confidence: Option<u32>,
+    prototype: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Address {
+    address: String,
+}
+
+pub fn parse_hex(text: &str) -> Result<u64> {
+    let digits = text.strip_prefix("0x").with_context(|| format!("not a hex number: {text}"))?;
+    u64::from_str_radix(digits, 16).with_context(|| format!("not a hex number: {text}"))
+}
+
+/// Parse a chips `*.code.json` into routines sorted by address. Overlapping routines are a facts error.
+pub fn parse_code_map(text: &str) -> Result<(Vec<Routine>, Vec<Datum>)> {
+    let map: CodeMap = serde_json::from_str(text)?;
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for name in map.functions.iter().filter_map(|f| f.name.as_deref()) {
+        *uses.entry(name).or_default() += 1;
+    }
+    let mut routines = Vec::new();
+    for f in &map.functions {
+        let address = parse_hex(&f.address.address)?;
+        let size = parse_hex(&f.size)?;
+        if size == 0 {
+            continue;
+        }
+        let name = f
+            .name
+            .as_deref()
+            .filter(|n| f.confidence.unwrap_or(0) >= MIN_CONFIDENCE && uses[*n] == 1 && is_identifier(n))
+            .map_or_else(|| format!("fn_{address:x}"), str::to_owned);
+        routines.push(Routine { address, size, name, prototype: f.prototype.clone() });
+    }
+    routines.sort_by_key(|r| r.address);
+    for pair in routines.windows(2) {
+        if pair[0].address + pair[0].size > pair[1].address {
+            bail!("chips routines overlap: {} at {:#x} and {} at {:#x}", pair[0].name, pair[0].address, pair[1].name, pair[1].address);
+        }
+    }
+    Ok((routines, map.data))
+}
+
+fn is_identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A file of the chips repository as it is at `pin`, or None when that commit does not have it.
+fn show(chips: &Path, pin: &str, path: &str) -> Result<Option<String>> {
+    let spec = format!("{pin}:{path}");
+    let out = Command::new("git").arg("-C").arg(chips).args(["show", &spec]).output()?;
+    if out.status.success() {
+        return Ok(Some(String::from_utf8(out.stdout)?));
+    }
+    let known = Command::new("git").arg("-C").arg(chips).args(["cat-file", "-e", &format!("{pin}^{{commit}}")]).status()?;
+    if !known.success() {
+        bail!("{} does not have the pinned commit {pin}; fetch it", chips.display());
+    }
+    Ok(None)
+}
+
+/// The facts of one image: `map` is the chips path without its `.code.json` suffix.
+pub fn load(chips: &Path, pin: &str, map: &str) -> Result<Facts> {
+    let code = show(chips, pin, &format!("{map}.code.json"))?.with_context(|| format!("chips at {pin} has no {map}.code.json"))?;
+    let (routines, data) = parse_code_map(&code)?;
+    Ok(Facts { routines, data, types: show(chips, pin, &format!("{map}.types.h"))? })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(rows: &str) -> String {
+        format!(r#"{{"functions":[{rows}]}}"#)
+    }
+
+    fn row(address: &str, size: &str, extra: &str) -> String {
+        format!(r#"{{"address":{{"address":"{address}","segment":"s"}},"size":"{size}"{extra}}}"#)
+    }
+
+    #[test]
+    fn names_need_confidence_and_must_be_unique() {
+        let text = map(&[
+            row("0x1000", "0x10", r#","name":"good","confidence":65"#),
+            row("0x1010", "0x10", r#","name":"weak","confidence":64"#),
+            row("0x1020", "0x10", r#","name":"twin","confidence":90"#),
+            row("0x1030", "0x10", r#","name":"twin","confidence":90"#),
+        ]
+        .join(","));
+        let (routines, _) = parse_code_map(&text).unwrap();
+        let names: Vec<_> = routines.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["good", "fn_1010", "fn_1020", "fn_1030"]);
+    }
+
+    #[test]
+    fn overlapping_routines_are_refused() {
+        let text = map(&[row("0x1000", "0x20", ""), row("0x1010", "0x10", "")].join(","));
+        assert!(parse_code_map(&text).unwrap_err().to_string().contains("overlap"));
+    }
+
+    #[test]
+    fn sorted_with_prototypes_and_wide_addresses() {
+        let text = map(&[row("0xc00000001fc00100", "0x8", r#","prototype":"int f(int a)""#), row("0xc00000001fc00000", "0x8", "")].join(","));
+        let (routines, _) = parse_code_map(&text).unwrap();
+        assert_eq!(routines[0].address, 0xc000_0000_1fc0_0000);
+        assert_eq!(routines[1].prototype.as_deref(), Some("int f(int a)"));
+    }
+}

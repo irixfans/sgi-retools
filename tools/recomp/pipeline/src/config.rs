@@ -1,0 +1,25 @@
+//! One image's pipeline settings (`tools/recomp/images/*.toml`).
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Image {
+    /// `o32` or `n64`.
+    pub abi: String,
+    /// File name of the PROM image.
+    pub image: String,
+    /// Path of its chips files, without `.code.json` or `.types.h`.
+    pub code_map: String,
+    /// Address ranges (start, exclusive end) where every access must survive decompiling.
+    #[serde(default)]
+    pub volatile: Vec<[String; 2]>,
+}
+
+pub fn load(path: &Path) -> Result<Image> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("{}", path.display()))
+}

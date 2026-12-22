@@ -1,0 +1,40 @@
+//! The generic stages of the PROM decompile-to-Rust pipeline (docs/designs/prom-recomp-pipeline.md).
+
+mod config;
+mod facts;
+mod ghidra;
+mod unit;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+
+const USAGE: &str = "usage: sgi-recomp ghidra --image-config FILE --chips DIR --images DIR --work DIR [--retools DIR] [--cpus N]";
+
+fn main() -> Result<()> {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().context(USAGE)?;
+    let mut options = HashMap::new();
+    while let Some(flag) = args.next() {
+        let value = args.next().with_context(|| format!("{flag} wants a value\n{USAGE}"))?;
+        options.insert(flag, value);
+    }
+    let path = |name: &str| options.get(name).map(PathBuf::from).with_context(|| format!("{name} is required\n{USAGE}"));
+    if command != "ghidra" {
+        bail!("{USAGE}");
+    }
+    let retools = options.get("--retools").map_or_else(|| PathBuf::from("."), PathBuf::from).canonicalize()?;
+    let image = config::load(&path("--image-config")?)?;
+    let pin = std::fs::read_to_string(retools.join("tools/recomp/chips.pin")).context("no tools/recomp/chips.pin; give --retools")?;
+    let facts = facts::load(&path("--chips")?, pin.trim(), &image.code_map)?;
+    let work = path("--work")?;
+    std::fs::create_dir_all(&work)?;
+    let in_git = std::process::Command::new("git").arg("-C").arg(&work).args(["rev-parse", "--is-inside-work-tree"]).output()?;
+    if in_git.status.success() {
+        bail!("--work {} is inside a git work tree; its output holds SGI code", work.display());
+    }
+    let paths = ghidra::Paths { retools, images: path("--images")?, work: work.canonicalize()? };
+    let cpus = options.get("--cpus").map(|c| c.parse()).transpose()?.unwrap_or(8);
+    ghidra::run(&image, &facts, &paths, cpus)
+}

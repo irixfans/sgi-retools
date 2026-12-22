@@ -1,0 +1,226 @@
+//! Stage 2: decompile every chips routine of one image with Ghidra.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::config::Image;
+use crate::facts::{Facts, Routine, parse_hex};
+
+/// The `--hand-functions` list: each routine's exact body.
+pub fn boundaries(routines: &[Routine]) -> Value {
+    routines
+        .iter()
+        .map(|r| json!({"entry": format!("{:#x}", r.address), "end": format!("{:#x}", r.address + r.size), "name": r.name}))
+        .collect()
+}
+
+/// The `--types` spec: the chips header, typed data and prototypes.
+pub fn types_spec(facts: &Facts) -> Value {
+    let prototypes: Vec<Value> = facts
+        .routines
+        .iter()
+        .filter_map(|r| r.prototype.as_ref().map(|p| json!({"address": format!("{:#x}", r.address), "prototype": p})))
+        .collect();
+    json!({
+        "headers": facts.types.as_ref().map(|_| vec!["types.h"]).unwrap_or_default(),
+        "globals": facts.data.iter().map(|d| json!({"address": d.address, "type": d.ty, "name": d.name})).collect::<Vec<_>>(),
+        "prototypes": prototypes,
+    })
+}
+
+#[derive(Deserialize)]
+pub struct Export {
+    pub functions: Vec<Function>,
+}
+
+#[derive(Deserialize)]
+pub struct Function {
+    pub address: String,
+    #[serde(default)]
+    pub complete: bool,
+    pub c: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct Row {
+    pub address: String,
+    pub name: String,
+    pub size: u64,
+    /// `ok`, `failed` or `missing`.
+    pub status: &'static str,
+    pub detail: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Match the export to the chips routines. Returns one row and the C of each routine, in chips order;
+/// functions Ghidra found outside the routine list are returned as addresses.
+pub fn collect<'a>(routines: &[Routine], export: &'a Export) -> Result<(Vec<(Row, Option<&'a str>)>, Vec<u64>)> {
+    let mut found = BTreeMap::new();
+    for f in &export.functions {
+        found.insert(parse_hex(&f.address)?, f);
+    }
+    let rows = routines
+        .iter()
+        .map(|r| {
+            let f = found.remove(&r.address);
+            let c = f.and_then(|f| f.c.as_deref()).filter(|_| f.is_some_and(|f| f.complete));
+            let row = Row {
+                address: format!("{:#x}", r.address),
+                name: r.name.clone(),
+                size: r.size,
+                status: match (f, c) {
+                    (None, _) => "missing",
+                    (Some(_), None) => "failed",
+                    _ => "ok",
+                },
+                detail: f.and_then(|f| f.error.clone()),
+                warnings: f.map(|f| f.warnings.clone()).unwrap_or_default(),
+            };
+            (row, c)
+        })
+        .collect();
+    Ok((rows, found.into_keys().collect()))
+}
+
+pub struct Paths {
+    /// The sgi-retools checkout.
+    pub retools: PathBuf,
+    /// The directory holding the PROM images.
+    pub images: PathBuf,
+    /// Where this image's work goes; holds SGI bytes, so never a git work tree.
+    pub work: PathBuf,
+}
+
+fn re_run(paths: &Paths, args: &[String]) -> Result<String> {
+    let out = Command::new(paths.retools.join("tools/re-run"))
+        .arg("--no-prune-images")
+        .arg("--workspace")
+        .arg(&paths.work)
+        .args(args)
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !out.status.success() {
+        bail!("re-run {} failed: {}", args.join(" "), out.status);
+    }
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<()> {
+    let input = paths.work.join("in");
+    std::fs::create_dir_all(&input)?;
+    std::fs::copy(paths.images.join(&image.image), input.join(&image.image))
+        .with_context(|| format!("cannot copy {}", image.image))?;
+    std::fs::write(input.join("boundaries.json"), boundaries(&facts.routines).to_string())?;
+    std::fs::write(input.join("types.json"), types_spec(facts).to_string())?;
+    if let Some(types) = &facts.types {
+        std::fs::write(input.join("types.h"), types)?;
+    }
+    let name = &image.image;
+    re_run(
+        paths,
+        &[
+            "--".into(),
+            "python3".into(),
+            "/opt/retools/tools/prom/promkit".into(),
+            "unpack".into(),
+            format!("in/{name}"),
+            "--out".into(),
+            "unpack".into(),
+        ],
+    )?;
+    let mut args: Vec<String> = vec![
+        "--ghidra-export".into(),
+        format!("in/{name}"),
+        "--sgi-prom".into(),
+        format!("unpack/{name}.prom.json"),
+        "--hand-functions".into(),
+        "in/boundaries.json".into(),
+        "--types".into(),
+        "in/types.json".into(),
+        "--decompile-all".into(),
+        "--cpus".into(),
+        cpus.to_string(),
+    ];
+    for [start, end] in &image.volatile {
+        args.push("--volatile".into());
+        args.push(format!("{start}-{end}"));
+    }
+    let shown = re_run(paths, &args)?;
+    let file = shown.lines().last().context("ghidra-export named no output file")?;
+    let export: Export = serde_json::from_str(&std::fs::read_to_string(paths.work.join(file))?)?;
+    let out = paths.work.join("ghidra");
+    write(facts, &export, &out)?;
+    std::fs::copy(paths.work.join(file), out.join("decompile.json"))?;
+    Ok(())
+}
+
+fn write(facts: &Facts, export: &Export, out: &Path) -> Result<()> {
+    if out.exists() {
+        std::fs::remove_dir_all(out)?;
+    }
+    std::fs::create_dir_all(out.join("c"))?;
+    let (rows, extra) = collect(&facts.routines, export)?;
+    for (row, c) in &rows {
+        if let Some(c) = c {
+            std::fs::write(out.join(format!("c/{}.c", row.address)), c)?;
+        }
+    }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (row, _) in &rows {
+        *counts.entry(row.status).or_default() += 1;
+    }
+    let report = json!({
+        "counts": counts,
+        "outside_chips": extra.iter().map(|a| format!("{a:#x}")).collect::<Vec<_>>(),
+        "routines": rows.iter().map(|(r, _)| r).collect::<Vec<_>>(),
+    });
+    std::fs::write(out.join("results.json"), serde_json::to_string_pretty(&report)?)?;
+    println!("routines: {counts:?}, {} decompiled outside the chips routines", extra.len());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routine(address: u64, name: &str, prototype: Option<&str>) -> Routine {
+        Routine { address, size: 0x10, name: name.into(), prototype: prototype.map(str::to_owned) }
+    }
+
+    #[test]
+    fn boundaries_end_at_address_plus_size() {
+        assert_eq!(boundaries(&[routine(0xbfc00000, "a", None)])[0]["end"], "0xbfc00010");
+    }
+
+    #[test]
+    fn spec_names_the_header_only_when_chips_has_one() {
+        let mut facts = Facts { routines: vec![routine(0x1000, "a", Some("int a(void)"))], ..Facts::default() };
+        assert_eq!(types_spec(&facts)["headers"], json!([]));
+        assert_eq!(types_spec(&facts)["prototypes"][0]["prototype"], "int a(void)");
+        facts.types = Some("typedef int x;".into());
+        assert_eq!(types_spec(&facts)["headers"], json!(["types.h"]));
+    }
+
+    #[test]
+    fn rows_say_what_ghidra_did_with_each_routine() {
+        let routines = [routine(0x1000, "a", None), routine(0x1010, "b", None), routine(0x1020, "c", None)];
+        let export: Export = serde_json::from_value(json!({"functions": [
+            {"address": "0x1000", "complete": true, "c": "int a(void){}"},
+            {"address": "0x1010", "complete": false, "c": "partial", "error": "timeout"},
+            {"address": "0x2000", "complete": true, "c": "x"},
+        ]}))
+        .unwrap();
+        let (rows, extra) = collect(&routines, &export).unwrap();
+        let status: Vec<_> = rows.iter().map(|(r, c)| (r.status, c.is_some())).collect();
+        assert_eq!(status, [("ok", true), ("failed", false), ("missing", false)]);
+        assert_eq!(extra, [0x2000]);
+    }
+}

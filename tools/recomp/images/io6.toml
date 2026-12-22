@@ -1,0 +1,6 @@
+# IP27 base I/O (IO6) PROM 6.156.
+abi = "n64"
+image = "io6prom-6.156.img"
+code_map = "software/firmware/ip27/generated/io6prom-6.156.img"
+# Uncached xkphys (Hub special, I/O and uncached memory spaces) and the KSEG1 alias.
+volatile = [["0x9000000000000000", "0x9800000000000000"], ["0xffffffffa0000000", "0xffffffffbfc00000"]]

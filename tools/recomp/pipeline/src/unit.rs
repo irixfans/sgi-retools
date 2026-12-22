@@ -1,0 +1,197 @@
+//! Stage 4 input: one compilable C translation unit per routine, built from Ghidra's C and the export.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Deserialize;
+
+const PRELUDE: &str = include_str!("ghidra.h");
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct Global {
+    pub name: String,
+    pub address: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub size: u64,
+}
+
+/// Pseudo-operations Ghidra prints for instructions with no C form, and how to declare them.
+const PSEUDO_OPS: &[(&str, &str)] = &[
+    ("setCopReg", "void setCopReg(int, int, unsigned long long, ...);"),
+    ("getCopReg", "unsigned long long getCopReg(int, int, ...);"),
+    ("halt_baddata", "void halt_baddata(void);"),
+    ("SYNC", "void SYNC(int);"),
+    ("cacheOp", "void cacheOp(int, ...);"),
+    ("trap", "void trap(int);"),
+    ("syscall", "void syscall(int);"),
+    ("TLB_read_indexed_entry", "void TLB_read_indexed_entry(int, ...);"),
+    ("TLB_write_indexed_entry", "void TLB_write_indexed_entry(int, ...);"),
+    ("TLB_write_random_entry", "void TLB_write_random_entry(int, ...);"),
+    ("TLB_probe_for_matching_entry", "void TLB_probe_for_matching_entry(int, ...);"),
+];
+
+/// Identifiers in C text, skipping comments and string and character literals.
+pub fn identifiers(c: &str) -> BTreeSet<&str> {
+    let b = c.as_bytes();
+    let mut out = BTreeSet::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'*') => i = c[i + 2..].find("*/").map_or(b.len(), |n| i + n + 4),
+            b'/' if b.get(i + 1) == Some(&b'/') => i = c[i..].find('\n').map_or(b.len(), |n| i + n),
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            ch if ch.is_ascii_alphanumeric() || ch == b'_' => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if !ch.is_ascii_digit() {
+                    out.insert(&c[start..i]);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+fn sized(bytes: u32, signed: bool) -> Option<&'static str> {
+    Some(match (bytes, signed) {
+        (1, false) => "uchar",
+        (1, true) => "signed char",
+        (2, false) => "ushort",
+        (2, true) => "short",
+        (3 | 4, false) => "uint",
+        (3 | 4, true) => "int",
+        (5..=8, false) => "ulonglong",
+        (5..=8, true) => "longlong",
+        _ => return None,
+    })
+}
+
+/// A `#define` for Ghidra's CONCATab, SUBab, ZEXTab and SEXTab, where a and b are byte counts.
+fn helper(name: &str) -> Option<String> {
+    let (op, digits) = name.split_at(name.find(|c: char| c.is_ascii_digit())?);
+    let mut d = digits.chars().map(|c| c.to_digit(10));
+    let (a, b) = (d.next()??, d.next()??);
+    if d.next().is_some() {
+        return None;
+    }
+    let mask = |bytes: u32| if bytes >= 8 { "0xffffffffffffffffULL".to_owned() } else { format!("{:#x}ULL", (1u64 << (8 * bytes)) - 1) };
+    Some(match op {
+        "CONCAT" => {
+            let out = sized(a + b, false)?;
+            format!("#define {name}(h, l) (({out})((((ulonglong)(h) & {}) << {}) | ((ulonglong)(l) & {})))", mask(a), 8 * b, mask(b))
+        }
+        "SUB" => format!("#define {name}(x, n) (({})(((ulonglong)(x) >> (8 * (n))) & {}))", sized(b, false)?, mask(b)),
+        "ZEXT" => format!("#define {name}(x) (({})({})(x))", sized(b, false)?, sized(a, false)?),
+        "SEXT" => format!("#define {name}(x) (({})({})(x))", sized(b, true)?, sized(a, true)?),
+        _ => return None,
+    })
+}
+
+/// Ghidra's display name of a data type as a C type.
+fn c_type(ty: &str, size: u64) -> String {
+    match ty {
+        "string" | "TerminatedCString" => format!("char[{}]", size.max(1)),
+        "pointer" | "addr" => "void *".into(),
+        _ => ty.replace("pointer", "void *"),
+    }
+}
+
+fn is_volatile(address: u64, volatile: &[(u64, u64)]) -> bool {
+    volatile.iter().any(|&(lo, hi)| lo <= address && address < hi)
+}
+
+/// What one unit may refer to.
+pub struct Context<'a> {
+    /// Every exported function's name and C signature.
+    pub signatures: &'a BTreeMap<&'a str, &'a str>,
+    pub volatile: &'a [(u64, u64)],
+    /// The image's type header from chips.
+    pub types: Option<&'a str>,
+    pub pointer_bytes: u32,
+}
+
+/// The translation unit for the routine `name` whose Ghidra C is `c`.
+pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global]) -> String {
+    let used = identifiers(c);
+    let mut out = String::from(PRELUDE);
+    if let Some(types) = ctx.types {
+        out.push_str(types);
+        out.push('\n');
+    }
+    for id in &used {
+        if let Some(define) = helper(id) {
+            out.push_str(&define);
+            out.push('\n');
+        }
+    }
+    for (op, declaration) in PSEUDO_OPS {
+        if used.contains(op) && !ctx.signatures.contains_key(op) {
+            out.push_str(declaration);
+            out.push('\n');
+        }
+    }
+    let suffix = if ctx.pointer_bytes == 8 { "UL" } else { "U" };
+    for g in globals {
+        if !used.contains(g.name.as_str()) || ctx.signatures.contains_key(g.name.as_str()) {
+            continue;
+        }
+        let address = u64::from_str_radix(g.address.trim_start_matches("0x"), 16).unwrap_or(0);
+        let volatile = if is_volatile(address, ctx.volatile) { "volatile " } else { "" };
+        // A constant address, so the rewrite rules and the checker see every access.
+        out.push_str(&format!("#define {} (*({volatile}__typeof__({}) *){}{suffix})\n", g.name, c_type(&g.ty, g.size), g.address));
+    }
+    for id in &used {
+        if *id != name && let Some(signature) = ctx.signatures.get(id) {
+            out.push_str(signature);
+            out.push_str(";\n");
+        }
+    }
+    out.push_str(c);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn global(name: &str, address: &str, ty: &str, size: u64) -> Global {
+        Global { name: name.into(), address: address.into(), ty: ty.into(), size }
+    }
+
+    #[test]
+    fn identifiers_skip_comments_and_literals() {
+        let ids = identifiers("/* FUN_1 */ f(\"FUN_2 \\\" x\", 'y', 0x10u, a_1); // FUN_3\n");
+        assert_eq!(ids.into_iter().collect::<Vec<_>>(), ["a_1", "f"]);
+    }
+
+    #[test]
+    fn declares_what_the_routine_uses_and_nothing_else() {
+        let signatures = BTreeMap::from([("me", "void me(void)"), ("other", "int other(int a)"), ("unused", "void unused(void)")]);
+        let ctx = Context { signatures: &signatures, volatile: &[(0xa000_0000, 0xbfc0_0000)], types: None, pointer_bytes: 4 };
+        let globals = [global("DAT_bf000000", "0xbf000000", "undefined4", 4), global("s_hi", "0x81000100", "string", 3)];
+        let unit = build(&ctx, "me", "void me(void) { DAT_bf000000 = other(1); f(s_hi); x = CONCAT44(a, b); }", &globals);
+        assert!(unit.contains("#define DAT_bf000000 (*(volatile __typeof__(undefined4) *)0xbf000000U)"));
+        assert!(unit.contains("#define s_hi (*(__typeof__(char[3]) *)0x81000100U)"));
+        assert!(unit.contains("int other(int a);"));
+        assert!(unit.contains("#define CONCAT44(h, l)"));
+        assert!(!unit.contains("unused"));
+        assert!(!unit.contains("void me(void);"));
+    }
+
+    #[test]
+    fn concat_masks_odd_widths() {
+        assert!(helper("CONCAT31").unwrap().contains("& 0xffffffULL) << 8"));
+        assert!(helper("SUB41").unwrap().starts_with("#define SUB41(x, n) ((uchar)"));
+        assert_eq!(helper("CONCAT88"), None);
+        assert_eq!(helper("DAT_81000000"), None);
+    }
+}

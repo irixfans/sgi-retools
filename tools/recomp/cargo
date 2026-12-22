@@ -1,0 +1,10 @@
+#!/bin/sh
+# Run cargo for the recomp crates in a pinned Rust container; nothing is installed on the host.
+#   tools/recomp/cargo test
+set -eu
+here=$(dirname "$(readlink -f "$0")")
+cache=${RECOMP_CACHE:-/scratch/origami/rerecomp/cargo}
+mkdir -p "$cache/home" "$cache/target"
+exec "${RE_ENGINE:-podman}" run --rm --userns=keep-id --security-opt label=disable --memory 16g --memory-swap 16g \
+    -v "$here:/src" -v "$cache:/cache" -w /src -e HOME=/tmp -e CARGO_HOME=/cache/home -e CARGO_TARGET_DIR=/cache/target \
+    docker.io/library/rust:1.95 cargo "$@"

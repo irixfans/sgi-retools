@@ -1,0 +1,6 @@
+# O2 PROM 4.18.
+abi = "o32"
+image = "ip32prom-4.18.image"
+code_map = "software/firmware/ip32/generated/ip32prom-4.18.image"
+# Uncached KSEG1 below the PROM itself: the decompiler must keep every access.
+volatile = [["0xa0000000", "0xbfc00000"]]
