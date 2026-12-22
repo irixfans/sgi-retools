@@ -1,0 +1,171 @@
+use sgi_engine::{Rules, rewrite};
+
+const RULES: &str = r#"
+format = 1
+[image]
+pointer_bits = 32
+alias_masks = [["0xa0000000", "0xbfffffff", "0x1fffffff"], ["0x80000000", "0x9fffffff", "0x1fffffff"]]
+[types]
+uint = "u32"
+undefined4 = "u32"
+[names]
+"0x81000100" = "printf"
+"0xbfc00100" = "reset"
+[[window]]
+path = "crate::registers::CRIME"
+base = "0xb4000000"
+size = "0x1000"
+widths = [32, 64]
+registers = "crate::registers::crime"
+[window.offsets]
+"0x8" = "INTMASK"
+"0x100" = { name = "BANK", stride = "0x8", count = 4 }
+[[window]]
+path = "crate::registers::HUB"
+base = "0xc0000000"
+size = "0x100"
+widths = [32]
+variable_shift = 32
+registers = "crate::registers::hub"
+[window.offsets]
+"0x0" = "ID"
+[[data]]
+start = "0x81048000"
+end = "0x81049000"
+read = "recomp_rt::be_read{bits}"
+[privileged]
+"setCopReg" = "recomp_rt::mtc0::<{1}>({a2} as u32)"
+[cp0]
+read32 = "recomp_rt::mfc0::<{0}>()"
+write32 = "recomp_rt::mtc0::<{0}>({a1})"
+read64 = "recomp_rt::dmfc0::<{0}>()"
+write64 = "recomp_rt::dmtc0::<{0}>({a1})"
+[cp0.registers]
+Status = 12
+"#;
+
+const HEAD: &str = "#![allow(dead_code)]\npub type uint = ::core::ffi::c_uint;\npub type undefined4 = ::core::ffi::c_uint;\n";
+
+fn run(externs: &str, body: &str) -> (String, Vec<String>) {
+    let unit = format!(
+        "{HEAD}extern \"C\" {{ {externs} }}\n#[no_mangle]\npub unsafe extern \"C\" fn f(a0: ::core::ffi::c_int, a1: uint) -> ::core::ffi::c_int {{ {body} }}\n"
+    );
+    let rules = Rules::parse(RULES).unwrap();
+    let out = rewrite(&unit, &rules, 0x8100_0000).unwrap();
+    (out.text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" .", "."), out.left)
+}
+
+fn has(text: &str, wanted: &str) {
+    assert!(text.contains(wanted), "missing {wanted:?} in\n{text}");
+}
+
+#[test]
+fn c_types_and_aliases_become_primitives_and_the_aliases_go() {
+    let (t, _) = run("fn g(a: *mut ::core::ffi::c_char) -> uint;", "let mut x: uint = 0 as uint; x = g(::core::ptr::null_mut::<::core::ffi::c_char>()); x as ::core::ffi::c_int");
+    has(&t, "fn g(a: *mut i8) -> u32;");
+    has(&t, "pub unsafe extern \"C\" fn f(a0: i32, a1: u32) -> i32");
+    has(&t, "let mut x: u32 = 0;");
+    assert!(!t.contains("pub type") && !t.contains("c_uint"), "{t}");
+}
+
+#[test]
+fn literal_casts_lose_the_cast_and_the_suffix_where_the_context_types_them() {
+    let (t, _) = run("", "let mut x: uint = 0; x = a1.wrapping_add(0xdc as uint) & 0xffffff90 as ::core::ffi::c_uint; if a0 == -(1 as ::core::ffi::c_int) { return 40 as ::core::ffi::c_int; } x as uint as ::core::ffi::c_int");
+    has(&t, "x = a1.wrapping_add(0xdc) & 0xffffff90;");
+    has(&t, "if a0 == -1 { return 40; }");
+    has(&t, "x as i32 }");
+}
+
+#[test]
+fn fresh_place_temporaries_are_folded_into_the_store() {
+    let (t, _) = run("", "let mut x: uint = 1; let ref mut fresh0 = *(a0 as *mut uint); *fresh0 = x; 0");
+    has(&t, "*(a0 as *mut u32) = x;");
+    assert!(!t.contains("fresh0"), "{t}");
+}
+
+#[test]
+fn a_string_cast_chain_is_a_c_string() {
+    let (t, _) = run("fn p(a: *mut ::core::ffi::c_char);", "p(b\"hi\\n\\0\" as *const u8 as *const ::core::ffi::c_char as *mut ::core::ffi::c_char); 0");
+    has(&t, "p(c\"hi\\n\".as_ptr() as *mut i8);");
+}
+
+#[test]
+fn device_accesses_go_through_the_window_with_the_same_width_and_order() {
+    let (t, left) = run(
+        "",
+        "let mut v: uint = 0; v = ::core::ptr::read_volatile::<undefined4>((0xb4000008 as ::core::ffi::c_uint as *mut undefined4) as *const undefined4); \
+         *(0x94000008 as ::core::ffi::c_uint as *mut uint) |= 4 as uint; \
+         *((0xb4000100 as ::core::ffi::c_uint).wrapping_add(a1.wrapping_mul(8)) as *mut uint) = v; \
+         *(0xb4000020 as ::core::ffi::c_uint as *mut ::core::ffi::c_int)",
+    );
+    has(&t, "v = crate::registers::CRIME.read32(crate::registers::crime::INTMASK);");
+    has(&t, "crate::registers::CRIME.write32( crate::registers::crime::INTMASK, crate::registers::CRIME.read32(crate::registers::crime::INTMASK) | 4, );");
+    has(&t, "crate::registers::CRIME.write32(crate::registers::crime::BANK(a1), v);");
+    has(&t, "crate::registers::CRIME.read32(0x20) as i32");
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_width_the_window_refuses_is_left_and_reported() {
+    let (t, left) = run("", "*(0xb4000008 as ::core::ffi::c_uint as *mut ::core::ffi::c_uchar) as ::core::ffi::c_int");
+    has(&t, "0xb4000008");
+    assert!(left.iter().any(|l| l.contains("width")), "{left:?}");
+}
+
+#[test]
+fn a_local_holding_a_constant_base_still_names_the_register_and_shifted_terms_pick_the_node() {
+    let (t, _) = run("", "let mut b: uint = 0; b = 0xb4000000 as uint; *(b.wrapping_add(8 as uint) as *mut uint) = a1; *((0xc0000000 as uint as ::core::ffi::c_ulonglong | (a0 as ::core::ffi::c_ulonglong) << 32) as *mut uint) as ::core::ffi::c_int");
+    has(&t, "crate::registers::CRIME.write32(crate::registers::crime::INTMASK, a1);");
+    has(&t, "crate::registers::HUB.read32((a0 as u64) << 32, crate::registers::hub::ID)");
+}
+
+#[test]
+fn table_loads_are_big_endian_reads_and_other_globals_stay_addresses() {
+    let (t, left) = run("", "*(0x81070000 as ::core::ffi::c_uint as *mut uint) = *((0x81048010 as ::core::ffi::c_uint).wrapping_add(a1) as *mut uint); *(0x81048004 as ::core::ffi::c_uint as *mut ::core::ffi::c_short) as ::core::ffi::c_int");
+    has(&t, "*(0x81070000usize as *mut u32) = recomp_rt::be_read32( 0x81048010u32.wrapping_add(a1) as usize, );");
+    has(&t, "recomp_rt::be_read16(0x81048004) as i16 as i32");
+    assert!(left.iter().any(|l| l.contains("global 0x81070000")), "{left:?}");
+}
+
+#[test]
+fn constant_and_unnamed_calls_take_their_names() {
+    let (t, left) = run(
+        "fn fn_81000100(a: uint); fn FUN_81000200();",
+        "fn_81000100(a1); FUN_81000200(); ::core::mem::transmute::<::libc::intptr_t, unsafe extern \"C\" fn()>(0xbfc00100 as ::core::ffi::c_uint as ::libc::intptr_t)(); 0",
+    );
+    has(&t, "fn printf(a: u32);");
+    has(&t, "printf(a1);");
+    has(&t, "fn fn_81000200();");
+    has(&t, "reset();");
+    has(&t, "fn reset();");
+    assert!(left.iter().any(|l| l.contains("fn_81000200")), "{left:?}");
+}
+
+#[test]
+fn privileged_calls_and_cp0_statics_go_to_the_runtime_and_lose_their_externs() {
+    let (t, _) = run("static mut Status: ::core::ffi::c_ulonglong; fn setCopReg(a: uint, b: uint, c: uint);", "setCopReg(0 as uint, 12 as uint, a1); Status = (Status as uint | 1 as uint) as ::core::ffi::c_ulonglong; 0");
+    has(&t, "recomp_rt::mtc0::<12>(a1);");
+    has(&t, "recomp_rt::mtc0::<12>(");
+    has(&t, "recomp_rt::mfc0::<12>()");
+    assert!(!t.contains("static") && !t.contains("setCopReg"), "{t}");
+}
+
+#[test]
+fn negated_tests_and_leading_breaks_read_forward() {
+    let (t, _) = run("", "let mut i: uint = 0; loop { if !(i < a1) { break; } i = i.wrapping_add(1 as uint); } loop { i = i.wrapping_add(1 as uint); if !(i != a1) { break; } } 0");
+    has(&t, "while i < a1 { i = i.wrapping_add(1); }");
+    has(&t, "if i == a1 { break; }");
+}
+
+#[test]
+fn a_variadic_routine_keeps_the_feature_it_needs() {
+    let unit = "#![feature(c_variadic, raw_ref_op)]\n#[no_mangle]\npub unsafe extern \"C\" fn f(mut args: ...) {}\n";
+    let out = rewrite(unit, &Rules::parse(RULES).unwrap(), 0).unwrap();
+    assert!(out.text.contains("c_variadic") && !out.text.contains("raw_ref_op"), "{}", out.text);
+}
+
+#[test]
+fn unknown_keys_and_formats_are_errors() {
+    assert!(Rules::parse("format = 2").is_err());
+    assert!(Rules::parse("format = 1\n[imag]\npointer_bits = 32").is_err());
+}

@@ -1,0 +1,197 @@
+//! Last passes: casts that say nothing, C strings, and tests and loops that read backwards.
+
+use std::ffi::CString;
+
+use proc_macro2::Span;
+use syn::visit_mut::{self, VisitMut};
+use syn::{BinOp, Expr, Lit, LitInt, Stmt, UnOp, parse_quote};
+
+use crate::ty::{Env, Ty, comparison, is_literal, path_name, unparen};
+
+struct Tidy<'a> {
+    env: &'a Env,
+    result: Option<Ty>,
+}
+
+fn int_lit(e: &mut Expr) -> Option<&mut LitInt> {
+    match e {
+        Expr::Lit(syn::ExprLit { lit: Lit::Int(i), .. }) => Some(i),
+        Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => int_lit(&mut u.expr),
+        Expr::Paren(p) => int_lit(&mut p.expr),
+        _ => None,
+    }
+}
+
+impl Tidy<'_> {
+    /// Drop a literal's suffix where `expected` already gives it that type.
+    fn unsuffix(&self, e: &mut Expr, expected: Option<Ty>) {
+        let Some(expected) = expected else { return };
+        if !is_literal(e) || self.env.type_of(unparen(e)) != Some(expected) {
+            return;
+        }
+        if let Some(lit) = int_lit(e) {
+            let text = lit.to_string();
+            let bare = text[..text.len() - lit.suffix().len()].to_string();
+            *lit = LitInt::new(&bare, Span::call_site());
+        }
+    }
+
+    fn c_string(&self, cast: &syn::ExprCast) -> Option<Expr> {
+        let Ty::Ptr(to) = Ty::of(&cast.ty, self.env.pointer_bits) else { return None };
+        if !matches!(*to, Ty::Int { bits: 8, signed: true }) {
+            return None;
+        }
+        let mut e = unparen(&cast.expr);
+        while let Expr::Cast(c) = e {
+            e = unparen(&c.expr);
+        }
+        let Expr::Lit(syn::ExprLit { lit: Lit::ByteStr(bytes), .. }) = e else { return None };
+        let value = bytes.value();
+        let text = CString::new(value.strip_suffix(&[0])?).ok()?;
+        let lit = syn::LitCStr::new(&text, Span::call_site());
+        let pointer: Expr = parse_quote!(#lit.as_ptr());
+        let mutable = matches!(&*cast.ty, syn::Type::Ptr(p) if p.mutability.is_some());
+        let ty = &cast.ty;
+        Some(if mutable { parse_quote!(#pointer as #ty) } else { pointer })
+    }
+
+    /// `n as T` as a literal of type `T`, when it fits.
+    fn literal(&self, cast: &syn::ExprCast) -> Option<Expr> {
+        let Ty::Int { signed, bits } = Ty::of(&cast.ty, self.env.pointer_bits) else { return None };
+        let Expr::Lit(syn::ExprLit { lit: Lit::Int(lit), .. }) = unparen(&cast.expr) else { return None };
+        let value: u128 = lit.base10_parse().ok()?;
+        if value >= 1u128 << (bits - u32::from(signed)) {
+            return None;
+        }
+        let text = lit.to_string();
+        let ty = &cast.ty;
+        let typed = format!("{}{}", &text[..text.len() - lit.suffix().len()], quote::quote!(#ty));
+        let lit = LitInt::new(&typed, Span::call_site());
+        Some(Expr::Lit(syn::ExprLit { attrs: Vec::new(), lit: Lit::Int(lit) }))
+    }
+
+    fn negated(&self, e: &Expr) -> Expr {
+        match unparen(e) {
+            Expr::Unary(u) if matches!(u.op, UnOp::Not(_)) => unparen(&u.expr).clone(),
+            Expr::Binary(b) if comparison(&b.op) => {
+                let mut b = b.clone();
+                b.op = match b.op {
+                    BinOp::Eq(_) => parse_quote!(!=),
+                    BinOp::Ne(_) => parse_quote!(==),
+                    BinOp::Lt(_) => parse_quote!(>=),
+                    BinOp::Le(_) => parse_quote!(>),
+                    BinOp::Gt(_) => parse_quote!(<=),
+                    _ => parse_quote!(<),
+                };
+                Expr::Binary(b)
+            }
+            other => parse_quote!(!(#other)),
+        }
+    }
+}
+
+fn breaks_only(block: &syn::Block) -> bool {
+    matches!(block.stmts.as_slice(), [Stmt::Expr(Expr::Break(b), _)] if b.expr.is_none() && b.label.is_none())
+}
+
+impl VisitMut for Tidy<'_> {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        if let Expr::Cast(c) = e {
+            if let Some(new) = self.c_string(c) {
+                *e = new;
+                return;
+            }
+        }
+        visit_mut::visit_expr_mut(self, e);
+        let new = match e {
+            Expr::Cast(c) => self.literal(c).or_else(|| {
+                let same = !is_literal(&c.expr) && self.env.type_of(&c.expr) == Some(Ty::of(&c.ty, self.env.pointer_bits));
+                same.then(|| (*c.expr).clone())
+            }),
+            Expr::Paren(p) => matches!(&*p.expr, Expr::Lit(_) | Expr::Path(_) | Expr::Paren(_) | Expr::MethodCall(_) | Expr::Call(_))
+                .then(|| (*p.expr).clone()),
+            Expr::Binary(b) => {
+                if matches!(b.op, BinOp::Shl(_) | BinOp::Shr(_) | BinOp::ShlAssign(_) | BinOp::ShrAssign(_)) {
+                    let own = self.env.type_of(unparen(&b.right));
+                    self.unsuffix(&mut b.right, own);
+                } else {
+                    if !is_literal(&b.left) {
+                        let other = self.env.type_of(&b.left);
+                        self.unsuffix(&mut b.right, other);
+                    }
+                    if !is_literal(&b.right) {
+                        let other = self.env.type_of(&b.right);
+                        self.unsuffix(&mut b.left, other);
+                    }
+                }
+                None
+            }
+            Expr::Assign(a) => {
+                let left = self.env.type_of(&a.left);
+                self.unsuffix(&mut a.right, left);
+                None
+            }
+            Expr::MethodCall(m) if m.method.to_string().starts_with("wrapping_") => {
+                let receiver = self.env.type_of(&m.receiver);
+                m.args.iter_mut().for_each(|a| self.unsuffix(a, receiver.clone()));
+                None
+            }
+            Expr::Call(c) => {
+                if let Some((params, _)) = path_name(&c.func).and_then(|n| self.env.functions.get(&n)) {
+                    for (a, p) in c.args.iter_mut().zip(params.clone()) {
+                        self.unsuffix(a, Some(p));
+                    }
+                }
+                None
+            }
+            Expr::Return(r) => {
+                if let Some(value) = &mut r.expr {
+                    self.unsuffix(value, self.result.clone());
+                }
+                None
+            }
+            Expr::If(i) => {
+                if let Expr::Unary(u) = &*i.cond {
+                    if matches!(u.op, UnOp::Not(_)) && matches!(unparen(&u.expr), Expr::Binary(b) if comparison(&b.op)) {
+                        *i.cond = self.negated(&u.expr);
+                    }
+                }
+                None
+            }
+            Expr::Loop(l) => match l.body.stmts.first() {
+                // a loop that opens by testing whether to leave is a `while`
+                Some(Stmt::Expr(Expr::If(i), _)) if i.else_branch.is_none() && breaks_only(&i.then_branch) => {
+                    let condition = self.negated(&i.cond);
+                    let rest = &l.body.stmts[1..];
+                    let label = &l.label;
+                    Some(parse_quote!(#label while #condition { #(#rest)* }))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(new) = new {
+            *e = new;
+        }
+    }
+
+    fn visit_local_mut(&mut self, local: &mut syn::Local) {
+        visit_mut::visit_local_mut(self, local);
+        if let (syn::Pat::Type(t), Some(init)) = (&local.pat, &mut local.init) {
+            let ty = Ty::of(&t.ty, self.env.pointer_bits);
+            self.unsuffix(&mut init.expr, Some(ty));
+        }
+    }
+}
+
+pub fn function(f: &mut syn::ItemFn, env: &Env) {
+    let result = match &f.sig.output {
+        syn::ReturnType::Default => None,
+        syn::ReturnType::Type(_, t) => Some(Ty::of(t, env.pointer_bits)),
+    };
+    let mut pass = Tidy { env, result: result.clone() };
+    pass.visit_block_mut(&mut f.block);
+    if let Some(Stmt::Expr(tail, None)) = f.block.stmts.last_mut() {
+        pass.unsuffix(tail, result);
+    }
+}
