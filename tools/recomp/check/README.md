@@ -13,5 +13,7 @@ For rewritten units, `--runtime` names the `recomp_rt` source and `--registers` 
 
 `DIR` is the pipeline's work directory. Only units that type-checked are run, and verdicts go to `DIR/check/results.json`.
 
-A pass means no difference on the inputs tried, which are random. A routine whose original never returns on them is
+`--calls` replays calls from [the recorder](../record/README.md) before the random ones.
+
+A pass means no difference on the inputs tried. A routine whose original never returns on them is
 reported as unchecked, as is one that needs privileged instructions. So far only 32-bit big-endian images (the O2) work.

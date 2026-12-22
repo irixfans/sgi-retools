@@ -7,7 +7,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use object::{Object, ObjectSection, ObjectSymbol};
 
-use crate::emu::{Case, End, Side, difference, execute, mix, plausible};
+use crate::emu::{Case, End, Recorded, Side, difference, execute, mix, plausible};
 use crate::unit::{self, Unit};
 
 const TARGET: &str = "mips-unknown-linux-gnu";
@@ -25,12 +25,15 @@ pub struct Image {
     /// Routine name to address and size.
     pub routines: HashMap<String, (u32, u32)>,
     pub names: HashMap<u32, String>,
+    pub recorded: HashMap<u32, Vec<Recorded>>,
 }
 
 #[derive(Debug, PartialEq, serde::Serialize)]
 #[serde(tag = "status", content = "cause", rename_all = "lowercase")]
 pub enum Verdict {
     Pass,
+    /// Passed, including on calls recorded from a real boot.
+    PassRecorded,
     Differs(String),
     /// Nothing could be compared.
     Unchecked(String),
@@ -163,7 +166,7 @@ fn case(unit: &Unit, n: u64) -> Case {
             args.push(plausible(r) & mask as u32);
         }
     }
-    Case { args, seed }
+    Case { args, seed, recorded: None }
 }
 
 pub fn check(source: &Path, address: u32, image: &Image, extra: &Extra, cases: u64, dir: &Path) -> Result<Verdict> {
@@ -199,9 +202,13 @@ pub fn check(source: &Path, address: u32, image: &Image, extra: &Extra, cases: u
         callees: &callees,
         signatures: &unit.externs,
     };
-    let (mut compared, mut faults) = (0, 0);
-    for n in 0..cases {
-        let case = case(&unit, n);
+    let real = image.recorded.get(&address).map_or(&[][..], Vec::as_slice).iter().enumerate().map(|(n, r)| Case {
+        args: r.args.to_vec(),
+        seed: mix(0x5347_4921, n as u64),
+        recorded: Some(r.clone()),
+    });
+    let (mut compared, mut replayed, mut faults) = (0, 0, 0);
+    for case in real.chain((0..cases).map(|n| case(&unit, n))) {
         let a = execute(&original, &case)?;
         if !matches!(a.end, End::Returned(..)) {
             faults += matches!(a.end, End::Fault(_)) as u64;
@@ -212,10 +219,12 @@ pub fn check(source: &Path, address: u32, image: &Image, extra: &Extra, cases: u
             return Ok(Verdict::Differs(cause.into()));
         }
         compared += 1;
+        replayed += u64::from(case.recorded.is_some());
     }
     Ok(match compared {
-        0 if faults == cases => Verdict::Unchecked("the original faults on every input".into()),
+        0 if faults >= cases => Verdict::Unchecked("the original faults on every input".into()),
         0 => Verdict::Unchecked("the original never returns within the instruction limit".into()),
+        _ if replayed > 0 => Verdict::PassRecorded,
         _ => Verdict::Pass,
     })
 }
@@ -244,6 +253,7 @@ mod tests {
             segments: vec![(AT, code.iter().flat_map(|w| w.to_be_bytes()).collect())],
             routines: HashMap::from([("caller".into(), (AT, 4 * code.len() as u32)), ("helper".into(), (0x8100_1000, 8))]),
             names: HashMap::from([(AT, "caller".into()), (0x8100_1000, "helper".into())]),
+            recorded: HashMap::new(),
         };
         let v = check(&source, AT, &image, extra, 8, &dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();

@@ -1,7 +1,7 @@
 //! Runs one routine in Unicorn and records what it did that a caller or a device could see.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -41,6 +41,26 @@ pub struct Case {
     pub args: Vec<u32>,
     /// Picks the contents of untouched memory and what callees return.
     pub seed: u64,
+    pub recorded: Option<Recorded>,
+}
+
+/// One input the recorder saw a routine take, after `calls` of its callees had returned.
+#[derive(Clone, serde::Deserialize)]
+pub struct Read {
+    pub calls: usize,
+    pub address: u32,
+    pub size: u8,
+    pub value: u64,
+}
+
+/// A real call, as sgi-record writes it.
+#[derive(Clone, serde::Deserialize)]
+pub struct Recorded {
+    pub routine: u32,
+    pub args: [u32; 4],
+    pub sp: u32,
+    pub reads: Vec<Read>,
+    pub returns: Vec<(u32, u32)>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -113,6 +133,8 @@ struct State {
     seed: u64,
     /// Physical ranges holding the image, which the boot ROM serves from among the devices.
     loaded: Vec<Range<u64>>,
+    /// What a recorded call found in device registers, by physical address.
+    devices: HashMap<u64, VecDeque<u64>>,
 }
 
 fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
@@ -126,6 +148,27 @@ fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
     let bytes: Vec<u8> = (0..PAGE / 4).flat_map(|i| plausible(mix(state.seed, page + i * 4)).to_be_bytes()).collect();
     state.pages.push(page);
     uc.mem_write(page, &bytes).is_ok()
+}
+
+/// Puts in memory what the recorded call found there once `calls` callees had returned.
+fn replay(uc: &mut Unicorn<()>, state: &mut State, recorded: &Recorded, calls: usize) {
+    let mut set = HashSet::new();
+    for read in recorded.reads.iter().filter(|r| r.calls == calls) {
+        // arguments on the stack move with it
+        let above = read.address.wrapping_sub(recorded.sp);
+        let address = extend(if above < 0x100 { STACK_TOP + above } else { read.address });
+        let phys = physical(address);
+        if phys >= DEVICES && !state.loaded.iter().any(|r| r.contains(&phys)) {
+            continue;
+        }
+        let size = usize::from(read.size);
+        for (i, byte) in read.value.to_be_bytes()[8 - size..].iter().enumerate() {
+            // the first read of a byte is the one that was there to be found
+            if set.insert(phys + i as u64) && map(uc, state, address + i as u64) {
+                let _ = uc.mem_write(phys + i as u64, &[*byte]);
+            }
+        }
+    }
 }
 
 fn read_bytes(uc: &mut Unicorn<()>, state: &mut State, address: u64, len: usize) -> Vec<u8> {
@@ -214,7 +257,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | Mode::BIG_ENDIAN).map_err(e)?;
     uc.ctl_set_cpu_model(Mips64CpuModel::R10000 as i32).map_err(e)?;
     let trace = Trace { end: End::Limit, calls: Vec::new(), device: Vec::new(), ram: BTreeMap::new() };
-    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new() }));
+    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), devices: HashMap::new() }));
     let mut loaded = Vec::new();
     {
         let mut s = state.borrow_mut();
@@ -231,6 +274,15 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         }
         s.loaded.clone_from(&loaded);
         map(&mut uc, &mut s, extend(STOP));
+        if let Some(recorded) = &case.recorded {
+            replay(&mut uc, &mut s, recorded, 0);
+            for read in &recorded.reads {
+                let phys = physical(extend(read.address));
+                if phys >= DEVICES {
+                    s.devices.entry(phys).or_default().push_back(read.value);
+                }
+            }
+        }
     }
 
     let junk = |i: u64| extend(mix(case.seed, 0x1000 + i) as u32);
@@ -268,7 +320,10 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             if !write {
                 // a device register changes between reads, so a polling loop can end
                 s.reads += 1;
-                value = mix(s.seed, phys ^ s.reads << 40) & (u64::MAX >> (64 - 8 * size.min(8)));
+                value = match s.devices.get_mut(&phys).and_then(VecDeque::pop_front) {
+                    Some(seen) => seen,
+                    None => mix(s.seed, phys ^ s.reads << 40) & (u64::MAX >> (64 - 8 * size.min(8))),
+                };
                 let _ = uc.mem_write(phys, &value.to_be_bytes()[8 - size.min(8)..]);
             }
             s.trace.device.push(Access { write, address: phys, size, value });
@@ -283,6 +338,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
 
     let s = state.clone();
     let body = side.body.clone();
+    let recorded = case.recorded.clone();
     let (callees, signatures) = (side.callees.clone(), side.signatures.clone());
     uc.add_code_hook(1, 0, move |uc, pc, _| {
         let pc = pc as u32;
@@ -306,6 +362,14 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
                 let _ = uc.reg_write(*reg, extend(mix(r, i as u64) as u32));
             }
             let _ = uc.reg_write(R::V0, extend(plausible(r)));
+            if let Some(recorded) = &recorded {
+                let n = s.trace.calls.len();
+                if let Some(&(v0, v1)) = recorded.returns.get(n - 1) {
+                    let _ = uc.reg_write(R::V0, extend(v0));
+                    let _ = uc.reg_write(R::V1, extend(v1));
+                }
+                replay(uc, &mut s, recorded, n);
+            }
         }
         let _ = uc.reg_write(R::PC, back);
     })
@@ -358,12 +422,16 @@ mod tests {
     const AT: u32 = 0x8100_0000;
 
     fn run(words: &[u32], a0: u32) -> Trace {
+        run_case(words, &Case { args: vec![a0], seed: 7, recorded: None })
+    }
+
+    fn run_case(words: &[u32], case: &Case) -> Trace {
         let segments = [(AT, words.iter().flat_map(|w| w.to_be_bytes()).collect())];
         let callees = HashMap::from([(0x8100_1000, "helper".to_string())]);
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u32::MAX.into()], result: u32::MAX.into() })]);
         let body = AT..AT + 4 * words.len() as u32;
         let side = Side { segments: &segments, entry: AT, body, callees: &callees, signatures: &signatures };
-        execute(&side, &Case { args: vec![a0], seed: 7 }).unwrap()
+        execute(&side, case).unwrap()
     }
 
     const JR_RA: u32 = 0x03e0_0008;
@@ -405,6 +473,28 @@ mod tests {
     fn a_loop_that_never_ends_stops_at_the_limit() {
         // b .; nop
         assert_eq!(run(&[0x1000_ffff, NOP], 0).end, End::Limit);
+    }
+
+    #[test]
+    fn a_recorded_call_supplies_memory_devices_stack_arguments_and_what_callees_did() {
+        let read = |calls, address, value| Read { calls, address, size: 4, value };
+        let recorded = Recorded {
+            routine: AT,
+            args: [0; 4],
+            sp: 0x8120_0000,
+            reads: vec![read(0, 0x8030_0000, 10), read(0, 0xb400_0000, 20), read(0, 0x8120_0010, 40), read(1, 0x8030_0000, 80)],
+            returns: vec![(160, 0)],
+        };
+        // lui at,0x8030; lw t0,0(at); lui at,0xb400; lw t1,0(at); lw t2,16(sp)
+        // addu s0,t0,t1; addu s0,s0,t2; addiu sp,-24; sw ra,16(sp); jal helper; nop
+        // lui at,0x8030; lw t0,0(at); addu s0,s0,t0; addu v0,s0,v0; lw ra,16(sp); jr ra; addiu sp,24
+        let words = [
+            0x3c01_8030, 0x8c28_0000, 0x3c01_b400, 0x8c29_0000, 0x8faa_0010, 0x0109_8021, 0x020a_8021, 0x27bd_ffe8,
+            0xafbf_0010, 0x0c40_0400, 0, 0x3c01_8030, 0x8c28_0000, 0x0208_8021, 0x0202_1021, 0x8fbf_0010, JR_RA, 0x27bd_0018,
+        ];
+        let case = Case { args: recorded.args.to_vec(), seed: 7, recorded: Some(recorded) };
+        // s0 is kept across the call, so the sum is every input once
+        assert!(matches!(run_case(&words, &case).end, End::Returned(v, _) if v == 10 + 20 + 40 + 80 + 160));
     }
 
     #[test]

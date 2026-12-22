@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context, Result, bail};
 use check::{Extra, Image, Verdict, check};
 
-const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --load FILE=0xADDR [--load ...] [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE]";
+const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --load FILE=0xADDR [--load ...] [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE] [--calls FILE]";
 /// Names below this matcher confidence are not used, as in the decompile stage.
 const MIN_CONFIDENCE: u32 = 65;
 
@@ -53,7 +53,7 @@ fn image(code_map: &str, segments: Vec<(u32, Vec<u8>)>) -> Result<Image> {
         routines.insert(name.clone(), (address, hex(&f.size)?));
         names.insert(address, name);
     }
-    Ok(Image { segments, routines, names })
+    Ok(Image { segments, routines, names, recorded: HashMap::new() })
 }
 
 /// Each loaded routine's address and bytes, a line apiece.
@@ -76,7 +76,7 @@ fn watch_list(image: &Image) -> String {
 
 fn main() -> Result<()> {
     let (mut work, mut code_map, mut segments) = (None, None, Vec::new());
-    let (mut runtime, mut registers, mut routines) = (None, None, None);
+    let (mut runtime, mut registers, mut routines, mut calls) = (None, None, None, None);
     let (mut cases, mut jobs) = (16, std::thread::available_parallelism()?.get().min(16));
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -91,17 +91,25 @@ fn main() -> Result<()> {
             "--runtime" => runtime = Some(PathBuf::from(value)),
             "--registers" => registers = Some(PathBuf::from(value)),
             "--routines" => routines = Some(PathBuf::from(value)),
+            "--calls" => calls = Some(PathBuf::from(value)),
             "--cases" => cases = value.parse()?,
             "--jobs" => jobs = value.parse()?,
             _ => bail!("{USAGE}"),
         }
     }
     let (work, code_map) = (work.context(USAGE)?, code_map.context(USAGE)?);
-    let image = image(&std::fs::read_to_string(&code_map).with_context(|| format!("cannot read {code_map}"))?, segments)?;
+    let mut image = image(&std::fs::read_to_string(&code_map).with_context(|| format!("cannot read {code_map}"))?, segments)?;
     if let Some(file) = routines {
         // the recorder's watch list: nothing is checked
         std::fs::write(file, watch_list(&image))?;
         return Ok(());
+    }
+    if let Some(file) = calls {
+        let text = std::fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
+        for line in text.lines() {
+            let call: emu::Recorded = serde_json::from_str(line).context("recorded call")?;
+            image.recorded.entry(call.routine).or_default().push(call);
+        }
     }
     let mut units = Vec::new();
     for entry in std::fs::read_dir(work.join("rust"))? {
@@ -141,6 +149,7 @@ fn main() -> Result<()> {
     for verdict in verdicts.values() {
         *counts.entry(match verdict {
             Verdict::Pass => "pass".into(),
+            Verdict::PassRecorded => "pass, recorded calls included".into(),
             Verdict::Differs(c) => format!("differs: {c}"),
             Verdict::Unchecked(c) => format!("unchecked: {c}"),
         })
