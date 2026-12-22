@@ -150,6 +150,10 @@ struct State {
     seed: u64,
     /// Physical ranges holding the image, which the boot ROM serves from among the devices.
     loaded: Vec<Range<u64>>,
+    /// Callees made to return at once.
+    stubs: HashSet<u64>,
+    /// The stub whose delay slot comes next.
+    returning: Option<u64>,
     /// What a recorded call found in device registers, by physical address.
     devices: HashMap<u64, VecDeque<u64>>,
 }
@@ -251,6 +255,42 @@ fn arguments(uc: &mut Unicorn<()>, state: &mut State, loaded: &[Range<u64>], abi
     out
 }
 
+/// General registers by number.
+const GPR: [R; 32] = [
+    R::ZERO, R::AT, R::V0, R::V1, R::A0, R::A1, R::A2, R::A3, R::T0, R::T1, R::T2, R::T3, R::T4, R::T5, R::T6, R::T7,
+    R::S0, R::S1, R::S2, R::S3, R::S4, R::S5, R::S6, R::S7, R::T8, R::T9, R::K0, R::K1, R::GP, R::SP, R::FP, R::RA,
+];
+
+/// Gets memory ready for a jump before it runs: Unicorn runs it again if memory is mapped under it, and
+/// loses the delay slot if a hook moves PC. So a target outside the routine is made to return by itself.
+fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: u64) {
+    let word = |uc: &Unicorn<()>, at: u64| {
+        let mut bytes = [0; 4];
+        uc.mem_read(physical(at), &mut bytes).ok().map(|()| u32::from_be_bytes(bytes))
+    };
+    let Some(jump) = word(uc, pc) else { return };
+    let op = jump >> 26;
+    let register = |uc: &mut Unicorn<()>, n: u32| uc.reg_read(GPR[(n & 31) as usize]).unwrap_or(0);
+    let relative = (pc + 4).wrapping_add((jump as i16 as u64) << 2);
+    let target = match op {
+        2 | 3 => (pc + 4) & !0x0fff_ffff | u64::from(jump & 0x03ff_ffff) << 2,
+        0 if matches!(jump & 63, 8 | 9) => register(uc, jump >> 21),
+        1 | 4..=7 | 20..=23 => relative,
+        17 if jump >> 21 & 31 == 8 => relative,
+        _ => return,
+    };
+    if !body.contains(&target) && target != extend(STOP) && target % 4 == 0 && map(uc, state, target) && state.stubs.insert(target) {
+        // jr ra; nop
+        let _ = uc.mem_write(physical(target), &[0x03, 0xe0, 0x00, 0x08, 0, 0, 0, 0]);
+    }
+    let Some(slot) = word(uc, pc + 4) else { return };
+    // loads and stores, leaving out cache and prefetch
+    if slot >> 26 >= 32 && !matches!(slot >> 26, 47 | 51) {
+        let base = register(uc, slot >> 21);
+        map(uc, state, base.wrapping_add(slot as i16 as u64));
+    }
+}
+
 /// The byte-moving helpers a compiler emits calls to; they are not calls the original made.
 fn builtin(uc: &mut Unicorn<()>, state: &mut State, name: &str) -> bool {
     let [a, b, n] = [R::A0, R::A1, R::A2].map(|r| uc.reg_read(r).unwrap_or(0));
@@ -278,7 +318,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | Mode::BIG_ENDIAN).map_err(e)?;
     uc.ctl_set_cpu_model(Mips64CpuModel::R10000 as i32).map_err(e)?;
     let trace = Trace { end: End::Limit, calls: Vec::new(), device: Vec::new(), ram: BTreeMap::new() };
-    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), devices: HashMap::new() }));
+    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new() }));
     let mut loaded = Vec::new();
     {
         let mut s = state.borrow_mut();
@@ -382,7 +422,11 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             let _ = uc.emu_stop();
             return;
         }
-        if body.contains(&pc) || pc == extend(STOP) {
+        if body.contains(&pc) {
+            prepare_jump(uc, &mut s, &body, pc);
+            return;
+        }
+        if pc == extend(STOP) || s.returning.take() == Some(pc) {
             return;
         }
         let name = callees.get(&pc).cloned().unwrap_or_else(|| format!("FUN_{pc:08x}"));
@@ -405,7 +449,12 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
                 replay(uc, &mut s, recorded, n);
             }
         }
-        let _ = uc.reg_write(R::PC, back);
+        if s.stubs.contains(&pc) {
+            s.returning = Some(pc + 4);
+        } else {
+            // reached by running off the end of the routine
+            let _ = uc.reg_write(R::PC, back);
+        }
     })
     .map_err(e)?;
 
@@ -532,6 +581,16 @@ mod tests {
         assert_eq!(t.calls, [("helper".to_string(), vec![Value::Word(5)])]);
         assert!(matches!(t.end, End::Returned(..)), "{:?}", t.end);
         assert!(t.ram.is_empty(), "stack writes are private: {:?}", t.ram);
+    }
+
+    #[test]
+    fn a_first_touch_of_a_page_in_a_delay_slot_does_not_call_twice() {
+        // addiu sp,-24; sw ra,16(sp); lui at,0x8030; jal helper; lw t0,0(at); lw ra,16(sp); jr ra; addiu sp,24
+        let t = run(&[0x27bd_ffe8, 0xafbf_0010, 0x3c01_8030, 0x0c40_0400, 0x8c28_0000, 0x8fbf_0010, JR_RA, 0x27bd_0018], 0);
+        assert_eq!(t.calls.len(), 1, "{:?}", t.calls);
+        // and a store: addiu sp,-24; sw ra,16(sp); jal helper; sw a0,28(sp)
+        let t = run(&[0x27bd_ffe8, 0xafbf_0010, 0x0c40_0400, 0xafa4_1000, 0x8fbf_0010, JR_RA, 0x27bd_0018], 0);
+        assert_eq!(t.calls.len(), 1, "{:?}", t.calls);
     }
 
     #[test]
