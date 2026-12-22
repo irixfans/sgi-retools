@@ -2,6 +2,7 @@
 
 mod check;
 mod emu;
+mod manifest;
 mod unit;
 
 use std::collections::{BTreeMap, HashMap};
@@ -10,8 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use check::{Extra, Image, Verdict, check};
+use manifest::hex;
 
-const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --load FILE=0xADDR [--load ...] [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE] [--calls FILE]";
+const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --prom FILE.prom.json [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE] [--calls FILE]";
 /// Names below this matcher confidence are not used, as in the decompile stage.
 const MIN_CONFIDENCE: u32 = 65;
 
@@ -33,24 +35,19 @@ struct Address {
     address: String,
 }
 
-fn hex(text: &str) -> Result<u32> {
-    let digits = text.strip_prefix("0x").with_context(|| format!("not a hex number: {text}"))?;
-    Ok(u64::from_str_radix(digits, 16)? as u32)
-}
-
 fn image(code_map: &str, segments: Vec<(u32, Vec<u8>)>) -> Result<Image> {
     let map: CodeMap = serde_json::from_str(code_map).context("code map")?;
     let mut uses: HashMap<&str, usize> = HashMap::new();
     map.functions.iter().filter_map(|f| f.name.as_deref()).for_each(|n| *uses.entry(n).or_default() += 1);
     let (mut routines, mut names) = (HashMap::new(), HashMap::new());
     for f in &map.functions {
-        let address = hex(&f.address.address)?;
+        let address = hex(&f.address.address)? as u32;
         let name = f
             .name
             .as_deref()
             .filter(|n| f.confidence.unwrap_or(0) >= MIN_CONFIDENCE && uses[n] == 1)
             .map_or_else(|| format!("fn_{address:x}"), str::to_owned);
-        routines.insert(name.clone(), (address, hex(&f.size)?));
+        routines.insert(name.clone(), (address, hex(&f.size)? as u32));
         names.insert(address, name);
     }
     Ok(Image { segments, routines, names, recorded: HashMap::new() })
@@ -84,10 +81,7 @@ fn main() -> Result<()> {
         match flag.as_str() {
             "--work" => work = Some(PathBuf::from(value)),
             "--code-map" => code_map = Some(value),
-            "--load" => {
-                let (file, at) = value.rsplit_once('=').context(USAGE)?;
-                segments.push((hex(at)?, std::fs::read(file).with_context(|| format!("cannot read {file}"))?));
-            }
+            "--prom" => segments = manifest::load(&PathBuf::from(value))?,
             "--runtime" => runtime = Some(PathBuf::from(value)),
             "--registers" => registers = Some(PathBuf::from(value)),
             "--routines" => routines = Some(PathBuf::from(value)),

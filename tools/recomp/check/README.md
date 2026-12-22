@@ -6,7 +6,7 @@ written. Callees are not run: each returns a made-up value, the same on both sid
 
 ```sh
 tools/recomp/check/run.sh test
-tools/recomp/check/run.sh run --release -- --work DIR --code-map FILE --load SEGMENT=0xADDR [--load ...]
+tools/recomp/check/run.sh run --release -- --work DIR --code-map FILE --prom FILE.prom.json
 ```
 
 For rewritten units, `--runtime` names the `recomp_rt` source and `--registers` the generated `registers.rs`.

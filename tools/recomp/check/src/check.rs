@@ -243,14 +243,19 @@ mod tests {
     }
 
     fn verdict_with(body: &str, tag: &str, extra: &Extra) -> Verdict {
+        let mut code: Vec<u32> = ORIGINAL.to_vec();
+        code.push(0x27bd_0018); // addiu sp,24 in the delay slot
+        verdict_on(&code, &[], body, tag, extra)
+    }
+
+    /// `data` follows the routine in the image.
+    fn verdict_on(code: &[u32], data: &[u8], body: &str, tag: &str, extra: &Extra) -> Verdict {
         let dir = std::env::temp_dir().join(format!("sgi-check-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("r.rs");
         std::fs::write(&source, format!("extern \"C\" {{ fn helper(a0: i32) -> i32; }}\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) -> i32 {{ {body} }}\n")).unwrap();
-        let mut code: Vec<u32> = ORIGINAL.to_vec();
-        code.push(0x27bd_0018); // addiu sp,24 in the delay slot
         let image = Image {
-            segments: vec![(AT, code.iter().flat_map(|w| w.to_be_bytes()).collect())],
+            segments: vec![(AT, code.iter().flat_map(|w| w.to_be_bytes()).chain(data.iter().copied()).collect())],
             routines: HashMap::from([("caller".into(), (AT, 4 * code.len() as u32)), ("helper".into(), (0x8100_1000, 8))]),
             names: HashMap::from([(AT, "caller".into()), (0x8100_1000, "helper".into())]),
             recorded: HashMap::new(),
@@ -275,6 +280,15 @@ mod tests {
         let body = "helper(x.wrapping_add(crate::registers::ONE)).wrapping_add(recomp_rt::two())";
         assert_eq!(verdict_with(body, "runtime", &extra), Verdict::Pass);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_string_literal_matches_the_same_string_in_the_image() {
+        // helper("hi\n"), the string just past the routine
+        let code = [0x27bd_ffe8, 0xafbf_0010, 0x3c04_8100, 0x0c40_0400, 0x2484_0020, 0x8fbf_0010, 0x03e0_0008, 0x27bd_0018];
+        let body = |s: &str| format!("helper(b\"{s}\\n\\0\".as_ptr() as i32)");
+        assert_eq!(verdict_on(&code, b"hi\n\0", &body("hi"), "text", &Extra::default()), Verdict::Pass);
+        assert_eq!(verdict_on(&code, b"hi\n\0", &body("ho"), "other-text", &Extra::default()), Verdict::Differs("call arguments".into()));
     }
 
     #[test]

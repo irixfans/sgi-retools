@@ -4,7 +4,7 @@ A QEMU TCG plugin that records real calls of chosen routines, for [the checker](
 
 ```sh
 tools/recomp/cargo build --release -p sgi-record
-tools/recomp/check/run.sh run --release -- --work DIR --code-map FILE --load SEGMENT=0xADDR --routines watch.txt
+tools/recomp/check/run.sh run --release -- --work DIR --code-map FILE --prom FILE.prom.json --routines watch.txt
 qemu-system-mips64 ... -plugin libsgi_record.so,routines=watch.txt,out=calls.jsonl
 tools/recomp/record/qemu-test.sh qemu-system-mips64 libsgi_record.so
 ```
