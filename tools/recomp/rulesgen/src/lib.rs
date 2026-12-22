@@ -144,7 +144,7 @@ fn registers(units: &[String], skipped: &mut Vec<String>) -> Result<BTreeMap<Str
             bail!("register description schema {}, want defs-flat/1", unit.schema);
         }
         // rows with a space of their own (PCI configuration, sequencer RAM) are not in the window
-        for row in unit.rows.into_iter().filter(|r| r.kind == "register" && r.space.is_none()) {
+        for row in unit.rows.into_iter().filter(|r| r.kind == "register" && r.space.as_ref().is_none_or(|s| *s == r.unit)) {
             let Some(offset) = row.offset else { continue };
             let entry = all.entry(row.unit.clone()).or_insert_with(|| Registers { offsets: BTreeMap::new(), widths: BTreeSet::new() });
             entry.widths.extend(row.width);
@@ -385,6 +385,7 @@ kind = "registers"
             unit("uart", r#"{"unit":"UNIT","kind":"register","name":"data","offset":0,"width":8,"count":1,"stride":1,"space":null},
                 {"unit":"UNIT","kind":"register","name":"alias","offset":0,"width":8,"count":1,"stride":1,"space":null},
                 {"unit":"UNIT","kind":"register","name":"config","offset":4,"width":8,"count":1,"stride":1,"space":"pci"},
+                {"unit":"UNIT","kind":"register","name":"status","offset":1,"width":8,"count":1,"stride":1,"space":"UNIT"},
                 {"unit":"UNIT","kind":"field","name":"data.bit","hi":0,"lo":0}"#),
             unit("bridge-chip", r#"{"unit":"UNIT","kind":"register","name":"bank","offset":512,"width":64,"count":8,"stride":8,"space":null}"#),
         ];
@@ -411,7 +412,9 @@ kind = "registers"
     fn offsets_come_from_register_rows_of_the_window_space() {
         let r = rules();
         let uart = r["window"][1]["offsets"].as_table().unwrap();
-        assert_eq!(uart.len(), 1);
+        // a space named after its unit is the unit's own window
+        assert_eq!(uart.len(), 2);
+        assert_eq!(uart["0x1"].as_str(), Some("STATUS"));
         assert_eq!(uart["0x0"].as_str(), Some("DATA"));
         let bank = r["window"][0]["offsets"]["0x200"].as_table().unwrap();
         assert_eq!((bank["name"].as_str(), bank["stride"].as_str(), bank["count"].as_integer()), (Some("BANK"), Some("0x8"), Some(8)));
