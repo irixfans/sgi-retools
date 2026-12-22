@@ -1,7 +1,7 @@
 //! Builds one translated routine for MIPS and compares it with the original over many inputs.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -36,6 +36,35 @@ pub enum Verdict {
     Unchecked(String),
 }
 
+/// What rewritten units need beyond themselves.
+#[derive(Default)]
+pub struct Extra {
+    /// The `recomp_rt` rlib.
+    runtime: Option<PathBuf>,
+    /// The generated `registers.rs`, which units reach as `crate::registers`.
+    registers: Option<PathBuf>,
+}
+
+impl Extra {
+    pub fn build(runtime: Option<&Path>, registers: Option<&Path>, dir: &Path) -> Result<Extra> {
+        let registers = registers.map(|r| r.canonicalize().with_context(|| format!("cannot read {}", r.display()))).transpose()?;
+        let Some(source) = runtime else { return Ok(Extra { runtime: None, registers }) };
+        let rlib = dir.join("librecomp_rt.rlib");
+        tool(rustc().args(["--crate-type", "rlib", "--crate-name", "recomp_rt", "-o"]).arg(&rlib).arg(source))?;
+        Ok(Extra { runtime: Some(rlib), registers })
+    }
+}
+
+/// rustc for the image's ISA, without the standard library.
+fn rustc() -> Command {
+    let mut command = Command::new("rustc");
+    command
+        .args(["--sysroot", "/opt/sysroot", "--target", TARGET, "-Zcrate-attr=no_std", "--edition", "2021", "-A", "warnings"])
+        .args(["-Copt-level=2", "-Crelocation-model=static", "-Ctarget-cpu=mips2", "-Ctarget-feature=+soft-float,+noabicalls"])
+        .args(["-Cpanic=abort", "-Ccodegen-units=1"]);
+    command
+}
+
 struct Rewrite {
     segments: Vec<(u32, Vec<u8>)>,
     entry: u32,
@@ -51,16 +80,23 @@ fn tool(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-fn build(source: &Path, unit: &Unit, image: &Image, dir: &Path) -> Result<Rewrite> {
+fn build(source: &Path, unit: &Unit, image: &Image, extra: &Extra, dir: &Path) -> Result<Rewrite> {
     let (object_file, elf_file) = (dir.join("r.o"), dir.join("r.elf"));
-    tool(Command::new("rustc")
-        .args(["--sysroot", "/opt/sysroot", "--target", TARGET, "--extern"])
-        .arg(format!("libc=/opt/sysroot/liblibc-{TARGET}.rlib"))
-        .args(["-Zcrate-attr=no_std", "--edition", "2021", "--crate-type", "lib", "--emit=obj", "--crate-name", "x", "-A", "warnings"])
-        .args(["-Copt-level=2", "-Crelocation-model=static", "-Ctarget-cpu=mips2", "-Ctarget-feature=+soft-float,+noabicalls"])
-        .args(["-Cpanic=abort", "-Ccodegen-units=1", "-o"])
-        .arg(&object_file)
-        .arg(source))?;
+    let mut compile = rustc();
+    compile.args(["--extern"]).arg(format!("libc=/opt/sysroot/liblibc-{TARGET}.rlib"));
+    if let Some(rlib) = &extra.runtime {
+        compile.arg("--extern").arg(format!("recomp_rt={}", rlib.display()));
+    }
+    let source = match &extra.registers {
+        Some(registers) => {
+            let wrapped = dir.join("unit.rs");
+            let text = std::fs::read_to_string(source)?;
+            std::fs::write(&wrapped, format!("{text}\n#[path = {registers:?}]\nmod registers;\n"))?;
+            wrapped
+        }
+        None => source.to_path_buf(),
+    };
+    tool(compile.args(["--crate-type", "lib", "--emit=obj", "--crate-name", "x", "-o"]).arg(&object_file).arg(&source))?;
     let bytes = std::fs::read(&object_file)?;
     let object = object::File::parse(&*bytes)?;
     let mut stubs = HashMap::new();
@@ -91,6 +127,7 @@ fn build(source: &Path, unit: &Unit, image: &Image, dir: &Path) -> Result<Rewrit
         .arg("-o")
         .arg(&elf_file)
         .arg(&object_file)
+        .args(&extra.runtime)
         .args(libraries))?;
     let bytes = std::fs::read(&elf_file)?;
     let elf = object::File::parse(&*bytes)?;
@@ -129,7 +166,7 @@ fn case(unit: &Unit, n: u64) -> Case {
     Case { args, seed }
 }
 
-pub fn check(source: &Path, address: u32, image: &Image, cases: u64, dir: &Path) -> Result<Verdict> {
+pub fn check(source: &Path, address: u32, image: &Image, extra: &Extra, cases: u64, dir: &Path) -> Result<Verdict> {
     let unit = unit::parse(&std::fs::read_to_string(source)?)?;
     let Some(name) = image.names.get(&address) else { return Ok(Verdict::Unchecked("not in the code map".into())) };
     let size = image.routines[name].1;
@@ -142,7 +179,7 @@ pub fn check(source: &Path, address: u32, image: &Image, cases: u64, dir: &Path)
     if !unit.statics.is_empty() {
         return Ok(Verdict::Unchecked("globals declared by name".into()));
     }
-    let rewrite = match build(source, &unit, image, dir) {
+    let rewrite = match build(source, &unit, image, extra, dir) {
         Ok(r) => r,
         Err(e) => return Ok(Verdict::Unchecked(format!("does not build: {e}"))),
     };
@@ -193,6 +230,10 @@ mod tests {
     const ORIGINAL: [u32; 7] = [0x27bd_ffe8, 0xafbf_0010, 0x0c40_0400, 0x2484_0001, 0x8fbf_0010, 0x2442_0002, 0x03e0_0008];
 
     fn verdict(body: &str, tag: &str) -> Verdict {
+        verdict_with(body, tag, &Extra::default())
+    }
+
+    fn verdict_with(body: &str, tag: &str, extra: &Extra) -> Verdict {
         let dir = std::env::temp_dir().join(format!("sgi-check-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("r.rs");
@@ -204,7 +245,7 @@ mod tests {
             routines: HashMap::from([("caller".into(), (AT, 4 * code.len() as u32)), ("helper".into(), (0x8100_1000, 8))]),
             names: HashMap::from([(AT, "caller".into()), (0x8100_1000, "helper".into())]),
         };
-        let v = check(&source, AT, &image, 8, &dir).unwrap();
+        let v = check(&source, AT, &image, extra, 8, &dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         v
     }
@@ -212,6 +253,18 @@ mod tests {
     #[test]
     fn a_faithful_rewrite_passes() {
         assert_eq!(verdict("helper(x.wrapping_add(1)).wrapping_add(2)", "pass"), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_rewritten_unit_can_use_the_runtime_crate_and_the_register_file() {
+        let dir = std::env::temp_dir().join(format!("sgi-check-extra-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rt.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+        std::fs::write(dir.join("regs.rs"), "pub const ONE: i32 = 1;\n").unwrap();
+        let extra = Extra::build(Some(&dir.join("rt.rs")), Some(&dir.join("regs.rs")), &dir).unwrap();
+        let body = "helper(x.wrapping_add(crate::registers::ONE)).wrapping_add(recomp_rt::two())";
+        assert_eq!(verdict_with(body, "runtime", &extra), Verdict::Pass);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

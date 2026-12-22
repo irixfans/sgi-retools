@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
-use check::{Image, Verdict, check};
+use check::{Extra, Image, Verdict, check};
 
-const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --load FILE=0xADDR [--load ...] [--cases N] [--jobs N]";
+const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --load FILE=0xADDR [--load ...] [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N]";
 /// Names below this matcher confidence are not used, as in the decompile stage.
 const MIN_CONFIDENCE: u32 = 65;
 
@@ -58,6 +58,7 @@ fn image(code_map: &str, segments: Vec<(u32, Vec<u8>)>) -> Result<Image> {
 
 fn main() -> Result<()> {
     let (mut work, mut code_map, mut segments) = (None, None, Vec::new());
+    let (mut runtime, mut registers) = (None, None);
     let (mut cases, mut jobs) = (16, std::thread::available_parallelism()?.get().min(16));
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -69,6 +70,8 @@ fn main() -> Result<()> {
                 let (file, at) = value.rsplit_once('=').context(USAGE)?;
                 segments.push((hex(at)?, std::fs::read(file).with_context(|| format!("cannot read {file}"))?));
             }
+            "--runtime" => runtime = Some(PathBuf::from(value)),
+            "--registers" => registers = Some(PathBuf::from(value)),
             "--cases" => cases = value.parse()?,
             "--jobs" => jobs = value.parse()?,
             _ => bail!("{USAGE}"),
@@ -87,16 +90,18 @@ fn main() -> Result<()> {
     }
     units.sort();
     let out = work.join("check");
+    std::fs::create_dir_all(&out)?;
+    let extra = Extra::build(runtime.as_deref(), registers.as_deref(), &out)?;
     let next = AtomicUsize::new(0);
     let verdicts = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..jobs)
             .map(|worker| {
-                let (units, image, next, dir) = (&units, &image, &next, out.join(format!("job{worker}")));
+                let (units, image, extra, next, dir) = (&units, &image, &extra, &next, out.join(format!("job{worker}")));
                 scope.spawn(move || -> Result<Vec<(String, Verdict)>> {
                     std::fs::create_dir_all(&dir)?;
                     let mut done = Vec::new();
                     while let Some((address, path)) = units.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let verdict = check(path, *address, image, cases, &dir).unwrap_or_else(|e| Verdict::Unchecked(format!("{e:#}")));
+                        let verdict = check(path, *address, image, extra, cases, &dir).unwrap_or_else(|e| Verdict::Unchecked(format!("{e:#}")));
                         done.push((format!("{address:#010x}"), verdict));
                     }
                     std::fs::remove_dir_all(&dir)?;

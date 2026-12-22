@@ -9,6 +9,8 @@ tools/recomp/check/run.sh test
 tools/recomp/check/run.sh run --release -- --work DIR --code-map FILE --load SEGMENT=0xADDR [--load ...]
 ```
 
+For rewritten units, `--runtime` names the `recomp_rt` source and `--registers` the generated `registers.rs`.
+
 `DIR` is the pipeline's work directory. Only units that type-checked are run, and verdicts go to `DIR/check/results.json`.
 
 A pass means no difference on the inputs tried, which are random. A routine whose original never returns on them is
