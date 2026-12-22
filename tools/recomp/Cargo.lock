@@ -123,6 +123,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sgi-record"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sgi-rulesgen"
 version = "0.1.0"
 dependencies = [

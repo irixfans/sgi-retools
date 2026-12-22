@@ -1,0 +1,16 @@
+# record
+
+A QEMU TCG plugin that records real calls of chosen routines, for [the checker](../check/README.md) to replay.
+
+```sh
+tools/recomp/cargo build --release -p sgi-record
+tools/recomp/check/run.sh run --release -- --work DIR --code-map FILE --load SEGMENT=0xADDR --routines watch.txt
+qemu-system-mips64 ... -plugin libsgi_record.so,routines=watch.txt,out=calls.jsonl
+tools/recomp/record/qemu-test.sh qemu-system-mips64 libsgi_record.so
+```
+
+A line of `calls.jsonl` is one call: its argument registers, what its instructions read that it did not already know
+(tagged with how many callees had returned by then), and what each callee returned. Up to 16 calls with different
+arguments are kept per routine. Instructions are matched by address and bytes, so an OS reusing the addresses is ignored.
+
+It needs QEMU 9.1 or later built with plugins, and records 32-bit O2 routines only.

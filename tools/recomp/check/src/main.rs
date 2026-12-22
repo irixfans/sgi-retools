@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context, Result, bail};
 use check::{Extra, Image, Verdict, check};
 
-const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --load FILE=0xADDR [--load ...] [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N]";
+const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --load FILE=0xADDR [--load ...] [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE]";
 /// Names below this matcher confidence are not used, as in the decompile stage.
 const MIN_CONFIDENCE: u32 = 65;
 
@@ -56,9 +56,27 @@ fn image(code_map: &str, segments: Vec<(u32, Vec<u8>)>) -> Result<Image> {
     Ok(Image { segments, routines, names })
 }
 
+/// Each loaded routine's address and bytes, a line apiece.
+fn watch_list(image: &Image) -> String {
+    let mut addresses: Vec<_> = image.routines.values().collect();
+    addresses.sort_unstable();
+    let mut out = String::new();
+    for &&(address, size) in &addresses {
+        let found = image.segments.iter().find_map(|(base, bytes)| {
+            let start = address.checked_sub(*base)? as usize;
+            bytes.get(start..start + size as usize)
+        });
+        if let Some(bytes) = found {
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            out += &format!("{address:#010x} {hex}\n");
+        }
+    }
+    out
+}
+
 fn main() -> Result<()> {
     let (mut work, mut code_map, mut segments) = (None, None, Vec::new());
-    let (mut runtime, mut registers) = (None, None);
+    let (mut runtime, mut registers, mut routines) = (None, None, None);
     let (mut cases, mut jobs) = (16, std::thread::available_parallelism()?.get().min(16));
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -72,6 +90,7 @@ fn main() -> Result<()> {
             }
             "--runtime" => runtime = Some(PathBuf::from(value)),
             "--registers" => registers = Some(PathBuf::from(value)),
+            "--routines" => routines = Some(PathBuf::from(value)),
             "--cases" => cases = value.parse()?,
             "--jobs" => jobs = value.parse()?,
             _ => bail!("{USAGE}"),
@@ -79,6 +98,11 @@ fn main() -> Result<()> {
     }
     let (work, code_map) = (work.context(USAGE)?, code_map.context(USAGE)?);
     let image = image(&std::fs::read_to_string(&code_map).with_context(|| format!("cannot read {code_map}"))?, segments)?;
+    if let Some(file) = routines {
+        // the recorder's watch list: nothing is checked
+        std::fs::write(file, watch_list(&image))?;
+        return Ok(());
+    }
     let mut units = Vec::new();
     for entry in std::fs::read_dir(work.join("rust"))? {
         let path = entry?.path();
