@@ -51,6 +51,8 @@ import ghidra.program.model.address.Address;
 import ghidra.program.model.data.*;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
+import ghidra.program.model.pcode.HighFunction;
+import ghidra.program.model.pcode.HighSymbol;
 import ghidra.program.model.listing.Parameter;
 import ghidra.program.model.listing.ParameterImpl;
 import ghidra.program.model.listing.Variable;
@@ -312,6 +314,48 @@ public class ReDecompileExport extends GhidraScript {
         }
     }
 
+    /* "prototypes": [{address, prototype}], each a C declaration of the function at that address, using the
+     * headers' types. One that does not parse or has no function is noted and the rest are applied. */
+    private void applyPrototypes(JsonObject spec, DataTypeManager dtm) {
+        if (!spec.has("prototypes")) {
+            return;
+        }
+        for (JsonElement element : spec.getAsJsonArray("prototypes")) {
+            JsonObject entry = element.getAsJsonObject();
+            String text = entry.get("prototype").getAsString().trim();
+            Address address = toAddr(Long.parseUnsignedLong(entry.get("address").getAsString().substring(2), 16));
+            Function function = getFunctionAt(address);
+            if (function == null) {
+                notes.add("no function for prototype at " + hex(address));
+                continue;
+            }
+            int transaction = currentProgram.startTransaction("re apply prototype");
+            try {
+                CParser parser = new CParser(dtm);
+                parser.parse(text.endsWith(";") ? text : text + ";");
+                if (parser.getFunctions().isEmpty()) {
+                    notes.add("not a function declaration: " + text);
+                    continue;
+                }
+                FunctionDefinition definition = (FunctionDefinition) parser.getFunctions().values().iterator().next();
+                if (new ApplyFunctionSignatureCmd(address, definition, SourceType.USER_DEFINED).applyTo(currentProgram)) {
+                    // The parsed declaration names no convention; without this every routine is warned about.
+                    function.setCallingConvention(Function.DEFAULT_CALLING_CONVENTION_STRING);
+                    appliedFunctions.add(function.getName());
+                }
+                else {
+                    notes.add("prototype not applied at " + hex(address) + ": " + text);
+                }
+            }
+            catch (Exception error) {
+                notes.add("prototype does not parse: " + text + ": " + error.getMessage());
+            }
+            finally {
+                currentProgram.endTransaction(transaction, true);
+            }
+        }
+    }
+
     private void applyGlobals(JsonObject spec, DataTypeManager dtm) throws Exception {
         if (!spec.has("globals")) {
             return;
@@ -356,6 +400,7 @@ public class ReDecompileExport extends GhidraScript {
             currentProgram.endTransaction(transaction, true);
         }
         applyFunctions(spec, dtm);
+        applyPrototypes(spec, dtm);
         applyGlobals(spec, dtm);
     }
 
@@ -368,6 +413,29 @@ public class ReDecompileExport extends GhidraScript {
         failure.put("reason", reason);
         failure.put("message", message);
         return failure;
+    }
+
+    /* The globals the C names, so a compiler can be given their declarations. */
+    private List<Map<String, Object>> globals(HighFunction high) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (high == null) {
+            return out;
+        }
+        java.util.Iterator<HighSymbol> symbols = high.getGlobalSymbolMap().getSymbols();
+        while (symbols.hasNext()) {
+            HighSymbol symbol = symbols.next();
+            Address address = symbol.getStorage().getMinAddress();
+            if (address == null || !address.isMemoryAddress()) {
+                continue;
+            }
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("name", symbol.getName());
+            row.put("address", hex(address));
+            row.put("type", symbol.getDataType().getDisplayName());
+            row.put("size", symbol.getSize());
+            out.add(row);
+        }
+        return out;
     }
 
     private Map<String, Object> record(DecompInterface engine, Function function, int timeout) {
@@ -400,6 +468,7 @@ public class ReDecompileExport extends GhidraScript {
         }
         else {
             row.put("c", result.c());
+            row.put("globals", globals(result.raw.getHighFunction()));
         }
         row.put("warnings", warnings);
         return row;

@@ -58,6 +58,11 @@ run='proj=$(mktemp -d); cd /work
         -deleteProject > /work/headless-hand-post.txt 2>&1
     analyzeHeadless "$proj" hdrop $m -postScript HandProbe.java auto -postScript ReHandFunctions.java in/hand-drop.json restore \
         -postScript HandProbe.java dump drop /work/hand.tsv -deleteProject > /work/headless-hand-drop.txt 2>&1
+    # Prototypes from a header type, one of them unparsable: the good one is applied, the other noted.
+    mkdir -p /work/proto && echo '"'"'typedef unsigned int reg_t;'"'"' > /work/proto/t.h
+    echo '"'"'{"all": false, "names": [], "glob": [], "addresses": ["0xbfc00400"], "timeout": 60, "types": {"headers": ["/work/proto/t.h"], "prototypes": [{"address": "0xbfc00400", "prototype": "reg_t widen(reg_t a, int b)"}, {"address": "0xbfc00410", "prototype": "int ("}]}}'"'"' > /work/proto/export.json
+    analyzeHeadless "$proj" proto $m -postScript FixtureSetup.java in/mips-functions.tsv \
+        -postScript ReDecompileExport.java /work/proto -deleteProject > /work/headless-proto.txt 2>&1
     # The export itself, for the identifier check: every function of the MIPS fixture.
     mkdir -p /work/export && echo '"'"'{"all": true, "names": [], "glob": [], "addresses": [], "timeout": 60}'"'"' > /work/export/export.json
     analyzeHeadless "$proj" export $m -postScript FixtureSetup.java in/mips-functions.tsv \
@@ -69,7 +74,7 @@ run='proj=$(mktemp -d); cd /work
         -postScript ReDecompileExport.java /work/export-ia64 -deleteProject > /work/headless-export-ia64.txt 2>&1'
 # Everything runs twice, each time in a fresh container and Ghidra project, and the two runs must agree.
 one() {  # one DIR
-    mkdir -p "$1/export" "$1/export-ia64" "$1/xref-mips" "$1/xref-ia64"
+    mkdir -p "$1/export" "$1/proto" "$1/export-ia64" "$1/xref-mips" "$1/xref-ia64"
     cid=$($engine create -w /work -e HOME=/tmp "$tag" bash -c "$run")
     $engine cp "$out/in" "$cid:/work/in"
     $engine cp "$out/scripts" "$cid:/work/scripts"
@@ -77,6 +82,7 @@ one() {  # one DIR
     for f in mips-calls.tsv mips-accesses.tsv mips-edges.tsv mips-sites.tsv mips-stores.tsv mips-helper.tsv headless-mips.txt \
              ia64-calls.tsv ia64-accesses.tsv ia64-edges.tsv ia64-sites.tsv ia64-stores.tsv ia64-helper.tsv headless-ia64.txt \
              budget1.tsv budget2.tsv hand.tsv headless-hand-drop.txt export/functions.jsonl export-ia64/functions.jsonl \
+             proto/functions.jsonl proto/types.json \
              xref-mips/xref-functions.jsonl xref-mips/xref-sites.jsonl xref-mips/xref-strings.jsonl \
              xref-ia64/xref-functions.jsonl xref-ia64/xref-sites.jsonl xref-ia64/xref-strings.jsonl; do
         $engine cp "$cid:/work/$f" "$1/$f" || { echo "FAIL: Ghidra wrote no $f"; $engine rm -f "$cid" >/dev/null 2>&1; exit 1; }
@@ -93,6 +99,7 @@ python3 $T/mips_synthetic.py check-walks "$out" ia64- || status=1
 python3 $T/mips_synthetic.py check-xref "$out/xref-mips" "" || status=1
 python3 $T/mips_synthetic.py check-budget "$out" || status=1
 python3 $T/mips_synthetic.py check-hand "$out" || status=1
+python3 $T/mips_synthetic.py check-proto "$out/proto" || status=1
 python3 $T/mips_synthetic.py check-names "$out/export/functions.jsonl" "$out/export-ia64/functions.jsonl" || status=1
 for p in mips ia64; do
     python3 $T/mips_synthetic.py check-golden "$out" $T/golden $p || status=1

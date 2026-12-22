@@ -349,6 +349,16 @@ def write_hand(out):
             json.dump(data, f)
 
 
+def check_proto(out):
+    import json
+    row = json.loads(open(os.path.join(out, 'functions.jsonl')).readline())
+    notes = json.load(open(os.path.join(out, 'types.json')))['notes']
+    ok = 'reg_t' in row['signature'] and not any('calling convention' in w for w in row['warnings']) and any('does not parse' in n for n in notes)
+    print('%s prototypes: applied with a header type, an unparsable one noted%s'
+          % ('PASS' if ok else 'FAIL', '' if ok else ' (%s, %s)' % (row['signature'], notes)))
+    return 0 if ok else 1
+
+
 def check_hand(out):
     def rows(name):
         return [tuple(l.split('\t')[1:]) for l in open(os.path.join(out, 'hand.tsv')).read().splitlines()
@@ -576,6 +586,8 @@ def main(argv):
         return check_twice(argv[2], argv[3])
     if argv[1] == 'check-names':
         return check_names(*argv[2:])
+    if argv[1] == 'check-proto':
+        return check_proto(argv[2])
     if argv[1] == 'check-hand':
         return check_hand(argv[2])
     if argv[1] == 'check-budget':
