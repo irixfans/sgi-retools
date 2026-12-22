@@ -3,6 +3,7 @@
 mod config;
 mod facts;
 mod ghidra;
+mod translate;
 mod unit;
 
 use std::collections::HashMap;
@@ -10,7 +11,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
-const USAGE: &str = "usage: sgi-recomp ghidra --image-config FILE --chips DIR --images DIR --work DIR [--retools DIR] [--cpus N]";
+const USAGE: &str = "usage: sgi-recomp ghidra|translate --image-config FILE --chips DIR --work DIR [--retools DIR] [--cpus N]
+  ghidra also wants --images DIR, the directory holding the PROM images";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -21,7 +23,7 @@ fn main() -> Result<()> {
         options.insert(flag, value);
     }
     let path = |name: &str| options.get(name).map(PathBuf::from).with_context(|| format!("{name} is required\n{USAGE}"));
-    if command != "ghidra" {
+    if !["ghidra", "translate"].contains(&command.as_str()) {
         bail!("{USAGE}");
     }
     let retools = options.get("--retools").map_or_else(|| PathBuf::from("."), PathBuf::from).canonicalize()?;
@@ -34,7 +36,11 @@ fn main() -> Result<()> {
     if in_git.status.success() {
         bail!("--work {} is inside a git work tree; its output holds SGI code", work.display());
     }
-    let paths = ghidra::Paths { retools, images: path("--images")?, work: work.canonicalize()? };
+    let work = work.canonicalize()?;
     let cpus = options.get("--cpus").map(|c| c.parse()).transpose()?.unwrap_or(8);
-    ghidra::run(&image, &facts, &paths, cpus)
+    if command == "translate" {
+        let volatile = image.volatile.iter().map(|[a, b]| Ok((facts::parse_hex(a)?, facts::parse_hex(b)?))).collect::<Result<Vec<_>>>()?;
+        return translate::run(&image, &volatile, facts.types.as_deref(), &work, cpus);
+    }
+    ghidra::run(&image, &facts, &ghidra::Paths { retools, images: path("--images")?, work }, cpus)
 }

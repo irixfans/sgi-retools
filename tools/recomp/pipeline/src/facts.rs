@@ -46,6 +46,7 @@ struct CodeMap {
 struct Entry {
     address: Address,
     size: String,
+    kind: Option<String>,
     name: Option<String>,
     confidence: Option<u32>,
     prototype: Option<String>,
@@ -72,7 +73,8 @@ pub fn parse_code_map(text: &str) -> Result<(Vec<Routine>, Vec<Datum>)> {
     for f in &map.functions {
         let address = parse_hex(&f.address.address)?;
         let size = parse_hex(&f.size)?;
-        if size == 0 {
+        // A tail is code other routines jump into, not a routine of its own.
+        if size == 0 || f.kind.as_deref() == Some("tail") {
             continue;
         }
         let name = f
@@ -140,6 +142,12 @@ mod tests {
         let (routines, _) = parse_code_map(&text).unwrap();
         let names: Vec<_> = routines.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["good", "fn_1010", "fn_1020", "fn_1030"]);
+    }
+
+    #[test]
+    fn shared_tails_are_not_routines() {
+        let text = map(&[row("0x1000", "0x10", ""), row("0x1010", "0x10", r#","kind":"tail""#)].join(","));
+        assert_eq!(parse_code_map(&text).unwrap().0.len(), 1);
     }
 
     #[test]
