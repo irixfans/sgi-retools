@@ -74,6 +74,8 @@ Options (after OBJECT, a path inside the workspace):
                                           sites.tsv and strings.tsv (ghidra/scripts/ReXrefExport.java; the
                                           columns are in docs/designs/access-complete.md). The install path
                                           is OBJECT without a leading root/. Needs no decompile option
+  --volatile START-END (repeat)           make a hex address range (END exclusive) volatile, so no access to it
+                                          is merged or dropped
   --no-analysis                           skip Ghidra's automatic analysis. Only what the import
                                           lays out (an SN2 PROM's entries, an ELF's symbols) and the
                                           functions asked for as @0xADDR are functions; use it to
@@ -324,6 +326,7 @@ def parser():
     p.add_argument('--heap', metavar='SIZE')
     p.add_argument('--xref', metavar='DIR')
     p.add_argument('--no-analysis', action='store_true')
+    p.add_argument('--volatile', action='append', default=[], metavar='START-END')
     p.add_argument('--cpus', type=int, default=2)
     return p
 
@@ -392,6 +395,20 @@ def hand_functions(path):
     return spans
 
 
+def volatile_ranges(items):
+    """The --volatile ranges as MarkVolatileWindows wants them: bare hex, comma separated."""
+    out = []
+    for item in items:
+        try:
+            start, end = (int(x, 16) for x in item.split('-'))
+        except ValueError:
+            die('--volatile wants START-END in hex, got %r' % item)
+        if not start < end:
+            die('--volatile: %r ends before it starts' % item)
+        out.append('%x-%x' % (start, end))
+    return ','.join(out)
+
+
 def heap_for(size):
     """The headless heap for a flat image: 2G plus 1G per MiB, from 2G to 14G."""
     return '%dG' % min(14, max(2, 2 + -(-size // (1 << 20))))
@@ -441,6 +458,7 @@ def prepare(argv):
         die('--heap is a size such as 14G or 4096M')
     rules = retype_rules(args)
     hand = hand_functions(args.hand_functions) if args.hand_functions else None
+    ranges_volatile = volatile_ranges(args.volatile)
     pre_scripts = extra_scripts(args.pre_script, '--pre-script')
     post_scripts = extra_scripts(args.post_script, '--post-script')
     names = [s.name for s in pre_scripts + post_scripts]
@@ -617,6 +635,8 @@ def prepare(argv):
         (job / 'hand-functions.json').write_text(json.dumps(
             [{'entry': '0x%x' % (a + window), 'end': '0x%x' % (b + window), 'name': n} for a, b, n in hand]) + '\n')
         argv += ['-preScript', 'ReHandFunctions.java', str(job / 'hand-functions.json')]
+    if ranges_volatile:
+        argv += ['-preScript', 'MarkVolatileWindows.java', ranges_volatile]
     for script in pre_scripts:
         argv += ['-preScript', script.name]
     if hand:

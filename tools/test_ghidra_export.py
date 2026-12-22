@@ -325,6 +325,13 @@ class PlanLanguage(unittest.TestCase):
                 with self.assertRaises(SystemExit, msg=text):
                     self.prepare_pe('--hand-functions', lst)
 
+    def test_volatile_ranges_become_one_pre_script_and_bad_ones_are_refused(self):
+        script, _, _ = self.prepare_pe('--volatile', '0xa0000000-0xbfc00000', '--volatile', '0x9000000000000000-0x9800000000000000')
+        self.assertIn('-preScript MarkVolatileWindows.java a0000000-bfc00000,9000000000000000-9800000000000000', script)
+        for bad in ('a0000000', '0x10-0x10', '0x20-0x10'):
+            with self.assertRaises(SystemExit, msg=bad):
+                self.prepare_pe('--volatile', bad)
+
     def test_hand_functions_move_into_the_window_of_a_flat_image(self):
         with tempfile.TemporaryDirectory() as d:
             lst, obj, job = os.path.join(d, 'hand.json'), os.path.join(d, 'prom.bin'), os.path.join(d, 'job')
