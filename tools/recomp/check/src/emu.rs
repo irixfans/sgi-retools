@@ -1,0 +1,417 @@
+//! Runs one routine in Unicorn and records what it did that a caller or a device could see.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+use std::rc::Rc;
+
+use anyhow::{Result, anyhow};
+use unicorn_engine::{Arch, HookType, Mips64CpuModel, Mode, Prot, RegisterMIPS as R, Unicorn};
+
+const PAGE: u64 = 0x1000;
+/// Where a routine returns to.
+pub const STOP: u32 = 0x8060_0000;
+pub const STACK_TOP: u32 = 0x8070_0000;
+const STACK: Range<u64> = 0x006f_0000..0x0071_0000;
+const INSTRUCTIONS: u64 = 20_000;
+/// Physical addresses from here up are the O2's devices; hooks do not see which segment an access used.
+const DEVICES: u64 = 0x1000_0000;
+
+/// How a routine takes and returns values, as the bits each one holds; `u64::MAX` takes two slots.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Signature {
+    pub params: Vec<u64>,
+    /// 0 for no result.
+    pub result: u64,
+}
+
+pub struct Side<'a> {
+    /// Bytes to load, by virtual address.
+    pub segments: &'a [(u32, Vec<u8>)],
+    pub entry: u32,
+    /// Addresses that belong to the routine; reaching any other is a call.
+    pub body: Range<u32>,
+    pub callees: &'a HashMap<u32, String>,
+    pub signatures: &'a HashMap<String, Signature>,
+}
+
+#[derive(Clone)]
+pub struct Case {
+    /// Argument slots: a0 to a3, then the stack from sp+16.
+    pub args: Vec<u32>,
+    /// Picks the contents of untouched memory and what callees return.
+    pub seed: u64,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub enum Value {
+    Word(u64),
+    /// A pointer into the caller's frame, which differs between compilers.
+    Stack,
+    /// A pointer to a string in the loaded bytes.
+    Text(Vec<u8>),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum End {
+    Returned(u32, u32),
+    Limit,
+    Fault(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Access {
+    pub write: bool,
+    pub address: u64,
+    pub size: usize,
+    pub value: u64,
+}
+
+#[derive(Debug)]
+pub struct Trace {
+    pub end: End,
+    pub calls: Vec<(String, Vec<Value>)>,
+    /// Device accesses, in order.
+    pub device: Vec<Access>,
+    /// Bytes left written in memory outside the stack.
+    pub ram: BTreeMap<u64, u8>,
+}
+
+/// splitmix64: the same inputs give the same bytes on both sides.
+pub fn mix(seed: u64, value: u64) -> u64 {
+    let mut z = seed.wrapping_add(value.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn physical(address: u64) -> u64 {
+    address & 0x1fff_ffff
+}
+
+fn extend(address: u32) -> u64 {
+    address as i32 as i64 as u64
+}
+
+/// A value a register or memory word may plausibly hold: a flag, a small number, a pointer or noise.
+pub fn plausible(r: u64) -> u32 {
+    match r % 6 {
+        0 => 0,
+        1 => 1,
+        2 => u32::MAX,
+        3 => (r >> 8) as u32 & 0xff,
+        4 => 0x8020_0000 | (r >> 8) as u32 & 0xfff8,
+        _ => (r >> 32) as u32,
+    }
+}
+
+struct State {
+    trace: Trace,
+    pages: Vec<u64>,
+    reads: u64,
+    steps: u64,
+    seed: u64,
+    /// Physical ranges holding the image, which the boot ROM serves from among the devices.
+    loaded: Vec<Range<u64>>,
+}
+
+fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
+    let page = physical(address) & !(PAGE - 1);
+    if state.pages.contains(&page) {
+        return true;
+    }
+    if uc.mem_map(page, PAGE, Prot::ALL).is_err() {
+        return false;
+    }
+    let bytes: Vec<u8> = (0..PAGE / 4).flat_map(|i| plausible(mix(state.seed, page + i * 4)).to_be_bytes()).collect();
+    state.pages.push(page);
+    uc.mem_write(page, &bytes).is_ok()
+}
+
+fn read_bytes(uc: &mut Unicorn<()>, state: &mut State, address: u64, len: usize) -> Vec<u8> {
+    let mut out = vec![0; len];
+    for (i, byte) in out.iter_mut().enumerate() {
+        let a = address.wrapping_add(i as u64);
+        if map(uc, state, a) {
+            let _ = uc.mem_read(physical(a), std::slice::from_mut(byte));
+        }
+    }
+    out
+}
+
+fn value(uc: &mut Unicorn<()>, loaded: &[Range<u64>], word: u64) -> Value {
+    let phys = physical(word);
+    let kernel = (0x8000_0000..0xc000_0000).contains(&(word as u32));
+    if kernel && STACK.contains(&phys) {
+        return Value::Stack;
+    }
+    if kernel && loaded.iter().any(|r| r.contains(&phys)) {
+        let mut text = Vec::new();
+        let mut byte = [0];
+        while text.len() < 256 && uc.mem_read(phys + text.len() as u64, &mut byte).is_ok() {
+            match byte[0] {
+                0 => return Value::Text(text),
+                b'\t' | b'\n' | b'\r' | 0x1b | 0x20..0x7f => text.push(byte[0]),
+                _ => break,
+            }
+        }
+    }
+    Value::Word(word)
+}
+
+const ARGS: [R; 4] = [R::A0, R::A1, R::A2, R::A3];
+const CLOBBERED: [R; 14] = [R::AT, R::V0, R::V1, R::A0, R::A1, R::A2, R::A3, R::T0, R::T1, R::T2, R::T3, R::T4, R::T8, R::T9];
+
+/// o32: four registers, then the stack from sp+16; a 64-bit value starts on an even slot.
+fn arguments(uc: &mut Unicorn<()>, state: &mut State, loaded: &[Range<u64>], sig: &Signature) -> Vec<Value> {
+    let mut slot = 0usize;
+    let mut out = Vec::new();
+    for &mask in &sig.params {
+        let width = if mask == u64::MAX { 2 } else { 1 };
+        slot += if width == 2 { slot % 2 } else { 0 };
+        let mut word = |slot: usize, uc: &mut Unicorn<()>| match ARGS.get(slot) {
+            Some(&r) => uc.reg_read(r).unwrap_or(0) as u32,
+            None => {
+                let sp = uc.reg_read(R::SP).unwrap_or(0);
+                u32::from_be_bytes(read_bytes(uc, state, sp + 4 * slot as u64, 4).try_into().unwrap())
+            }
+        };
+        out.push(if width == 2 {
+            Value::Word((word(slot, uc) as u64) << 32 | word(slot + 1, uc) as u64)
+        } else {
+            let w = word(slot, uc) as u64 & mask;
+            value(uc, loaded, w)
+        });
+        slot += width;
+    }
+    out
+}
+
+/// The byte-moving helpers a compiler emits calls to; they are not calls the original made.
+fn builtin(uc: &mut Unicorn<()>, state: &mut State, name: &str) -> bool {
+    let [a, b, n] = [R::A0, R::A1, R::A2].map(|r| uc.reg_read(r).unwrap_or(0));
+    let n = n as u32 as usize;
+    let bytes = match name {
+        "memcpy" | "memmove" if n <= 0x10000 => read_bytes(uc, state, b, n),
+        "memset" if n <= 0x10000 => vec![b as u8; n],
+        _ => return false,
+    };
+    for (i, &byte) in bytes.iter().enumerate() {
+        let at = a.wrapping_add(i as u64);
+        if map(uc, state, at) {
+            let _ = uc.mem_write(physical(at), &[byte]);
+            if !STACK.contains(&physical(at)) {
+                state.trace.ram.insert(physical(at), byte);
+            }
+        }
+    }
+    let _ = uc.reg_write(R::V0, a);
+    true
+}
+
+pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
+    let e = |x| anyhow!("unicorn: {x:?}");
+    let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | Mode::BIG_ENDIAN).map_err(e)?;
+    uc.ctl_set_cpu_model(Mips64CpuModel::R10000 as i32).map_err(e)?;
+    let trace = Trace { end: End::Limit, calls: Vec::new(), device: Vec::new(), ram: BTreeMap::new() };
+    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new() }));
+    let mut loaded = Vec::new();
+    {
+        let mut s = state.borrow_mut();
+        for (base, bytes) in side.segments {
+            let start = physical(extend(*base));
+            for page in (start & !(PAGE - 1)..start + bytes.len() as u64).step_by(PAGE as usize) {
+                if !s.pages.contains(&page) {
+                    uc.mem_map(page, PAGE, Prot::ALL).map_err(e)?;
+                    s.pages.push(page);
+                }
+            }
+            uc.mem_write(start, bytes).map_err(e)?;
+            loaded.push(start..start + bytes.len() as u64);
+        }
+        s.loaded.clone_from(&loaded);
+        map(&mut uc, &mut s, extend(STOP));
+    }
+
+    let junk = |i: u64| extend(mix(case.seed, 0x1000 + i) as u32);
+    for (i, r) in (1..32).zip([
+        R::AT, R::V0, R::V1, R::A0, R::A1, R::A2, R::A3, R::T0, R::T1, R::T2, R::T3, R::T4, R::T5, R::T6, R::T7, R::S0,
+        R::S1, R::S2, R::S3, R::S4, R::S5, R::S6, R::S7, R::T8, R::T9, R::K0, R::K1, R::GP, R::SP, R::FP, R::RA,
+    ]) {
+        uc.reg_write(r, junk(i)).map_err(e)?;
+    }
+    for (r, v) in ARGS.iter().zip(&case.args) {
+        uc.reg_write(*r, extend(*v)).map_err(e)?;
+    }
+    for (slot, v) in case.args.iter().enumerate().skip(4) {
+        let at = extend(STACK_TOP + 4 * slot as u32);
+        map(&mut uc, &mut state.borrow_mut(), at);
+        uc.mem_write(physical(at), &v.to_be_bytes()).map_err(e)?;
+    }
+    uc.reg_write(R::SP, extend(STACK_TOP)).map_err(e)?;
+    uc.reg_write(R::RA, extend(STOP)).map_err(e)?;
+    uc.reg_write(R::CP0_STATUS, 0x3440_00e0).map_err(e)?;
+
+    let s = state.clone();
+    uc.add_mem_hook(HookType::MEM_INVALID, 1, 0, move |uc, _, address, _, _| map(uc, &mut s.borrow_mut(), address)).map_err(e)?;
+
+    let s = state.clone();
+    uc.add_mem_hook(HookType::MEM_READ | HookType::MEM_WRITE, 1, 0, move |uc, kind, address, size, written| {
+        let mut s = s.borrow_mut();
+        let write = matches!(kind, unicorn_engine::MemType::WRITE);
+        let phys = physical(address);
+        if STACK.contains(&phys) || !map(uc, &mut s, address) {
+            return true;
+        }
+        let mut value = written as u64 & (u64::MAX >> (64 - 8 * size.min(8)));
+        if phys >= DEVICES && !s.loaded.iter().any(|r| r.contains(&phys)) {
+            if !write {
+                // a device register changes between reads, so a polling loop can end
+                s.reads += 1;
+                value = mix(s.seed, phys ^ s.reads << 40) & (u64::MAX >> (64 - 8 * size.min(8)));
+                let _ = uc.mem_write(phys, &value.to_be_bytes()[8 - size.min(8)..]);
+            }
+            s.trace.device.push(Access { write, address: phys, size, value });
+        } else if write {
+            for (i, byte) in value.to_be_bytes()[8 - size.min(8)..].iter().enumerate() {
+                s.trace.ram.insert(phys + i as u64, *byte);
+            }
+        }
+        true
+    })
+    .map_err(e)?;
+
+    let s = state.clone();
+    let body = side.body.clone();
+    let (callees, signatures) = (side.callees.clone(), side.signatures.clone());
+    uc.add_code_hook(1, 0, move |uc, pc, _| {
+        let pc = pc as u32;
+        let mut s = s.borrow_mut();
+        s.steps += 1;
+        if s.steps > INSTRUCTIONS {
+            let _ = uc.emu_stop();
+            return;
+        }
+        if body.contains(&pc) || pc == STOP {
+            return;
+        }
+        let name = callees.get(&pc).cloned().unwrap_or_else(|| format!("FUN_{pc:08x}"));
+        let back = uc.reg_read(R::RA).unwrap_or(0);
+        if signatures.contains_key(&name) || !builtin(uc, &mut s, &name) {
+            let sig = signatures.get(&name).cloned().unwrap_or_default();
+            let args = arguments(uc, &mut s, &loaded, &sig);
+            s.trace.calls.push((name.clone(), args));
+            let r = mix(s.seed, 0x2000 + s.trace.calls.len() as u64);
+            for (i, reg) in CLOBBERED.iter().enumerate() {
+                let _ = uc.reg_write(*reg, extend(mix(r, i as u64) as u32));
+            }
+            let _ = uc.reg_write(R::V0, extend(plausible(r)));
+        }
+        let _ = uc.reg_write(R::PC, back);
+    })
+    .map_err(e)?;
+
+    let run = uc.emu_start(extend(side.entry), extend(STOP), 0, 0);
+    let end = match (run, uc.reg_read(R::PC).map_err(e)?) {
+        (Ok(()), pc) if pc as u32 == STOP => {
+            End::Returned(uc.reg_read(R::V0).map_err(e)? as u32, uc.reg_read(R::V1).map_err(e)? as u32)
+        }
+        (Ok(()), _) => End::Limit,
+        (Err(x), pc) => End::Fault(format!("{x:?} at {:#010x}", pc as u32)),
+    };
+    drop(uc);
+    let mut trace = Rc::try_unwrap(state).map_err(|_| anyhow!("hooks outlived the engine"))?.into_inner().trace;
+    trace.end = end;
+    Ok(trace)
+}
+
+/// The first difference a caller or a device could tell apart, as a short cause.
+pub fn difference(original: &Trace, rewrite: &Trace, result: u64) -> Option<&'static str> {
+    match (&original.end, &rewrite.end) {
+        (End::Returned(a0, a1), End::Returned(b0, b1)) => {
+            let whole = |v0: u32, v1: u32| if result == u64::MAX { (v0 as u64) << 32 | v1 as u64 } else { v0 as u64 };
+            if whole(*a0, *a1) & result != whole(*b0, *b1) & result {
+                return Some("return value");
+            }
+        }
+        (End::Returned(..), End::Fault(_)) => return Some("rewrite faults"),
+        (End::Returned(..), End::Limit) => return Some("rewrite does not return"),
+        _ => return Some("original does not return"),
+    }
+    if original.calls.iter().map(|c| &c.0).ne(rewrite.calls.iter().map(|c| &c.0)) {
+        Some("calls")
+    } else if original.calls != rewrite.calls {
+        Some("call arguments")
+    } else if original.device != rewrite.device {
+        Some("device accesses")
+    } else if original.ram != rewrite.ram {
+        Some("memory writes")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AT: u32 = 0x8100_0000;
+
+    fn run(words: &[u32], a0: u32) -> Trace {
+        let segments = [(AT, words.iter().flat_map(|w| w.to_be_bytes()).collect())];
+        let callees = HashMap::from([(0x8100_1000, "helper".to_string())]);
+        let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u32::MAX.into()], result: u32::MAX.into() })]);
+        let body = AT..AT + 4 * words.len() as u32;
+        let side = Side { segments: &segments, entry: AT, body, callees: &callees, signatures: &signatures };
+        execute(&side, &Case { args: vec![a0], seed: 7 }).unwrap()
+    }
+
+    const JR_RA: u32 = 0x03e0_0008;
+    const NOP: u32 = 0;
+
+    #[test]
+    fn returns_v0() {
+        // jr ra; addiu v0,a0,1
+        assert!(matches!(run(&[JR_RA, 0x2482_0001], 41).end, End::Returned(42, _)));
+    }
+
+    #[test]
+    fn a_store_to_ram_is_a_memory_write_and_one_to_a_device_an_access() {
+        // sw a0,0(a1) through KSEG0 then KSEG1: lui at,0x8030; sw a0,0(at); lui at,0xb400; sw a0,4(at)
+        let t = run(&[0x3c01_8030, 0xac24_0000, 0x3c01_b400, 0xac24_0004, JR_RA, NOP], 0x0102_0304);
+        assert_eq!(t.ram.into_iter().collect::<Vec<_>>(), [(0x30_0000, 1), (0x30_0001, 2), (0x30_0002, 3), (0x30_0003, 4)]);
+        assert_eq!(t.device, [Access { write: true, address: 0x1400_0004, size: 4, value: 0x0102_0304 }]);
+    }
+
+    #[test]
+    fn two_reads_of_a_device_register_give_different_values() {
+        // lui at,0xb400; lw v0,0(at); lw v1,0(at)
+        let t = run(&[0x3c01_b400, 0x8c22_0000, 0x8c23_0000, JR_RA, NOP], 0);
+        let End::Returned(a, b) = t.end else { panic!("{:?}", t.end) };
+        assert_ne!(a, b);
+        assert_eq!(t.device.iter().map(|d| d.value as u32).collect::<Vec<_>>(), [a, b]);
+    }
+
+    #[test]
+    fn a_jump_out_of_the_routine_is_a_call_that_comes_back() {
+        // addiu sp,-24; sw ra,16(sp); jal helper; addiu a0,a0,1; lw ra,16(sp); jr ra; addiu sp,24
+        let t = run(&[0x27bd_ffe8, 0xafbf_0010, 0x0c40_0400, 0x2484_0001, 0x8fbf_0010, JR_RA, 0x27bd_0018], 4);
+        assert_eq!(t.calls, [("helper".to_string(), vec![Value::Word(5)])]);
+        assert!(matches!(t.end, End::Returned(..)), "{:?}", t.end);
+        assert!(t.ram.is_empty(), "stack writes are private: {:?}", t.ram);
+    }
+
+    #[test]
+    fn a_loop_that_never_ends_stops_at_the_limit() {
+        // b .; nop
+        assert_eq!(run(&[0x1000_ffff, NOP], 0).end, End::Limit);
+    }
+
+    #[test]
+    fn differences_are_found() {
+        let (a, b) = (run(&[JR_RA, 0x2482_0001], 1), run(&[JR_RA, 0x2482_0002], 1));
+        assert_eq!(difference(&a, &b, u32::MAX.into()), Some("return value"));
+        assert_eq!(difference(&a, &b, 0), None);
+        assert_eq!(difference(&a, &a, u32::MAX.into()), None);
+    }
+}

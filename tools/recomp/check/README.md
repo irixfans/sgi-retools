@@ -1,0 +1,15 @@
+# check
+
+Does each translated routine behave like the original? Both are run in Unicorn from the same registers and the same
+memory, and compared on the result, the calls made and their arguments, the device accesses in order, and the bytes left
+written. Callees are not run: each returns a made-up value, the same on both sides.
+
+```sh
+tools/recomp/check/run.sh test
+tools/recomp/check/run.sh run --release -- --work DIR --code-map FILE --load SEGMENT=0xADDR [--load ...]
+```
+
+`DIR` is the pipeline's work directory. Only units that type-checked are run, and verdicts go to `DIR/check/results.json`.
+
+A pass means no difference on the inputs tried, which are random. A routine whose original never returns on them is
+reported as unchecked, as is one that needs privileged instructions. So far only 32-bit big-endian images (the O2) work.
