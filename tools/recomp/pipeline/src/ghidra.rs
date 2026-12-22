@@ -19,6 +19,19 @@ pub fn boundaries(routines: &[Routine]) -> Value {
         .collect()
 }
 
+/// Ghidra's C parser rejects a header of nothing but comments, which a build without structs writes.
+fn declares_something(header: &str) -> bool {
+    let mut rest = header;
+    loop {
+        rest = rest.trim_start();
+        rest = match (rest.strip_prefix("/*"), rest.strip_prefix("//")) {
+            (Some(block), _) => block.split_once("*/").map_or("", |(_, after)| after),
+            (_, Some(line)) => line.split_once('\n').map_or("", |(_, after)| after),
+            _ => return !rest.is_empty(),
+        };
+    }
+}
+
 /// The `--types` spec: the chips header, typed data and prototypes.
 pub fn types_spec(facts: &Facts) -> Value {
     let prototypes: Vec<Value> = facts
@@ -27,7 +40,7 @@ pub fn types_spec(facts: &Facts) -> Value {
         .filter_map(|r| r.prototype.as_ref().map(|p| json!({"address": format!("{:#x}", r.address), "prototype": p})))
         .collect();
     json!({
-        "headers": facts.types.as_ref().map(|_| vec!["types.h"]).unwrap_or_default(),
+        "headers": facts.types.as_deref().filter(|t| declares_something(t)).map(|_| vec!["types.h"]).unwrap_or_default(),
         "globals": facts.data.iter().map(|d| json!({"address": d.address.address, "type": d.ty, "name": d.name})).collect::<Vec<_>>(),
         "prototypes": prototypes,
     })
@@ -199,6 +212,13 @@ mod tests {
     #[test]
     fn boundaries_end_at_address_plus_size() {
         assert_eq!(boundaries(&[routine(0xbfc00000, "a", None)])[0]["end"], "0xbfc00010");
+    }
+
+    #[test]
+    fn a_header_of_only_comments_declares_nothing() {
+        assert!(!declares_something("/* built */\n// nothing\n\n"));
+        assert!(!declares_something(""));
+        assert!(declares_something("/* built */\ntypedef int t;\n"));
     }
 
     #[test]

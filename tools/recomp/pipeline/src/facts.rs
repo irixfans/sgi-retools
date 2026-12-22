@@ -118,9 +118,35 @@ pub fn load(chips: &Path, pin: &str, map: &str) -> Result<Facts> {
     Ok(Facts { routines, data, types: show(chips, pin, &format!("{map}.types.h"))? })
 }
 
+/// The same from the directory a `promkit build` wrote, which names its files after the image.
+pub fn load_built(dir: &Path, map: &str) -> Result<Facts> {
+    let stem = Path::new(map).file_name().with_context(|| format!("no file name in {map}"))?.to_string_lossy();
+    let code = dir.join(format!("{stem}.code.json"));
+    let text = std::fs::read_to_string(&code).with_context(|| format!("cannot read {}", code.display()))?;
+    let (routines, data) = parse_code_map(&text)?;
+    let types = match std::fs::read_to_string(dir.join(format!("{stem}.types.h"))) {
+        Ok(types) => Some(types),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Facts { routines, data, types })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_directory_is_read_by_image_name_with_types_optional() {
+        let dir = std::env::temp_dir().join(format!("sgi-facts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("p.image.code.json"), map(&row("0x1000", "0x10", ""))).unwrap();
+        let facts = load_built(&dir, "software/firmware/x/generated/p.image").unwrap();
+        assert_eq!((facts.routines[0].address, facts.types), (0x1000, None));
+        std::fs::write(dir.join("p.image.types.h"), "typedef int t;").unwrap();
+        assert_eq!(load_built(&dir, "p.image").unwrap().types.as_deref(), Some("typedef int t;"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn map(rows: &str) -> String {
         format!(r#"{{"functions":[{rows}]}}"#)

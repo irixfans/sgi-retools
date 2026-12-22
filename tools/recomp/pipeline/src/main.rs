@@ -11,7 +11,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
-const USAGE: &str = "usage: sgi-recomp ghidra|translate --image-config FILE --chips DIR --work DIR [--retools DIR] [--cpus N]
+const USAGE: &str = "usage: sgi-recomp ghidra|translate --image-config FILE (--chips DIR | --facts DIR) --work DIR [--retools DIR] [--cpus N]
+  --facts is the --out directory of `promkit build`; --chips reads chips at the pin
   ghidra also wants --images DIR, the directory holding the PROM images";
 
 fn main() -> Result<()> {
@@ -28,8 +29,12 @@ fn main() -> Result<()> {
     }
     let retools = options.get("--retools").map_or_else(|| PathBuf::from("."), PathBuf::from).canonicalize()?;
     let image = config::load(&path("--image-config")?)?;
-    let pin = std::fs::read_to_string(retools.join("tools/recomp/chips.pin")).context("no tools/recomp/chips.pin; give --retools")?;
-    let facts = facts::load(&path("--chips")?, pin.trim(), &image.code_map)?;
+    let facts = if options.contains_key("--facts") {
+        facts::load_built(&path("--facts")?, &image.code_map)?
+    } else {
+        let pin = std::fs::read_to_string(retools.join("tools/recomp/chips.pin")).context("no tools/recomp/chips.pin; give --retools")?;
+        facts::load(&path("--chips")?, pin.trim(), &image.code_map)?
+    };
     let work = path("--work")?;
     std::fs::create_dir_all(&work)?;
     let in_git = std::process::Command::new("git").arg("-C").arg(&work).args(["rev-parse", "--is-inside-work-tree"]).output()?;
