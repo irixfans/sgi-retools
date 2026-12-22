@@ -24,4 +24,9 @@ A 64-bit window's base is its region's `base_formula` at nasid 0 and widget 0. A
 `variable_shift`, the lowest shift of one, and a `NodeWindow` in `registers.rs`. A region with no formula, or with a
 `base_note`, is skipped; a formula outside the map's grammar is an error.
 
+A row that lies inside another unit's row with the same formula, where that row has `base = 0`, is not a window. Its
+unit's offsets are offsets in the outer window, and its registers join the outer window and the outer unit's module in
+`registers.rs`. Where two registers share an offset or a name, the outer unit's wins, then the nested units in name order.
+A nested register outside its unit's rows is skipped.
+
 Test with `tools/recomp/cargo test -p sgi-rulesgen`.

@@ -77,6 +77,9 @@ struct Region {
     access_widths: Option<Vec<i64>>,
     base_formula: Option<String>,
     base_note: Option<String>,
+    /// `base` as the map states it, before the formula places it.
+    #[serde(skip)]
+    offset: u64,
     /// Lowest shift of a run-time variable in the formula.
     #[serde(skip)]
     shift: Option<u32>,
@@ -130,9 +133,22 @@ struct Address {
 }
 
 /// The registers of one unit that a window can name, in offset order.
+#[derive(Default)]
 struct Registers {
     offsets: BTreeMap<u64, (String, Option<(u64, u64)>)>,
     widths: BTreeSet<i64>,
+}
+
+impl Registers {
+    fn add(&mut self, unit: &str, offset: u64, name: String, array: Option<(u64, u64)>, skipped: &mut Vec<String>) {
+        if let Some((taken, _)) = self.offsets.get(&offset) {
+            skipped.push(format!("{unit}: {name} shares offset {offset:#x} with {taken}"));
+        } else if self.offsets.values().any(|(n, _)| *n == name) {
+            skipped.push(format!("{unit}: a second register named {name}"));
+        } else {
+            self.offsets.insert(offset, (name, array));
+        }
+    }
 }
 
 fn hex(text: &str) -> Result<u64> {
@@ -157,20 +173,13 @@ fn registers(units: &[String], regions: &[Region], skipped: &mut Vec<String>) ->
             let space = row.space.clone().unwrap_or_else(|| row.unit.clone());
             // another unit's window only where the map puts this one inside it; else a sub-space that shares its name
             let key = if space == row.unit || inside(regions, &row.unit, &space) { space } else { format!("{}/{space}", row.unit) };
-            let entry = all.entry(key).or_insert_with(|| Registers { offsets: BTreeMap::new(), widths: BTreeSet::new() });
+            let entry = all.entry(key).or_default();
             entry.widths.extend(row.width);
-            let name = identifier(&row.name);
-            if let Some((taken, _)) = entry.offsets.get(&offset) {
-                skipped.push(format!("{}: {name} shares offset {offset:#x} with {taken}", row.unit));
-            } else if entry.offsets.values().any(|(n, _)| *n == name) {
-                skipped.push(format!("{}: a second register named {name}", row.unit));
-            } else {
-                let array = match (row.count, row.stride) {
-                    (Some(count), Some(stride)) if count > 1 => Some((stride, count)),
-                    _ => None,
-                };
-                entry.offsets.insert(offset, (name, array));
-            }
+            let array = match (row.count, row.stride) {
+                (Some(count), Some(stride)) if count > 1 => Some((stride, count)),
+                _ => None,
+            };
+            entry.add(&row.unit, offset, identifier(&row.name), array, skipped);
         }
     }
     Ok(all)
@@ -184,13 +193,57 @@ fn place(regions: Vec<Region>, skipped: &mut Vec<String>) -> Result<Vec<Region>>
             skipped.push(format!("{}: {note}", region.name));
         } else if let Some(text) = &region.base_formula {
             let term = formula::eval(text, region.base).with_context(|| format!("{}: base_formula {text:?}", region.name))?;
-            (region.base, region.shift) = (term.value, term.shift);
+            (region.offset, region.base, region.shift) = (region.base, term.value, term.shift);
             placed.push(region);
         } else {
             skipped.push(format!("{}: no base_formula", region.name));
         }
     }
     Ok(placed)
+}
+
+/// A row inside another unit's row that starts the window adds registers to it; their offsets already count from the window.
+fn nest(mut regions: Vec<Region>, units: &mut BTreeMap<String, Registers>, skipped: &mut Vec<String>) -> Vec<Region> {
+    let mut nested: BTreeMap<(String, String), Vec<std::ops::Range<u64>>> = BTreeMap::new();
+    let hosts: Vec<Option<String>> = regions
+        .iter()
+        .map(|row| {
+            let (length, end) = (row.length?, row.offset + row.length?);
+            regions
+                .iter()
+                .filter(|h| h.offset == 0 && h.unit != row.unit && h.base_formula == row.base_formula)
+                .filter(|h| h.length.is_some_and(|l| l > length && end <= l))
+                .max_by_key(|h| h.length)
+                .map(|h| h.unit.clone())
+        })
+        .collect();
+    let mut hosts = hosts.into_iter();
+    regions.retain(|row| {
+        let Some(host) = hosts.next().flatten() else { return true };
+        let rows = nested.entry((host.clone(), row.unit.clone())).or_default();
+        rows.push(row.offset..row.offset + row.length.unwrap_or(0));
+        units.entry(host).or_default().widths.extend(row.access_widths.iter().flatten());
+        false
+    });
+    for ((host, unit), rows) in nested {
+        let Some(registers) = units.get(&unit) else {
+            skipped.push(format!("{unit}: no registers described inside {host}"));
+            continue;
+        };
+        let (offsets, widths) = (registers.offsets.clone(), registers.widths.clone());
+        let window = units.entry(host.clone()).or_default();
+        window.widths.extend(widths);
+        for (offset, (name, array)) in offsets {
+            let last = offset + array.map_or(0, |(stride, count)| stride * (count - 1));
+            if rows.iter().any(|r| r.contains(&offset) && r.contains(&last)) {
+                window.add(&unit, offset, name, array, skipped);
+            } else {
+                skipped.push(format!("{unit}: {name} at {offset:#x} is outside its rows in {host}"));
+            }
+        }
+    }
+    units.retain(|_, r| !r.offsets.is_empty());
+    regions
 }
 
 fn inside(regions: &[Region], unit: &str, host: &str) -> bool {
@@ -223,7 +276,10 @@ pub fn generate(inputs: &Inputs) -> Result<Output> {
         regions = place(regions, &mut skipped)?;
     }
     regions.sort_by_key(|r| r.base);
-    let units = registers(inputs.units, &regions, &mut skipped)?;
+    let mut units = registers(inputs.units, &regions, &mut skipped)?;
+    if wide {
+        regions = nest(regions, &mut units, &mut skipped);
+    }
     let mut windows = Vec::new();
     let mut instances = Vec::new();
     for region in &regions {
@@ -613,6 +669,63 @@ space = "node-local"
             let map = WIDE_MAP.replace("0x9200000000000000 | 0x1 << 24 | base", bad);
             let error = run_wide(&map).err().unwrap_or_else(|| panic!("accepted {bad}"));
             assert!(format!("{error:#}").contains("local alias"), "{bad}: {error:#}");
+        }
+    }
+
+    const NESTED_MAP: &str = r#"
+[[region]]
+platform = "ip27"
+name = "whole window"
+base = 0x0
+length = 0x1000
+unit = "hub"
+space = "node-local"
+base_formula = "0x9200000000000000 | base"
+
+[[region]]
+platform = "ip27"
+name = "inner block"
+base = 0x100
+length = 0x100
+unit = "extra"
+space = "node-local"
+base_formula = "0x9200000000000000 | base"
+access_widths = [32]
+
+[[region]]
+platform = "ip27"
+name = "array inside the inner block"
+base = 0x180
+length = 0x10
+unit = "views"
+space = "node-local"
+base_formula = "0x9200000000000000 | base"
+"#;
+
+    #[test]
+    fn a_row_inside_a_whole_window_row_names_its_registers_in_that_window() {
+        let row = |name: &str, offset: u64, count: u64| format!(r#"{{"unit":"UNIT","kind":"register","name":"{name}","offset":{offset},"width":64,"count":{count},"stride":8,"space":null}}"#);
+        let units = [
+            unit("hub", &[row("status", 8, 1), row("first", 0x100, 1)].join(",")),
+            // offsets count from the window, not from the nested row
+            unit("extra", &[row("first_again", 0x100, 1), row("status", 0x108, 1), row("wid", 0x110, 1), row("stray", 0x200, 1), row("long", 0x1f8, 2)].join(",")),
+            unit("views", &row("table", 0x180, 2)),
+        ];
+        let project = Project { runtime: "rt".into(), registers: "regs".into() };
+        let out = generate(&Inputs { abi: "n64", platform: "ip27", address_map: NESTED_MAP, units: &units, code_map: CODE, project: &project }).unwrap();
+        let r: toml::Table = out.rules.parse().unwrap();
+        let windows = r["window"].as_array().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["registers"].as_str(), Some("regs::hub"));
+        assert_eq!(windows[0]["widths"].as_array().unwrap().iter().map(|w| w.as_integer().unwrap()).collect::<Vec<_>>(), [32, 64]);
+        let offsets = windows[0]["offsets"].as_table().unwrap();
+        assert_eq!(offsets.keys().collect::<Vec<_>>(), ["0x100", "0x110", "0x180", "0x8"]);
+        assert_eq!(offsets["0x110"].as_str(), Some("WID"));
+        assert_eq!(offsets["0x180"]["name"].as_str(), Some("TABLE"));
+        assert!(out.registers.contains("pub const WID: u32 = 0x110;") && !out.registers.contains("pub mod extra"), "{}", out.registers);
+        for line in ["extra: FIRST_AGAIN shares offset 0x100 with FIRST", "extra: a second register named STATUS",
+                     "extra: STRAY at 0x200 is outside its rows in hub", "extra: LONG at 0x1f8 is outside its rows in hub"] {
+            assert!(out.skipped.iter().any(|s| s == line), "{line}: {:?}", out.skipped);
         }
     }
 }
