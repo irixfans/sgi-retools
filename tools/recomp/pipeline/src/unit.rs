@@ -15,6 +15,13 @@ pub struct Global {
     pub size: u64,
 }
 
+/// The widest access the routine makes at an address.
+#[derive(Debug, Deserialize, Clone)]
+pub struct Access {
+    pub address: String,
+    pub size: u64,
+}
+
 /// Pseudo-operations Ghidra prints for instructions with no C form, and how to declare them.
 const PSEUDO_OPS: &[(&str, &str)] = &[
     ("setCopReg", "void setCopReg(int, int, unsigned long long, ...);"),
@@ -105,6 +112,22 @@ fn c_type(ty: &str, size: u64) -> String {
     }
 }
 
+/// The address and signedness in a name Ghidra makes up, such as `_DAT_81000000` or `iRambf000040`.
+fn made_up(name: &str) -> Option<(u64, bool)> {
+    let (prefix, digits) = match name.strip_prefix('_') {
+        Some(rest) => ("", rest.strip_prefix("DAT_").or_else(|| rest.strip_prefix("UNK_"))?),
+        None => name.split_once("Ram")?,
+    };
+    if !prefix.chars().all(|c| c.is_ascii_lowercase()) || digits.len() < 8 {
+        return None;
+    }
+    Some((u64::from_str_radix(digits, 16).ok()?, matches!(prefix, "i" | "l")))
+}
+
+fn hex(text: &str) -> u64 {
+    u64::from_str_radix(text.trim_start_matches("0x"), 16).unwrap_or(0)
+}
+
 fn is_volatile(address: u64, volatile: &[(u64, u64)]) -> bool {
     volatile.iter().any(|&(lo, hi)| lo <= address && address < hi)
 }
@@ -120,7 +143,7 @@ pub struct Context<'a> {
 }
 
 /// The translation unit for the routine `name` whose Ghidra C is `c`.
-pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global]) -> String {
+pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &[Access]) -> String {
     let used = identifiers(c);
     let mut out = String::from(PRELUDE);
     if let Some(types) = ctx.types {
@@ -140,14 +163,25 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global]) -> String {
         }
     }
     let suffix = if ctx.pointer_bytes == 8 { "UL" } else { "U" };
-    for g in globals {
-        if !used.contains(g.name.as_str()) || ctx.signatures.contains_key(g.name.as_str()) {
-            continue;
-        }
-        let address = u64::from_str_radix(g.address.trim_start_matches("0x"), 16).unwrap_or(0);
+    // A constant address, so the rewrite rules and the checker see every access.
+    let mut define = |name: &str, ty: &str, address: u64| {
         let volatile = if is_volatile(address, ctx.volatile) { "volatile " } else { "" };
-        // A constant address, so the rewrite rules and the checker see every access.
-        out.push_str(&format!("#define {} (*({volatile}__typeof__({}) *){}{suffix})\n", g.name, c_type(&g.ty, g.size), g.address));
+        out.push_str(&format!("#define {name} (*({volatile}__typeof__({ty}) *){address:#x}{suffix})\n"));
+    };
+    let mut declared = BTreeSet::new();
+    for g in globals {
+        if used.contains(g.name.as_str()) && !ctx.signatures.contains_key(g.name.as_str()) {
+            define(&g.name, &c_type(&g.ty, g.size), hex(&g.address));
+            declared.insert(g.name.as_str());
+        }
+    }
+    for id in used.iter().filter(|id| !declared.contains(*id)) {
+        let Some((address, signed)) = made_up(id) else { continue };
+        let Some(size) = accesses.iter().find(|a| hex(&a.address) == address).map(|a| a.size) else { continue };
+        let known = globals.iter().find(|g| hex(&g.address) == address && g.size == size && !g.ty.starts_with("undefined"));
+        if let Some(ty) = known.map(|g| c_type(&g.ty, size)).or_else(|| sized(size as u32, signed).map(str::to_owned)) {
+            define(id, &ty, address);
+        }
     }
     for id in &used {
         if *id != name && let Some(signature) = ctx.signatures.get(id) {
@@ -178,13 +212,29 @@ mod tests {
         let signatures = BTreeMap::from([("me", "void me(void)"), ("other", "int other(int a)"), ("unused", "void unused(void)")]);
         let ctx = Context { signatures: &signatures, volatile: &[(0xa000_0000, 0xbfc0_0000)], types: None, pointer_bytes: 4 };
         let globals = [global("DAT_bf000000", "0xbf000000", "undefined4", 4), global("s_hi", "0x81000100", "string", 3)];
-        let unit = build(&ctx, "me", "void me(void) { DAT_bf000000 = other(1); f(s_hi); x = CONCAT44(a, b); }", &globals);
+        let unit = build(&ctx, "me", "void me(void) { DAT_bf000000 = other(1); f(s_hi); x = CONCAT44(a, b); }", &globals, &[]);
         assert!(unit.contains("#define DAT_bf000000 (*(volatile __typeof__(undefined4) *)0xbf000000U)"));
         assert!(unit.contains("#define s_hi (*(__typeof__(char[3]) *)0x81000100U)"));
         assert!(unit.contains("int other(int a);"));
         assert!(unit.contains("#define CONCAT44(h, l)"));
         assert!(!unit.contains("unused"));
         assert!(!unit.contains("void me(void);"));
+    }
+
+    #[test]
+    fn declares_names_made_from_addresses_at_the_accessed_width() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[(0xbf00_0000, 0xbfc0_0000)], types: None, pointer_bytes: 4 };
+        let globals = [global("UNK_bf000038", "0xbf000038", "undefined8", 8), global("DAT_81000000", "0x81000000", "undefined", 1)];
+        let access = |a: &str, size| Access { address: a.into(), size };
+        let accesses = [access("0xbf000038", 8), access("0x81000000", 4), access("0x81000010", 2)];
+        let c = "void me(void) { uRambf000038 = _DAT_81000000 + iRam0000000081000010 + lRam81000020 + uRegister00000f0; }";
+        let unit = build(&ctx, "me", c, &globals, &accesses);
+        assert!(unit.contains("#define uRambf000038 (*(volatile __typeof__(ulonglong) *)0xbf000038U)"));
+        assert!(unit.contains("#define _DAT_81000000 (*(__typeof__(uint) *)0x81000000U)"));
+        assert!(unit.contains("#define iRam0000000081000010 (*(__typeof__(short) *)0x81000010U)"));
+        // No width, no declaration: better a compile error than a guess.
+        assert!(!unit.contains("#define lRam81000020") && !unit.contains("#define uRegister"));
     }
 
     #[test]

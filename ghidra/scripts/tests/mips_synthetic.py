@@ -11,6 +11,7 @@
                                          equal in their first ten columns and four columns longer
   mips_synthetic.py check-hand DIR       check DIR/hand.tsv, what HandProbe.java saw around ReHandFunctions.java
   mips_synthetic.py check-twice A B      two runs' result files are identical, but for the export's timings
+  mips_synthetic.py check-accesses FILE  the export gives the width of the globals one fixture function touches
   mips_synthetic.py check-names FILE...  every identifier in the export's C is known or on the decompiler list
   mips_synthetic.py check-xref DIR P     compare DIR/xref-P/xref-*.jsonl (ReXrefExport's records) with the walks'
                                          expected ones, the hardware flags and the one string reference
@@ -359,6 +360,19 @@ def check_proto(out):
     return 0 if ok else 1
 
 
+def check_accesses(path):
+    """The export gives the width of each global the C names by address, which the symbol list may not."""
+    import json
+    rows = [json.loads(l) for l in open(path)]
+    got = {(a['address'], a['size']) for r in rows if r['address'] == '0xbfc00100' for a in r.get('accesses', [])}
+    want = {('0xbf000030', 1), ('0xbf000038', 8), ('0xbf000040', 4)}
+    if not want <= got:
+        print('FAIL accesses: got %s, want %s among them' % (sorted(got), sorted(want)))
+        return 1
+    print('PASS accesses: global widths exported')
+    return 0
+
+
 def check_hand(out):
     def rows(name):
         return [tuple(l.split('\t')[1:]) for l in open(os.path.join(out, 'hand.tsv')).read().splitlines()
@@ -586,6 +600,8 @@ def main(argv):
         return check_twice(argv[2], argv[3])
     if argv[1] == 'check-names':
         return check_names(*argv[2:])
+    if argv[1] == 'check-accesses':
+        return check_accesses(argv[2])
     if argv[1] == 'check-proto':
         return check_proto(argv[2])
     if argv[1] == 'check-hand':

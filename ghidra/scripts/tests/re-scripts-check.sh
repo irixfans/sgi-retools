@@ -102,6 +102,7 @@ python3 $T/mips_synthetic.py check-xref "$out/xref-mips" "" || status=1
 python3 $T/mips_synthetic.py check-budget "$out" || status=1
 python3 $T/mips_synthetic.py check-hand "$out" || status=1
 python3 $T/mips_synthetic.py check-proto "$out/proto" || status=1
+python3 $T/mips_synthetic.py check-accesses "$out/export/functions.jsonl" || status=1
 python3 $T/mips_synthetic.py check-names "$out/export/functions.jsonl" "$out/export-ia64/functions.jsonl" || status=1
 for p in mips ia64; do
     python3 $T/mips_synthetic.py check-golden "$out" $T/golden $p || status=1

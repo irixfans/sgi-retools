@@ -52,6 +52,10 @@ import ghidra.program.model.data.*;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.pcode.HighFunction;
+import java.util.TreeMap;
+import ghidra.program.model.pcode.Varnode;
+import ghidra.program.model.pcode.PcodeOpAST;
+import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.pcode.HighSymbol;
 import ghidra.program.model.listing.Parameter;
 import ghidra.program.model.listing.ParameterImpl;
@@ -438,6 +442,33 @@ public class ReDecompileExport extends GhidraScript {
         return out;
     }
 
+    /* The widest access at each memory address, for names the C makes up that the symbol list lacks. */
+    private List<Map<String, Object>> accesses(HighFunction high) {
+        Map<Address, Integer> widest = new TreeMap<>();
+        if (high != null) {
+            java.util.Iterator<PcodeOpAST> ops = high.getPcodeOps();
+            while (ops.hasNext()) {
+                PcodeOpAST op = ops.next();
+                // The first input of a branch or call is its target, not data.
+                int first = op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.BRANCH
+                    || op.getOpcode() == PcodeOp.CBRANCH ? 1 : 0;
+                for (int i = first; i < op.getNumInputs(); i++) {
+                    access(widest, op.getInput(i));
+                }
+                access(widest, op.getOutput());
+            }
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        widest.forEach((address, size) -> out.add(Map.of("address", hex(address), "size", size)));
+        return out;
+    }
+
+    private void access(Map<Address, Integer> widest, Varnode v) {
+        if (v != null && v.getAddress().isMemoryAddress()) {
+            widest.merge(v.getAddress(), v.getSize(), Math::max);
+        }
+    }
+
     private Map<String, Object> record(DecompInterface engine, Function function, int timeout) {
         Map<String, Object> row = new LinkedHashMap<>();
         Symbol symbol = function.getSymbol();
@@ -469,6 +500,7 @@ public class ReDecompileExport extends GhidraScript {
         else {
             row.put("c", result.c());
             row.put("globals", globals(result.raw.getHighFunction()));
+            row.put("accesses", accesses(result.raw.getHighFunction()));
         }
         row.put("warnings", warnings);
         return row;

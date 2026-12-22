@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::config::Image;
 use crate::facts::parse_hex;
-use crate::unit::{self, Global};
+use crate::unit::{self, Access, Global};
 
 /// The patched transpiler (jamesb/c2rust, branch sgi-volatile).
 const C2RUST_IMAGE: &str = "localhost/c2rust-sgi-volatile";
@@ -29,6 +29,8 @@ struct Function {
     c: Option<String>,
     #[serde(default)]
     globals: Vec<Global>,
+    #[serde(default)]
+    accesses: Vec<Access>,
 }
 
 #[derive(Deserialize)]
@@ -46,8 +48,8 @@ struct Row {
 fn clang_flags(abi: &str) -> Result<&'static str> {
     // c2rust parses for the host otherwise, which changes `long` and pointer sizes.
     Ok(match abi {
-        "o32" => "--target=mips-unknown-linux-gnu -march=mips3 -mabi=32 -ffreestanding -w",
-        "n64" => "--target=mips64-unknown-linux-gnuabi64 -march=mips4 -ffreestanding -w",
+        "o32" => "--target=mips-unknown-linux-gnu -march=mips3 -mabi=32 -ffreestanding -w -Wno-int-conversion -Wno-incompatible-function-pointer-types",
+        "n64" => "--target=mips64-unknown-linux-gnuabi64 -march=mips4 -ffreestanding -w -Wno-int-conversion -Wno-incompatible-function-pointer-types",
         other => bail!("unknown abi {other}"),
     })
 }
@@ -98,7 +100,7 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     for row in &routines {
         let f = by_address[&parse_hex(&row.address)?];
         let c = f.c.as_deref().context("an ok routine has no C")?;
-        std::fs::write(out.join(format!("r_{}.c", &row.address[2..])), unit::build(&context, &f.name, c, &f.globals))?;
+        std::fs::write(out.join(format!("r_{}.c", &row.address[2..])), unit::build(&context, &f.name, c, &f.globals, &f.accesses))?;
     }
     let script = format!("ls r_*.c | xargs -P{jobs} -I F sh -c 'c2rust-file F {} > F.log 2>&1 || true'", clang_flags(&image.abi)?);
     let status = Command::new("podman")
