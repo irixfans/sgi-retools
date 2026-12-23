@@ -383,13 +383,25 @@ pub fn generate(inputs: &Inputs) -> Result<Output> {
         writeln!(out, "\npub mod {unit} {{")?;
         for (offset, Register { name, array, .. }) in &registers.offsets {
             match array {
-                Some((stride, _)) => writeln!(out, "    pub const fn {name}(i: u32) -> u32 {{\n        {offset:#x} + i * {stride:#x}\n    }}")?,
+                Some((stride, _)) => writeln!(out, "    pub const fn {name}(i: u32) -> u32 {{\n        {}\n    }}", element(*offset, *stride))?,
                 None => writeln!(out, "    pub const {name}: u32 = {offset:#x};")?,
             }
         }
         out.push_str("}\n");
     }
     Ok(Output { rules: toml::to_string(&rules)?, registers: out, skipped })
+}
+
+/// The offset of element `i`, without the no-op terms clippy rejects.
+fn element(offset: u64, stride: u64) -> String {
+    let scaled = match stride {
+        1 => "i".to_string(),
+        _ => format!("i * {stride:#x}"),
+    };
+    match offset {
+        0 => scaled,
+        _ => format!("{offset:#x} + {scaled}"),
+    }
 }
 
 #[cfg(test)]
@@ -534,6 +546,14 @@ kind = "registers"
         assert_eq!(names["0x81000000"].as_str(), Some("start"));
         // the image packer puts the tables in the CPU's byte order, so a read rule would reverse them again
         assert!(r.get("data").is_none());
+    }
+
+    #[test]
+    fn element_offsets_have_no_identity_terms() {
+        assert_eq!(element(0x8, 1), "0x8 + i");
+        assert_eq!(element(0, 0x20), "i * 0x20");
+        assert_eq!(element(0, 1), "i");
+        assert_eq!(element(0x200, 8), "0x200 + i * 0x8");
     }
 
     #[test]
