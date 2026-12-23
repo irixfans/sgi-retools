@@ -386,6 +386,14 @@ mod tests {
     }
 
     #[test]
+    fn a_stack_address_stored_to_a_device_is_any_stack_address() {
+        // lui t0,0xbf00; addiu t1,sp,-8; jr ra; sw t1,0(t0)
+        let code = [0x3c08_bf00, 0x27a9_fff8, 0x03e0_0008, 0xad09_0000];
+        let unit = "#[no_mangle]\npub unsafe extern \"C\" fn caller() { let mut deep = [0u8; 64]; core::ptr::write_volatile(0xbf000000u32 as *mut u32, core::hint::black_box(&mut deep) as *mut _ as u32); }\n";
+        assert_eq!(verdict_of(None, &code, &[], unit, "stack-device", &Extra::default()), Verdict::Pass);
+    }
+
+    #[test]
     fn a_global_named_for_its_address_or_by_the_facts_is_that_datum() {
         // lui v0,0x8100; lw v0,16(v0); jr ra; nop; then the datum
         let code = [0x3c02_8100, 0x8c42_0010, 0x03e0_0008, 0];

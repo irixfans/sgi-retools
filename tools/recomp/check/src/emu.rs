@@ -611,15 +611,25 @@ fn same_text(original: &Trace, rewrite: &Trace, a: u64, b: u64) -> bool {
     text.is_some() && text == rewrite.texts.get(&(b & 0xffff_ffff))
 }
 
+/// Each build lays out its own frames, so only the fact of pointing into the stack is comparable.
+fn stack_address(word: u64) -> bool {
+    let word = word & 0xffff_ffff;
+    word >> 30 == 2 && STACK.contains(&(word & 0x1fff_ffff))
+}
+
+fn same_accesses(original: &[Access], rewrite: &[Access]) -> bool {
+    original.len() == rewrite.len()
+        && original.iter().zip(rewrite).all(|(a, b)| {
+            a == b || a.write && b.write && (a.address, a.size) == (b.address, b.size) && stack_address(a.value) && stack_address(b.value)
+        })
+}
+
 /// The lowest written byte that differs, where two stored stack addresses, or pointers to the same text,
 /// count as equal.
 fn first_write_apart(before: &Trace, after: &Trace) -> Option<u64> {
     let (original, rewrite) = (&before.ram, &after.ram);
     let text = |at: u64| word(original, at).zip(word(rewrite, at)).is_some_and(|(a, b)| same_text(before, after, a, b));
-    // Each build lays out its own frames, so only the fact of pointing into the stack is comparable.
-    let stack = |ram: &BTreeMap<u64, u8>, at: u64| {
-        word(ram, at).is_some_and(|w| w >> 30 == 2 && STACK.contains(&(w & 0x1fff_ffff)))
-    };
+    let stack = |ram: &BTreeMap<u64, u8>, at: u64| word(ram, at).is_some_and(stack_address);
     let keys = original.keys().chain(rewrite.keys());
     keys.filter(|&&k| original.get(&k) != rewrite.get(&k) && !(stack(original, k & !3) && stack(rewrite, k & !3)) && !text(k & !3)).min().copied()
 }
@@ -676,7 +686,7 @@ pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> O
         Some("calls")
     } else if original.calls != rewrite.calls {
         Some("call arguments")
-    } else if original.device != rewrite.device {
+    } else if !same_accesses(&original.device, &rewrite.device) {
         Some("device accesses")
     } else if original.privileged != rewrite.privileged {
         Some("coprocessor effects")
