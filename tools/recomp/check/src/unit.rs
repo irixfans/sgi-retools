@@ -73,7 +73,7 @@ pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
         .items
         .iter()
         .find_map(|i| match i {
-            syn::Item::Fn(f) if f.attrs.iter().any(|a| a.to_token_stream().to_string().contains("no_mangle")) => Some(f),
+            syn::Item::Fn(f) if f.attrs.iter().any(|a| { let a = a.to_token_stream().to_string(); a.contains("no_mangle") || a.contains("export_name") }) => Some(f),
             _ => None,
         })
         .context("unit defines no routine")?;
@@ -85,4 +85,15 @@ pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
         externs,
         statics,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_routine_exported_by_name_is_the_routine() {
+        let unit = parse("#[export_name = \"main\"]\npub unsafe extern \"C\" fn main() {}\n", Abi::N64);
+        assert!(unit.is_ok(), "{:?}", unit.err());
+    }
 }
