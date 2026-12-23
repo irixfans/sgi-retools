@@ -289,3 +289,18 @@ fn a_signed_64_bit_access_converts_to_the_runtimes_unsigned_one() {
     has(&t, "recomp_rt::store64(p.cast(), v as u64);");
     has(&t, "__at.cast(), ((recomp_rt::load64(__at.cast()) as i64) + __value) as u64,");
 }
+
+#[test]
+fn stack_locals_keep_their_places_when_one_is_lent_out() {
+    let body = "let mut cStack_18: i8 = 0; let mut uStack_17: u8 = 0; let mut local_10: u32 = 0; g(&raw mut cStack_18); uStack_17 = 2; (uStack_17 as u32 + local_10) as ::core::ffi::c_int";
+    let (t, _) = run("fn g(a: *mut i8);", body);
+    has(&t, "#[repr(C, align(8))] struct Frame { cStack_18: i8, uStack_17: u8, _gap0: [u8; 6], local_10: u32, _gap1: [u8; 12], }");
+    has(&t, "let mut frame: Frame = Frame { cStack_18: 0, uStack_17: 0, _gap0: [0; 6], local_10: 0, _gap1: [0; 12], };");
+    has(&t, "g(&raw mut frame.cStack_18); frame.uStack_17 = 2;");
+}
+
+#[test]
+fn stack_locals_nobody_points_at_stay_separate() {
+    let (t, _) = run("", "let mut uStack_18: u32 = 1; uStack_18 as ::core::ffi::c_int");
+    assert!(!t.contains("Frame"), "{t}");
+}

@@ -1,5 +1,6 @@
 //! Turns c2rust's C-shaped unit for one routine into idiomatic Rust, as a rules file directs (RULES.md).
 
+mod frame;
 mod machine;
 mod normalize;
 mod rules;
@@ -122,6 +123,7 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     let mut symbols = machine::Symbols { machine: &machine, used: BTreeSet::new(), called: BTreeSet::new() };
     symbols.visit_block_mut(&mut function.block);
     let (used, mut called) = (symbols.used, symbols.called);
+    let frame = frame::gather(&mut function, rules.pointer_bits);
     tidy::function(&mut function, &env);
     tidy::parameters(&mut function);
     // the parameters have their new names by now
@@ -135,6 +137,9 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
         }
     }
     file.items[at] = Item::Fn(function);
+    if let Some(frame) = frame {
+        file.items.insert(at, frame);
+    }
     // what the runtime now does needs no declaration
     for item in &mut file.items {
         if let Item::ForeignMod(block) = item {
