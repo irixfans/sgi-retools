@@ -181,6 +181,7 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     let argument_registers = if image.abi == "o32" { 4 } else { 8 };
     let code = load_image(&paths.work.join("unpack"), name)?.0;
     std::fs::write(input.join("calls.tsv"), call_arguments(&code, &facts.routines, argument_registers))?;
+    std::fs::write(input.join("variadics.tsv"), variadics(&facts.routines))?;
     std::fs::write(input.join("CallArguments.java"), include_str!("../../ghidra/CallArguments.java"))?;
     let pairs = if image.abi == "o32" {
         let ranges: Vec<(u64, u64)> = facts.routines.iter().map(|r| (r.address, r.size)).collect();
@@ -258,6 +259,15 @@ fn move_prototypes(spec: &mut Value, code: &asm::Image, routines: &[Routine]) {
             prototypes.push(json!({"address": address, "prototype": prototype}));
         }
     }
+}
+
+/// The routines whose last fixed parameter may be a format, one `address<TAB>fixed parameters` to a line.
+fn variadics(routines: &[Routine]) -> String {
+    let fixed = |r: &Routine| {
+        let prototype = r.prototype.as_deref().filter(|p| p.contains("..."))?;
+        Some(format!("{:x}\t{}\n", r.address, parameter_count(prototype) - 1))
+    };
+    routines.iter().filter_map(fixed).collect()
 }
 
 /// The indirect calls that are given arguments, one `address<TAB>count` to a line.
@@ -349,6 +359,13 @@ fn write(facts: &Facts, export: &Export, out: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn variadic_routines_are_listed_with_their_fixed_parameters() {
+        let routine = |address, prototype: &str| Routine { address, size: 4, name: "f".into(), prototype: Some(prototype.into()) };
+        let routines = [routine(0x81044634, "int sprintf(char * a0, const char * a1, ...)"), routine(0x81000000, "void f(int a0)")];
+        assert_eq!(variadics(&routines), "81044634\t2\n");
+    }
+
     use super::*;
 
     #[test]

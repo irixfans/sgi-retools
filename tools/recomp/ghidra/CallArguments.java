@@ -1,8 +1,10 @@
 // Gives indirect calls the argument count the instructions set up, each no wider than its register.
-// Reads calls.tsv beside this script: call address, argument count.
+// Reads calls.tsv beside this script: call address, argument count; and variadics.tsv: routine, fixed parameters.
 // @category recomp
 import java.io.File;
 import java.nio.file.Files;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.script.GhidraScript;
@@ -17,6 +19,8 @@ import ghidra.program.model.listing.Function;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighFunctionDBUtil;
 import ghidra.program.model.pcode.PcodeOp;
+import ghidra.program.model.pcode.Varnode;
+import ghidra.program.model.symbol.Reference;
 
 public class CallArguments extends GhidraScript {
     @Override
@@ -72,7 +76,96 @@ public class CallArguments extends GhidraScript {
             HighFunctionDBUtil.writeOverride(function, at, signature);
             given++;
         }
-        decompiler.dispose();
         println("CallArguments: " + given + " indirect call signatures corrected");
+        File variadics = new File(calls.getParentFile(), "variadics.tsv");
+        println("CallArguments: " + formatted(decompiler, variadics) + " calls given the arguments their format names");
+        decompiler.dispose();
+    }
+
+    /** Gives calls to printf-like routines the arguments their literal format converts. */
+    private int formatted(DecompInterface decompiler, File variadics) throws Exception {
+        int given = 0;
+        // the facts know which routines are variadic; the program does not always
+        for (String line : Files.readAllLines(variadics.toPath())) {
+            String[] field = line.split("\t");
+            Function callee = getFunctionAt(toAddr(Long.parseUnsignedLong(field[0], 16)));
+            int fixed = Integer.parseInt(field[1]);
+            if (callee == null) {
+                continue;
+            }
+            for (Reference reference : getReferencesTo(callee.getEntryPoint())) {
+                Address at = reference.getFromAddress();
+                Function owner = getFunctionContaining(at);
+                if (owner == null || !reference.getReferenceType().isCall()) {
+                    continue;
+                }
+                HighFunction high = decompiler.decompileFunction(owner, 60, monitor).getHighFunction();
+                if (high == null) {
+                    continue;
+                }
+                for (var ops = high.getPcodeOps(at); ops.hasNext();) {
+                    PcodeOp call = ops.next();
+                    // the format is the last fixed parameter; input 0 is the target
+                    if (call.getOpcode() != PcodeOp.CALL || call.getNumInputs() <= fixed) {
+                        continue;
+                    }
+                    String format = text(call.getInput(fixed));
+                    int count = format == null ? 0 : fixed + conversions(format);
+                    // pinned even when it has them all here: a later pass can drop one
+                    if (count == 0 || call.getNumInputs() - 1 > count) {
+                        continue;
+                    }
+                    DataType word = currentProgram.getDefaultPointerSize() == 8 ? Undefined8DataType.dataType : Undefined4DataType.dataType;
+                    ParameterDefinition[] parameters = new ParameterDefinition[count];
+                    for (int i = 0; i < count; i++) {
+                        DataType type = i < Math.min(fixed, callee.getParameterCount()) ? callee.getParameter(i).getDataType() : word;
+                        parameters[i] = new ParameterDefinitionImpl("a" + i, type, null);
+                    }
+                    FunctionDefinitionDataType signature = new FunctionDefinitionDataType("format" + at);
+                    signature.setArguments(parameters);
+                    signature.setReturnType(callee.getReturnType());
+                    HighFunctionDBUtil.writeOverride(owner, at, signature);
+                    given++;
+                }
+            }
+        }
+        return given;
+    }
+
+    /** The string a constant pointer argument points at. */
+    private String text(Varnode value) throws Exception {
+        for (int depth = 0; depth < 4 && value != null && !value.isConstant(); depth++) {
+            PcodeOp def = value.getDef();
+            // Ghidra spells a global's address as an offset from zero, or as a cast or copy of the constant
+            value = def == null ? null : def.getInput(def.getOpcode() == PcodeOp.PTRSUB ? 1 : 0);
+        }
+        if (value == null || !value.isConstant()) {
+            return null;
+        }
+        Address at = toAddr(value.getOffset());
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < 512; i++, at = at.add(1)) {
+            if (!currentProgram.getMemory().contains(at)) {
+                return null;
+            }
+            byte b = getByte(at);
+            if (b == 0) {
+                return out.toString();
+            }
+            out.append((char) (b & 0xff));
+        }
+        return null;
+    }
+
+    private static int conversions(String format) {
+        Matcher m = Pattern.compile("%%|%[-+ #0]*(\\*|\\d+)?(\\.(\\*|\\d+))?[hlL]*[diouxXcspbrR]").matcher(format);
+        int count = 0;
+        while (m.find()) {
+            if (m.group().equals("%%")) {
+                continue;
+            }
+            count += 1 + (m.group().length() - m.group().replace("*", "").length());
+        }
+        return count;
     }
 }
