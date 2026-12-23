@@ -57,7 +57,8 @@ fn in_container(image: &str, dir: &Path, command: &[&str]) -> Result<()> {
 
 /// Why a routine did not make it through, or None when its Rust type-checks.
 fn failure(name: &str, rs: Option<&str>, c2rust_log: &str, typed: bool, rustc_log: &str) -> Option<String> {
-    if !rs.is_some_and(|rs| defines(rs, name)) {
+    // c2rust leaves out what clang could not parse and still writes the routine.
+    if !rs.is_some_and(|rs| defines(rs, name)) || c2rust_log.contains(": error: ") {
         return Some(cause(c2rust_log));
     }
     if typed {
@@ -207,6 +208,10 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
             None => ok += 1,
             Some(d) => *causes.entry(d.clone()).or_default() += 1,
         }
+        // the checker takes the marker to mean the unit is whole
+        if detail.is_some() && typed {
+            std::fs::remove_file(out.join(format!("{stem}.rs.typed")))?;
+        }
         let status = if detail.is_none() { "ok" } else { "failed" };
         rows.push(json!({"address": row.address, "name": row.name, "status": status, "detail": detail}));
     }
@@ -300,6 +305,9 @@ mod tests {
     fn a_routine_counts_only_when_its_rust_type_checks() {
         let rs = Some("pub unsafe extern \"C\" fn f() {}");
         assert_eq!(failure("f", rs, "", true, ""), None);
+        // c2rust drops what clang could not parse, so what is left may type-check
+        let broken = "r_1.c:5:3: error: use of undeclared identifier 'x'";
+        assert_eq!(failure("f", rs, broken, true, "").unwrap(), "use of undeclared identifier '_'");
         let rustc = "error[E0425]: cannot find function `missing` in this scope\n --> r_1.rs:2:5";
         assert_eq!(failure("f", rs, "", false, rustc).unwrap(), "rustc E0425: cannot find function `_` in this scope");
         assert_eq!(failure("f", None, "r_1.c:1:1: error: unknown type name 'x'", false, "").unwrap(), "unknown type name '_'");
