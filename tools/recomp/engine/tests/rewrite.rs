@@ -311,3 +311,12 @@ fn a_sign_extended_pointer_vararg_takes_one_register_on_o32() {
     has(&t, "0x8104eec8u32,");
     has(&t, "0x100000000u64");
 }
+
+#[test]
+fn the_first_variadic_argument_slot_is_the_va_list() {
+    let body = "let mut uStackX_4: u32 = 0; let mut uStackX_8: u32 = 0; let in_a1_lo: u32 = 0; uStackX_4 = in_a1_lo; uStackX_8 = in_a1_lo; g(a0, &raw mut uStackX_4 as ::core::ffi::c_int);";
+    let unit = format!("#![feature(c_variadic)]\n{HEAD}extern \"C\" {{ fn g(a: ::core::ffi::c_int, b: ::core::ffi::c_int); }}\n#[no_mangle]\npub unsafe extern \"C\" fn f(a0: ::core::ffi::c_int, mut args: ...) {{ {body} }}\n");
+    let t = rewrite(&unit, &Rules::parse(RULES).unwrap(), 0x8100_0000).unwrap().text.split_whitespace().collect::<Vec<_>>().join(" ");
+    has(&t, "g(arg0, ::core::mem::transmute_copy::<_, *mut u32>(&args) as i32);");
+    assert!(!t.contains("uStackX"), "{t}");
+}

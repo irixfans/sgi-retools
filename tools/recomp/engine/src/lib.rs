@@ -6,6 +6,7 @@ mod normalize;
 mod rules;
 mod tidy;
 mod ty;
+mod variadic;
 mod volatile;
 
 use std::collections::{BTreeSet, HashMap};
@@ -124,6 +125,7 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     let mut symbols = machine::Symbols { machine: &machine, used: BTreeSet::new(), called: BTreeSet::new() };
     symbols.visit_block_mut(&mut function.block);
     let (used, mut called) = (symbols.used, symbols.called);
+    variadic::home_slots(&mut function, rules.pointer_bits);
     let frame = frame::gather(&mut function, rules.pointer_bits);
     tidy::function(&mut function, &env);
     tidy::parameters(&mut function);
