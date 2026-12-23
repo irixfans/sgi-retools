@@ -348,6 +348,11 @@ fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: 
         17 if jump >> 21 & 31 == 8 => relative,
         _ => return,
     };
+    // code running uncached returns through the uncached view of its caller: that is still the return
+    if op == 0 && target != extend(STOP) && physical(target) == physical(extend(STOP)) {
+        let _ = uc.reg_write(GPR[(jump >> 21 & 31) as usize], extend(STOP));
+        return;
+    }
     if !within(body, target) && target != extend(STOP) && target % 4 == 0 && map(uc, state, target) && state.stubs.insert(target) {
         // jr ra; nop
         let _ = uc.mem_write(physical(target), &[0x03, 0xe0, 0x00, 0x08, 0, 0, 0, 0]);
@@ -544,7 +549,8 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             return;
         }
         // as the pipeline and engine spell an unnamed routine
-        let name = callees.get(&pc).cloned().unwrap_or_else(|| format!("fn_{:x}", if abi == Abi::O32 { pc & 0xffff_ffff } else { pc }));
+        let other_view = || callees.iter().find(|(at, _)| physical(**at) == physical(pc)).map(|(_, name)| name.clone());
+        let name = callees.get(&pc).cloned().or_else(other_view).unwrap_or_else(|| format!("fn_{:x}", if abi == Abi::O32 { pc & 0xffff_ffff } else { pc }));
         let back = uc.reg_read(R::RA).unwrap_or(0);
         if signatures.contains_key(&name) || !builtin(uc, &mut s, &name) {
             let sig = signatures.get(&name).cloned().unwrap_or_default();
@@ -769,6 +775,21 @@ mod tests {
         assert_eq!(differ(0x806f_ff80, 0x806f_ff64), None);
         assert_eq!(differ(0x806f_ff80, 0x8106_0000), Some("memory writes"));
         assert_eq!(differ(0x80, 0x64), Some("memory writes"));
+    }
+
+    #[test]
+    fn a_return_through_another_view_of_memory_is_a_return() {
+        // lui at,0x2000; or ra,ra,at; jr ra
+        let t = run(&[0x3c01_2000, 0x03e1_f825, JR_RA, NOP], 0);
+        assert!(matches!(t.end, End::Returned(..)), "{:?}", t.end);
+        assert!(t.calls.is_empty(), "{:?}", t.calls);
+    }
+
+    #[test]
+    fn a_call_through_another_view_of_memory_keeps_the_callees_name() {
+        // move t0,ra; li t9,0xa1001000; jalr t9; jr t0
+        let t = run(&[0x03e0_4025, 0x3c19_a100, 0x3739_1000, 0x0320_f809, NOP, 0x0100_0008, NOP], 0);
+        assert_eq!(t.calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["helper"]);
     }
 
     #[test]
