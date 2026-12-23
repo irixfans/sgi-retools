@@ -59,7 +59,7 @@ const TYPES: &[(&str, &str)] = &[
 const PRIVILEGED: &[(&str, &str)] = &[
     ("cacheOp", "cache::<{0}>({a1} as usize)"), ("setCopReg", "mtc0::<{1}>({a2} as u32)"), ("SYNC", "sync()"),
     ("TLB_write_indexed_entry", "tlbwi()"), ("TLB_write_random_entry", "tlbwr()"), ("TLB_read_indexed_entry", "tlbr()"),
-    ("TLB_probe_for_matching_entry", "tlbp()"),
+    ("TLB_probe_for_matching_entry", "tlbp()"), ("trap", "trap::<{0}>()"),
 ];
 
 #[derive(Deserialize)]
@@ -541,6 +541,7 @@ kind = "registers"
         assert_eq!(r["image"]["pointer_bits"].as_integer(), Some(32));
         assert_eq!(r["privileged"]["cacheOp"].as_str(), Some("rt::cache::<{0}>({a1} as usize)"));
         assert_eq!(r["privileged"]["setCopReg"].as_str(), Some("rt::mtc0::<{1}>({a2} as u32)"));
+        assert_eq!(r["privileged"]["trap"].as_str(), Some("rt::trap::<{0}>()"));
         assert_eq!(r["cp0"]["read32"].as_str(), Some("rt::mfc0::<{0}>()"));
         assert_eq!(r["cp0"]["registers"]["Status"].as_integer(), Some(12));
     }
