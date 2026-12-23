@@ -186,6 +186,7 @@ fn main() -> Result<()> {
         *counts.entry(match verdict {
             Verdict::Pass => "pass".into(),
             Verdict::PassRecorded => "pass, recorded calls included".into(),
+            Verdict::PassPrefix => "pass, as far as neither returns".into(),
             Verdict::Differs(c, _) => format!("differs: {c}"),
             Verdict::Unchecked(c) => format!("unchecked: {c}"),
         })

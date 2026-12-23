@@ -7,7 +7,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use object::{Object, ObjectSection, ObjectSymbol};
 
-use crate::emu::{Abi, Case, End, Recorded, Side, detail, difference, execute, mix, plausible};
+use crate::emu::{Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, mix, plausible};
 use crate::unit::{self, Unit};
 
 /// The rustc target, CPU and ISA features of an image's ABI. The targets turn release 2 on by their own
@@ -51,6 +51,8 @@ pub enum Verdict {
     Pass,
     /// Passed, including on calls recorded from a real boot.
     PassRecorded,
+    /// Neither side returns, and they did the same things up to the instruction limit.
+    PassPrefix,
     /// The cause, and where the two first part.
     Differs(String, String),
     /// Nothing could be compared.
@@ -253,9 +255,21 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         seed: mix(0x5347_4921, n as u64),
         recorded: Some(r.clone()),
     });
-    let (mut compared, mut replayed, mut faults) = (0, 0, 0);
+    let (mut compared, mut replayed, mut faults, mut endless) = (0, 0, 0, 0);
     for case in real.chain((0..cases).map(|n| case(&unit, image.abi, n))) {
         let a = execute(&original, &case)?;
+        if a.end == End::Limit && a.events() > 0 {
+            let b = execute(&translated, &case)?;
+            // a rewrite that gets out may only have spent fewer instructions on the same long loop
+            if matches!(b.end, End::Returned(..)) {
+                continue;
+            }
+            if let Some(cause) = prefix_difference(&a, &b) {
+                return Ok(Verdict::Differs(cause.into(), detail(&a, &b, cause)));
+            }
+            endless += 1;
+            continue;
+        }
         if !matches!(a.end, End::Returned(..)) {
             faults += matches!(a.end, End::Fault(_)) as u64;
             continue;
@@ -272,6 +286,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         replayed += u64::from(case.recorded.is_some());
     }
     Ok(match compared {
+        0 if endless > 0 => Verdict::PassPrefix,
         0 if faults >= cases => Verdict::Unchecked("the original faults on every input".into()),
         0 => Verdict::Unchecked("the original never returns within the instruction limit".into()),
         _ if replayed > 0 => Verdict::PassRecorded,
@@ -350,6 +365,16 @@ mod tests {
         let checked = |text: &str| verdict_of(None, &code, b"hello\0\0\0", &unit(text), text, &Extra::default());
         assert_eq!(checked("hello"), Verdict::Pass);
         assert!(matches!(checked("other"), Verdict::Differs(..)));
+    }
+
+    #[test]
+    fn a_routine_that_never_returns_is_compared_as_far_as_both_get() {
+        // move s0,a0; 1: jal helper; move a0,s0; j 1b; nop
+        let code = [0x0080_8021, 0x0c40_0400, 0x0200_2021, 0x0840_0001, 0];
+        assert_eq!(verdict_on(&code, &[], "loop { helper(x); }", "loops", &Extra::default()), Verdict::PassPrefix);
+        for (body, tag) in [("loop { helper(x ^ 1); }", "loops-wrong"), ("loop { core::ptr::read_volatile(&x); }", "loops-silent")] {
+            assert!(matches!(verdict_on(&code, &[], body, tag, &Extra::default()), Verdict::Differs(..)), "{tag}");
+        }
     }
 
     #[test]

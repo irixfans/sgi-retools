@@ -619,6 +619,36 @@ fn first_write_apart(before: &Trace, after: &Trace) -> Option<u64> {
     keys.filter(|&&k| original.get(&k) != rewrite.get(&k) && !(stack(original, k & !3) && stack(rewrite, k & !3)) && !text(k & !3)).min().copied()
 }
 
+impl Trace {
+    /// What can be compared before a routine returns.
+    pub fn events(&self) -> usize {
+        self.calls.len() + self.device.len() + self.privileged.len()
+    }
+}
+
+/// Events the slower side must match when neither returns, where the other got further.
+const PREFIX: usize = 32;
+
+/// For two runs cut off at the instruction limit: whether what both got to do differs.
+pub fn prefix_difference(original: &Trace, rewrite: &Trace) -> Option<&'static str> {
+    if let End::Fault(_) = rewrite.end {
+        return Some("rewrite faults");
+    }
+    fn apart<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+        let n = a.len().min(b.len());
+        a[..n] != b[..n] || b.len() < a.len().min(PREFIX)
+    }
+    if apart(&original.calls, &rewrite.calls) {
+        Some("calls")
+    } else if apart(&original.device, &rewrite.device) {
+        Some("device accesses")
+    } else if apart(&original.privileged, &rewrite.privileged) {
+        Some("coprocessor effects")
+    } else {
+        None
+    }
+}
+
 /// The first difference a caller or a device could tell apart, as a short cause.
 pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> Option<&'static str> {
     match (&original.end, &rewrite.end) {
