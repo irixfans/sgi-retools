@@ -348,6 +348,32 @@ fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: 
     }
 }
 
+/// What a printf-like callee is handed past what its format reads is whatever the registers held.
+fn drop_unread(name: &str, args: &mut Vec<Value>) {
+    if !name.ends_with("printf") {
+        return;
+    }
+    let Some((at, format)) = args.iter().enumerate().find_map(|(i, a)| match a {
+        Value::Text(t) if t.contains(&b'%') => Some((i, t)),
+        _ => None,
+    }) else {
+        return;
+    };
+    let (mut read, mut open) = (0, false);
+    for &c in format {
+        match c {
+            b'%' => open = !open,
+            b'*' if open => read += 1,
+            _ if open && c.is_ascii_alphabetic() && !b"lhqjzt".contains(&c) => {
+                read += 1;
+                open = false;
+            }
+            _ => {}
+        }
+    }
+    args.truncate(at + 1 + read);
+}
+
 /// The byte-moving helpers a compiler emits calls to; they are not calls the original made.
 fn builtin(uc: &mut Unicorn<()>, state: &mut State, name: &str) -> bool {
     let [a, b, n] = [R::A0, R::A1, R::A2].map(|r| uc.reg_read(r).unwrap_or(0));
@@ -488,7 +514,8 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         let back = uc.reg_read(R::RA).unwrap_or(0);
         if signatures.contains_key(&name) || !builtin(uc, &mut s, &name) {
             let sig = signatures.get(&name).cloned().unwrap_or_default();
-            let args = arguments(uc, &mut s, &loaded, abi, &sig);
+            let mut args = arguments(uc, &mut s, &loaded, abi, &sig);
+            drop_unread(&name, &mut args);
             s.trace.calls.push((name.clone(), args));
             let r = mix(s.seed, 0x2000 + s.trace.calls.len() as u64);
             for (i, reg) in CLOBBERED.iter().enumerate() {
@@ -721,6 +748,21 @@ mod tests {
         let words = [0xdc88_0000, 0xdca9_0000, JR_RA, 0x0109_102d];
         let case = Case { args: recorded.args.clone(), seed: 7, recorded: Some(recorded) };
         assert!(matches!(run_case_as(Abi::N64, &words, &case).end, End::Returned(v, _) if v == 0x1_0000_0022));
+    }
+
+    #[test]
+    fn a_format_says_how_many_of_a_printf_calls_arguments_count() {
+        let text = |t: &str| Value::Text(t.as_bytes().to_vec());
+        let trimmed = |name, mut args: Vec<Value>| {
+            drop_unread(name, &mut args);
+            args.len()
+        };
+        let junk = Value::Word(7);
+        assert_eq!(trimmed("sprintf", vec![Value::Stack, text("%c%%%*d"), junk.clone(), junk.clone(), junk.clone(), junk.clone()]), 5);
+        assert_eq!(trimmed("kf_printf", vec![text("%llx\n"), junk.clone(), junk.clone()]), 2);
+        // without a format to read, everything counts
+        assert_eq!(trimmed("printf", vec![junk.clone(), junk.clone()]), 2);
+        assert_eq!(trimmed("copy", vec![text("%d"), junk.clone(), junk]), 3);
     }
 
     fn wide(words: &[u32], a0: u64) -> Trace {
