@@ -372,7 +372,7 @@ mod tests {
         // move s0,a0; 1: jal helper; move a0,s0; j 1b; nop
         let code = [0x0080_8021, 0x0c40_0400, 0x0200_2021, 0x0840_0001, 0];
         assert_eq!(verdict_on(&code, &[], "loop { helper(x); }", "loops", &Extra::default()), Verdict::PassPrefix);
-        for (body, tag) in [("loop { helper(x ^ 1); }", "loops-wrong"), ("loop { core::ptr::read_volatile(&x); }", "loops-silent")] {
+        for (body, tag) in [("loop { helper(x ^ 1); }", "loops-wrong"), ("loop { core::ptr::read_volatile(&x); }", "loops-silent"), ("helper(x); core::ptr::read_volatile(1 as *const i32); loop {}", "loops-faults")] {
             assert!(matches!(verdict_on(&code, &[], body, tag, &Extra::default()), Verdict::Differs(..)), "{tag}");
         }
     }

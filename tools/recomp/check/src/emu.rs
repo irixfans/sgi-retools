@@ -636,18 +636,22 @@ const PREFIX: usize = 32;
 
 /// For two runs cut off at the instruction limit: whether what both got to do differs.
 pub fn prefix_difference(original: &Trace, rewrite: &Trace) -> Option<&'static str> {
-    if let End::Fault(_) = rewrite.end {
-        return Some("rewrite faults");
-    }
-    fn apart<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    // the faster side may reach a fault the other was cut off before, so only an early one counts
+    let needed = if matches!(rewrite.end, End::Fault(_)) { usize::MAX } else { PREFIX };
+    fn apart<T: PartialEq>(a: &[T], b: &[T], needed: usize) -> bool {
         let n = a.len().min(b.len());
-        a[..n] != b[..n] || b.len() < a.len().min(PREFIX)
+        a[..n] != b[..n] || b.len() < a.len().min(needed)
     }
-    if apart(&original.calls, &rewrite.calls) {
+    if let End::Fault(_) = rewrite.end {
+        if rewrite.events() < original.events() {
+            return Some("rewrite faults");
+        }
+    }
+    if apart(&original.calls, &rewrite.calls, needed) {
         Some("calls")
-    } else if apart(&original.device, &rewrite.device) {
+    } else if apart(&original.device, &rewrite.device, needed) {
         Some("device accesses")
-    } else if apart(&original.privileged, &rewrite.privileged) {
+    } else if apart(&original.privileged, &rewrite.privileged, needed) {
         Some("coprocessor effects")
     } else {
         None
