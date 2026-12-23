@@ -223,7 +223,10 @@ fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
     if uc.mem_map(page, PAGE, Prot::ALL).is_err() {
         return false;
     }
-    let bytes: Vec<u8> = (0..PAGE / 4).flat_map(|i| plausible(mix(state.seed, page + i * 4)).to_be_bytes()).collect();
+    // what a frame held before is unspecified, and Rust starts its locals at zero
+    let bytes: Vec<u8> = (0..PAGE / 4)
+        .flat_map(|i| if STACK.contains(&page) { 0 } else { plausible(mix(state.seed, page + i * 4)) }.to_be_bytes())
+        .collect();
     state.pages.push(page);
     uc.mem_write(page, &bytes).is_ok()
 }
@@ -748,6 +751,12 @@ mod tests {
         let words = [0xdc88_0000, 0xdca9_0000, JR_RA, 0x0109_102d];
         let case = Case { args: recorded.args.clone(), seed: 7, recorded: Some(recorded) };
         assert!(matches!(run_case_as(Abi::N64, &words, &case).end, End::Returned(v, _) if v == 0x1_0000_0022));
+    }
+
+    #[test]
+    fn a_frame_slot_nothing_wrote_reads_as_zero() {
+        // lw v0,-8(sp); jr ra; nop
+        assert!(matches!(run(&[0x8fa2_fff8, JR_RA, NOP], 0).end, End::Returned(0, _)));
     }
 
     #[test]
