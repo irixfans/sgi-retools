@@ -19,6 +19,8 @@ base=$work/base rules=$work/rules out=$work/out
 map=$(sed -n 's/^code_map = "\(.*\)"/\1/p' "$config")
 platform=$(echo "$map" | cut -d/ -f3)
 pin=$(cat "$here/chips.pin")
+# the output is rebuilt whole, so a unit that no longer translates leaves nothing behind
+rm -rf "$out"
 mkdir -p "$base" "$out/rust" "$out/check"
 
 "$here/cargo" build -q --release -p sgi-recomp -p sgi-rulesgen -p sgi-engine
@@ -30,12 +32,11 @@ done
 
 "$bin/sgi-rulesgen" --chips "$CHIPS@$pin" --registers "$REGISTERS" --platform "$platform" \
     --image-config "$config" --project "$PROJECT" --out "$rules"
-"$bin/sgi-engine" --rules "$rules/rules.toml" --rules "$base/symbols.toml" --out "$out/rust" "$base"/rust/r_*.rs
-# a unit that did not type-check as c2rust wrote it is not checked rewritten either
-for marker in "$base"/rust/*.rs.typed; do
-    unit=$(basename "$marker" .typed)
-    [ ! -e "$out/rust/$unit" ] || cp "$marker" "$out/rust/"
-done
+# a unit that failed to translate may have lost statements, so it gets no rewritten form
+set --
+for marker in "$base"/rust/*.rs.typed; do set -- "$@" "${marker%.typed}"; done
+"$bin/sgi-engine" --rules "$rules/rules.toml" --rules "$base/symbols.toml" --out "$out/rust" "$@"
+for marker in "$base"/rust/*.rs.typed; do cp "$marker" "$out/rust/"; done
 
 git -C "$CHIPS" show "$pin:$map.code.json" >"$out/check/code.json"
 set -- --work "$out" --code-map "$out/check/code.json" --prom "$(echo "$base"/unpack/*.prom.json)" \
