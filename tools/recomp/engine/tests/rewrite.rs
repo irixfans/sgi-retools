@@ -117,6 +117,9 @@ fn a_local_holding_a_constant_base_still_names_the_register_and_shifted_terms_pi
     let (t, _) = run("", "let mut b: uint = 0; b = 0xb4000000 as uint; *(b.wrapping_add(8 as uint) as *mut uint) = a1; *((0xc0000000 as uint as ::core::ffi::c_ulonglong | (a0 as ::core::ffi::c_ulonglong) << 32) as *mut uint) as ::core::ffi::c_int");
     has(&t, "crate::registers::CRIME.write32(crate::registers::crime::INTMASK, arg1);");
     has(&t, "crate::registers::HUB.read32((arg0 as u64) << 32, crate::registers::hub::ID)");
+    // the runtime takes the node terms as u64 whatever type the address was worked out in
+    let (t, _) = run("", "*((0xc0000000 as uint as ::core::ffi::c_longlong | (a0 as ::core::ffi::c_longlong) << 32) as *mut uint) as ::core::ffi::c_int");
+    has(&t, "crate::registers::HUB.read32(((arg0 as i64) << 32) as u64, crate::registers::hub::ID)");
 }
 
 #[test]

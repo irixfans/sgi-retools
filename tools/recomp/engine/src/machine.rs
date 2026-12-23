@@ -198,7 +198,12 @@ impl Machine<'_> {
         let register = self.register(window, at - self.rules.physical(window.base), &rest)?;
         let mut arguments = Vec::new();
         if window.variable_shift.is_some() {
-            arguments.push(node.iter().cloned().reduce(|a, b| parse_quote!(#a | #b)).unwrap_or_else(|| parse_quote!(0)));
+            let wide = Ty::Int { signed: false, bits: 64 };
+            let node = node.into_iter().map(|v| match self.env.type_of(&v) {
+                Some(ty) => self.value_as(v, &ty, &wide),
+                None => v,
+            });
+            arguments.push(node.reduce(|a, b| parse_quote!(#a | #b)).unwrap_or_else(|| parse_quote!(0)));
         }
         arguments.push(register);
         Some((window, arguments))
