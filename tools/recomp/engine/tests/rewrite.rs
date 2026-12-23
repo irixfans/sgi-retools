@@ -252,3 +252,9 @@ fn the_low_word_of_a_cp0_static_is_the_register() {
     has(&t, "recomp_rt::mtc0::<12>((recomp_rt::mfc0::<12>() as u32) | 2);");
     assert!(!t.contains("Status"), "{t}");
 }
+
+#[test]
+fn a_load_through_a_loaded_pointer_does_not_demand_a_const_one() {
+    let (t, _) = run("", "**(a0 as usize as *mut *mut u32) as ::core::ffi::c_int");
+    has(&t, "::core::ptr::read_volatile( ::core::ptr::read_volatile(arg0 as usize as *mut *mut u32).cast_const(), )");
+}

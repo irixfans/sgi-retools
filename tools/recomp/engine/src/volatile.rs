@@ -7,6 +7,10 @@ use crate::ty::unparen;
 
 pub struct Volatile;
 
+fn is_load(call: &syn::ExprCall) -> bool {
+    matches!(&*call.func, Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "read_volatile"))
+}
+
 /// Does this expression name memory reached through a pointer?
 fn through_pointer(e: &Expr) -> bool {
     match e {
@@ -86,7 +90,11 @@ impl VisitMut for Volatile {
             }
             _ if through_pointer(e) => {
                 self.place(e);
-                let from = pointer(e, false);
+                let mut from = pointer(e, false);
+                // the inner load would otherwise be inferred `*const`, which a `*mut` static or cast is not
+                if matches!(&from, Expr::Call(c) if is_load(c)) {
+                    from = parse_quote!(#from.cast_const());
+                }
                 *e = parse_quote!(::core::ptr::read_volatile(#from));
             }
             _ => visit_mut::visit_expr_mut(self, e),
