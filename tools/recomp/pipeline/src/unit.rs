@@ -39,12 +39,33 @@ fn subfields(c: &str, volatile: &BTreeSet<&str>) -> String {
     let mut rest = c;
     while let Some(dot) = rest.find("._") {
         let (before, after) = rest.split_at(dot);
-        let start = before.trim_end_matches(word).len();
+        let mut start = before.len();
+        while before[..start].ends_with(']') {
+            start = opening(&before[..start]);
+        }
+        start = before[..start].trim_end_matches(word).len();
         let name = &before[start..];
         let mut parts = after[2..].splitn(3, '_');
-        let field = match (parts.next(), parts.next(), parts.next()) {
+        let (offset, size, tail) = (parts.next(), parts.next(), parts.next());
+        // Three bytes have no C type, so they are moved one at a time.
+        if let (Some(Ok(o)), Some("3"), Some(tail), false) = (offset.map(str::parse::<u64>), size, tail, name.is_empty()) {
+            let at = format!("(char *)&{name} + {o}");
+            out.push_str(&before[..start]);
+            match tail.strip_prefix(" = ").and_then(|t| t.split_once(';')) {
+                Some((value, after)) if before[..start].trim_end_matches(' ').ends_with(['\n', '{', ';']) || before[..start].trim().is_empty() => {
+                    out.push_str(&format!("PUT3({at}, {value});"));
+                    rest = after;
+                }
+                _ => {
+                    out.push_str(&format!("GET3({at})"));
+                    rest = tail;
+                }
+            }
+            continue;
+        }
+        let field = match (offset, size, tail) {
             (Some(offset), Some(size), Some(tail)) if !name.is_empty() => {
-                offset.parse::<u64>().ok().zip(size.parse::<u32>().ok().filter(|n| *n != 3).and_then(|n| sized(n, false))).map(|(o, t)| (o, t, tail))
+                offset.parse::<u64>().ok().zip(size.parse::<u32>().ok().and_then(|n| sized(n, false))).map(|(o, t)| (o, t, tail))
             }
             _ => None,
         };
@@ -80,6 +101,18 @@ const PSEUDO_OPS: &[(&str, &str)] = &[
     ("TLB_write_random_entry", "void TLB_write_random_entry(int, ...);"),
     ("TLB_probe_for_matching_entry", "void TLB_probe_for_matching_entry(int, ...);"),
 ];
+
+const STRNCPY: &str = "static void builtin_strncpy(char *to, const char *from, unsigned int n) {
+    unsigned int i;
+    for (i = 0; i < n && from[i]; i++) to[i] = from[i];
+    for (; i < n; i++) to[i] = 0;
+}
+";
+
+/// The image's byte order is big-endian, as are the offsets Ghidra prints.
+const THREE_BYTES: &str = "#define GET3(p) (((unsigned int)((unsigned char *)(p))[0] << 16) | ((unsigned int)((unsigned char *)(p))[1] << 8) | ((unsigned char *)(p))[2])
+#define PUT3(p, v) do { unsigned int t = (v); unsigned char *b = (unsigned char *)(p); b[0] = t >> 16; b[1] = t >> 8; b[2] = t; } while (0)
+";
 
 /// Identifiers in C text, skipping comments and string and character literals.
 pub fn identifiers(c: &str) -> BTreeSet<&str> {
@@ -210,6 +243,54 @@ fn printed(name: &str) -> String {
     name.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_")
 }
 
+/// Where the bracket that closes `text` opens.
+fn opening(text: &str) -> usize {
+    let mut depth = 0;
+    for (at, ch) in text.char_indices().rev() {
+        match ch {
+            ']' => depth += 1,
+            '[' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return at;
+        }
+    }
+    0
+}
+
+/// Ghidra stores a constant that fills a character array as an array, which C cannot assign.
+fn whole_arrays(c: &str) -> String {
+    let mut out = c.to_owned();
+    for (size, ty) in [("2", "ushort"), ("4", "uint"), ("8", "ulonglong")] {
+        out = out.replace(&format!("(char (*) [{size}])"), &format!("({ty} *)")).replace(&format!("(char  [{size}])"), &format!("({ty})"));
+    }
+    out
+}
+
+/// A call through a data pointer needs it to be a pointer to code. `data` are the names declared as one.
+fn called_data(c: &str, data: &BTreeSet<&str>) -> String {
+    let mut parts = c.split("(*");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let end = part.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).unwrap_or(part.len());
+        let (name, tail) = part.split_at(end);
+        let after = match tail.strip_prefix('[') {
+            Some(index) => index.split_once(']').map_or("", |(_, after)| after),
+            None => tail,
+        };
+        let parameter = [",", ")"].iter().any(|next| c.contains(&format!("void *{name}{next}")));
+        if after.starts_with(")(") && (data.contains(name) || parameter) {
+            let index = &tail[..tail.len() - after.len()];
+            out.push_str(&format!("(*(code *){name}{index}{after}"));
+        } else {
+            out.push_str("(*");
+            out.push_str(part);
+        }
+    }
+    out
+}
+
 /// Ghidra names a pointer after its string and prints characters like `<` as they are. It swaps the others one for
 /// one, so the printed name has the length of the symbol's and ends in its address.
 fn respell(c: &str, globals: &[Global]) -> String {
@@ -290,7 +371,18 @@ pub struct Context<'a> {
 
 /// The translation unit for the routine `name` whose Ghidra C is `c`.
 pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &[Access]) -> String {
-    let c = &whole_tlb_reads(&whole_registers(&respell(c, globals)));
+    let c = whole_arrays(&whole_tlb_reads(&whole_registers(&respell(c, globals))));
+    let code_pointer = |g: &&Global| {
+        let ty = c_type(&g.ty, g.size);
+        ty.starts_with("undefined *") || ty.starts_with("void *")
+    };
+    let data: Vec<String> = globals.iter().filter(code_pointer).map(|g| printed(&g.name)).collect();
+    let untyped = accesses.iter().filter(|a| a.ty.as_deref().is_some_and(|t| t.starts_with("undefined *"))).filter_map(|a| {
+        let address = hex(&a.address);
+        identifiers(&c).into_iter().find(|id| made_up(id).is_some_and(|(at, _)| at == address)).map(str::to_owned)
+    });
+    let data: Vec<String> = data.into_iter().chain(untyped).collect();
+    let c = &called_data(&c, &data.iter().map(String::as_str).collect());
     let used = identifiers(c);
     let mut out = String::from(PRELUDE);
     if let Some(types) = ctx.types {
@@ -300,6 +392,9 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
         if let Some(define) = odd_width(id).filter(|_| !c.contains(&format!("{id} *"))) {
             out.push_str(&define);
         }
+    }
+    if used.contains("builtin_strncpy") {
+        out.push_str(STRNCPY);
     }
     for id in &used {
         if let Some(define) = helper(id) {
@@ -355,7 +450,11 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     for id in CP0.iter().filter(|id| used.contains(*id) && !declared.contains(*id) && !ctx.signatures.contains_key(*id)) {
         out.push_str(&format!("extern volatile unsigned long long {id};\n"));
     }
-    out.push_str(&subfields(c, &volatiles.iter().map(String::as_str).collect()));
+    let body = subfields(c, &volatiles.iter().map(String::as_str).collect());
+    if body.contains("GET3((") || body.contains("PUT3((") {
+        out.push_str(THREE_BYTES);
+    }
+    out.push_str(&body);
     out
 }
 
@@ -444,8 +543,7 @@ mod tests {
         let unit = build(&ctx, "me", c, &globals, &[]);
         assert!(unit.contains("(*(volatile uint *)((char *)&DAT_bf000000 + 4)) = (*(ushort *)((char *)&uStack_8 + 0)) + Status;"));
         assert!(unit.contains("extern volatile unsigned long long Status;"));
-        // Three bytes have no C type.
-        assert!(unit.contains("x = uStack_8._1_3_;"));
+        assert!(unit.contains("x = GET3((char *)&uStack_8 + 1);"));
     }
 
     #[test]
@@ -482,6 +580,46 @@ mod tests {
         let unit = build(&ctx, "me", "void me(void) { f(PTR_s__n<N>_m__c1 + 1); if (a<b) g(); }", &globals, &[]);
         assert!(unit.contains("f(PTR_s__n_N__m__c1 + 1); if (a<b) g();"));
         assert!(unit.contains("#define PTR_s__n_N__m__c1 (*"));
+    }
+
+    #[test]
+    fn a_part_of_an_element_or_of_three_bytes_is_addressed_by_byte() {
+        let none = BTreeSet::new();
+        assert_eq!(subfields("x = a[i + 1]._0_1_;", &none), "x = (*(uchar *)((char *)&a[i + 1] + 0));");
+        assert_eq!(subfields("  s._1_3_ = (uint3)b << 0x10;\n", &none), "  PUT3((char *)&s + 1, (uint3)b << 0x10);\n");
+        assert_eq!(subfields("y = CONCAT13(1,s._1_3_);", &none), "y = CONCAT13(1,GET3((char *)&s + 1));");
+    }
+
+    #[test]
+    fn a_constant_stored_as_characters_is_stored_as_a_word() {
+        let c = "*(char (*) [4])(p + 1) = (char  [4])0x69646500;";
+        assert_eq!(whole_arrays(c), "*(uint *)(p + 1) = (uint)0x69646500;");
+    }
+
+    #[test]
+    fn a_call_through_data_calls_it_as_code() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 4 };
+        let globals = [global("table", "0x81000000", "pointer[8]", 32), global("hook", "0x81000100", "undefined *", 4)];
+        let c = "void me(void *a1) { (*a1)(1); (*hook)(); x = (*table[i + 1])(); (*(code *)b)(); (*other)(); }";
+        let unit = build(&ctx, "me", c, &globals, &[]);
+        assert!(unit.contains("(*(code *)a1)(1); (*(code *)hook)(); x = (*(code *)table[i + 1])(); (*(code *)b)(); (*other)();"));
+    }
+
+    #[test]
+    fn a_built_in_string_copy_is_defined() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 4 };
+        let unit = build(&ctx, "me", "void me(char *d) { builtin_strncpy(d,\"ab\",3); }", &[], &[]);
+        assert!(unit.contains("static void builtin_strncpy(char *to, const char *from, unsigned int n)"));
+    }
+
+    #[test]
+    fn three_byte_moves_are_declared_before_they_are_used() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 4 };
+        let unit = build(&ctx, "me", "void me(void) { s._1_3_ = 1; }", &[], &[]);
+        assert!(unit.find("#define PUT3").unwrap() < unit.find("PUT3((char").unwrap());
     }
 
     #[test]
