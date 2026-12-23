@@ -1,4 +1,4 @@
-// Gives indirect calls the decompiler left without arguments the count the instructions set up.
+// Gives indirect calls the decompiler left short of arguments the count the instructions set up.
 // Reads calls.tsv beside this script: call address, argument count.
 // @category recomp
 import java.io.File;
@@ -7,10 +7,12 @@ import java.nio.file.Files;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.FunctionDefinitionDataType;
 import ghidra.program.model.data.ParameterDefinition;
 import ghidra.program.model.data.ParameterDefinitionImpl;
 import ghidra.program.model.data.Undefined4DataType;
+import ghidra.program.model.data.Undefined8DataType;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighFunctionDBUtil;
@@ -39,21 +41,27 @@ public class CallArguments extends GhidraScript {
             if (high == null) {
                 continue;
             }
-            boolean bare = false;
+            PcodeOp call = null;
             for (var ops = high.getPcodeOps(at); ops.hasNext();) {
                 PcodeOp op = ops.next();
-                bare |= op.getOpcode() == PcodeOp.CALLIND && op.getNumInputs() == 1;
+                if (op.getOpcode() == PcodeOp.CALLIND) {
+                    call = op;
+                }
             }
-            if (!bare) {
+            int count = Integer.parseInt(field[1]);
+            if (call == null || call.getNumInputs() - 1 >= count) {
                 continue;
             }
-            ParameterDefinition[] parameters = new ParameterDefinition[Integer.parseInt(field[1])];
-            for (int i = 0; i < parameters.length; i++) {
-                parameters[i] = new ParameterDefinitionImpl("a" + i, Undefined4DataType.dataType, null);
+            // o32 addresses and arguments are both four bytes, n64 eight
+            DataType word = currentProgram.getDefaultPointerSize() == 8 ? Undefined8DataType.dataType : Undefined4DataType.dataType;
+            ParameterDefinition[] parameters = new ParameterDefinition[count];
+            for (int i = 0; i < count; i++) {
+                DataType type = i + 1 < call.getNumInputs() ? call.getInput(i + 1).getHigh().getDataType() : word;
+                parameters[i] = new ParameterDefinitionImpl("a" + i, type, null);
             }
             FunctionDefinitionDataType signature = new FunctionDefinitionDataType("indirect" + field[0]);
             signature.setArguments(parameters);
-            signature.setReturnType(Undefined4DataType.dataType);
+            signature.setReturnType(call.getOutput() == null ? word : call.getOutput().getHigh().getDataType());
             HighFunctionDBUtil.writeOverride(function, at, signature);
             given++;
         }
