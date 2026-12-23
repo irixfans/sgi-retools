@@ -65,6 +65,44 @@ pub fn fall_through_alias_jumps(code: &mut [u8], base: u64) -> usize {
     patched
 }
 
+/// The general register an integer instruction writes.
+fn written(w: u32) -> Option<u32> {
+    let (op, _, rt) = fields(w);
+    let (rd, funct) = ((w >> 11) & 31, w & 63);
+    match op {
+        0 if !matches!(funct, 8 | 12 | 13 | 15 | 17 | 19 | 24..=31) => Some(rd),
+        8..=15 | 24..=27 | 32..=39 | 55 => Some(rt),
+        _ => None,
+    }
+}
+
+/// How many argument registers each indirect call in a routine is given: up to the highest one set since the
+/// previous call, or, before the first call, passed in by its own caller.
+pub fn indirect_arguments(code: &[u32], base: u64, params: u32, argument_registers: u32) -> Vec<(u64, u32)> {
+    let calls = |w: u32| w >> 26 == 3 || (w >> 26 == 0 && w & 63 == 9);
+    let index = |w: u32| written(w).and_then(|r| r.checked_sub(4)).filter(|&n| n < argument_registers);
+    let mut given = params.min(argument_registers);
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < code.len() {
+        let w = code[i];
+        if calls(w) {
+            let count = code.get(i + 1).copied().and_then(index).map_or(given, |n| given.max(n + 1));
+            if w >> 26 == 0 {
+                found.push((base + 4 * i as u64, count));
+            }
+            given = 0;
+            i += 2;
+            continue;
+        }
+        if let Some(n) = index(w) {
+            given = given.max(n + 1);
+        }
+        i += 1;
+    }
+    found
+}
+
 /// objdump's text for each instruction address: mnemonic and operands.
 pub type Listing = HashMap<u64, (String, String)>;
 
@@ -551,5 +589,17 @@ mod tests {
         // the same jump from anywhere else goes somewhere, and stays
         let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
         assert_eq!(fall_through_alias_jumps(&mut code, 0xc000_0000_1fc0_6000), 0);
+    }
+
+    #[test]
+    fn an_indirect_call_is_given_the_argument_registers_set_for_it() {
+        // O2 Ph_CheckCondition from 0x8101b714: jal, sets a1, then two jalr through driver tables
+        let words: [u32; 20] = [
+            0x0c40_9618, 0x2624_003f, 0x304300ff, 0xa202001b, 0x26240038, 0x0c409618, 0xa3a30025, 0x93a30025, 0x24010002, 0x304500ff,
+            0x8e040004, 0x8d99_00dc, 0x0320_f809, 0x0000_0000, 0x8e040004, 0xa3a50026, 0x8db9_00d8, 0x0320_f809, 0x0000_0000, 0x93a5_0026,
+        ];
+        assert_eq!(indirect_arguments(&words, 0x8101_b714, 2, 4), [(0x8101_b744, 2), (0x8101_b758, 1)]);
+        // untouched incoming arguments are passed on before the first call
+        assert_eq!(indirect_arguments(&[0x0320_f809, 0], 0, 3, 4), [(0, 3)]);
     }
 }

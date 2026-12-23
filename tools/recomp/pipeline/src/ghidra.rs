@@ -175,6 +175,10 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     if patched > 0 {
         println!("{patched} jumps to the uncached alias now fall through");
     }
+    let argument_registers = if image.abi == "o32" { 4 } else { 8 };
+    let code = load_image(&paths.work.join("unpack"), name)?.0;
+    std::fs::write(input.join("calls.tsv"), call_arguments(&code, &facts.routines, argument_registers))?;
+    std::fs::write(input.join("CallArguments.java"), include_str!("../../ghidra/CallArguments.java"))?;
     let pairs = if image.abi == "o32" {
         let ranges: Vec<(u64, u64)> = facts.routines.iter().map(|r| (r.address, r.size)).collect();
         asm::pair_results(&load_image(&paths.work.join("unpack"), name)?.0, &ranges)
@@ -193,6 +197,8 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
         "in/types.json".into(),
         "--decompile-all".into(),
         "--param-id".into(),
+        "--post-script".into(),
+        "in/CallArguments.java".into(),
         "--cpus".into(),
         cpus.to_string(),
     ];
@@ -226,6 +232,27 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     write(facts, &export, &out)?;
     std::fs::copy(paths.work.join(&file), out.join("decompile.json"))?;
     Ok(())
+}
+
+/// How many parameters a C prototype declares.
+fn parameter_count(prototype: &str) -> u32 {
+    let inside = prototype.split_once('(').and_then(|(_, rest)| rest.rsplit_once(')')).map_or("", |(inside, _)| inside.trim());
+    if inside.is_empty() || inside == "void" { 0 } else { inside.split(',').count() as u32 }
+}
+
+/// The indirect calls that are given arguments, one `address<TAB>count` to a line.
+fn call_arguments(code: &asm::Image, routines: &[Routine], argument_registers: u32) -> String {
+    let mut out = String::new();
+    for r in routines {
+        let words: Vec<u32> = (0..r.size / 4).filter_map(|i| code.word(r.address + 4 * i)).collect();
+        let params = r.prototype.as_deref().map_or(0, parameter_count);
+        for (at, count) in asm::indirect_arguments(&words, r.address, params, argument_registers) {
+            if count > 0 {
+                out.push_str(&format!("{at:x}\t{count}\n"));
+            }
+        }
+    }
+    out
 }
 
 /// Routines decompiled as void whose result a caller reads.
