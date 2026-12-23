@@ -130,6 +130,8 @@ pub struct Trace {
     pub calls: Vec<(String, Vec<Value>)>,
     /// Device accesses, in order.
     pub device: Vec<Access>,
+    /// Coprocessor writes, TLB and cache operations in order: the instruction without its GPR, and its operand.
+    pub privileged: Vec<(u32, u64)>,
     /// Bytes left written in memory outside the stack.
     pub ram: BTreeMap<u64, u8>,
 }
@@ -351,6 +353,24 @@ fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: 
     }
 }
 
+/// What the instruction at `pc` does to the processor, which leaves no other trace.
+fn privileged(uc: &mut Unicorn<()>, pc: u64) -> Option<(u32, u64)> {
+    let mut bytes = [0; 4];
+    uc.mem_read(physical(pc), &mut bytes).ok()?;
+    let w = u32::from_be_bytes(bytes);
+    let register = |n: u32| uc.reg_read(GPR[(n & 31) as usize]).unwrap_or(0);
+    match (w >> 26, w >> 21 & 31) {
+        // mtc0, dmtc0
+        (16, 4) => Some((w & !(31 << 16), register(w >> 16) & 0xffff_ffff)),
+        (16, 5) => Some((w & !(31 << 16), register(w >> 16))),
+        // tlbr, tlbwi, tlbwr, tlbp
+        (16, 16) if matches!(w & 63, 1 | 2 | 6 | 8) => Some((w, 0)),
+        // cache
+        (47, base) => Some((w & 0xfc1f_0000, register(base).wrapping_add(w as i16 as u64))),
+        _ => None,
+    }
+}
+
 /// What a printf-like callee is handed past what its format reads is whatever the registers held.
 fn drop_unread(name: &str, args: &mut Vec<Value>) {
     if !name.ends_with("printf") {
@@ -403,7 +423,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let e = |x| anyhow!("unicorn: {x:?}");
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | Mode::BIG_ENDIAN).map_err(e)?;
     uc.ctl_set_cpu_model(Mips64CpuModel::R10000 as i32).map_err(e)?;
-    let trace = Trace { end: End::Limit, calls: Vec::new(), device: Vec::new(), ram: BTreeMap::new() };
+    let trace = Trace { end: End::Limit, calls: Vec::new(), device: Vec::new(), privileged: Vec::new(), ram: BTreeMap::new() };
     let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new() }));
     let mut loaded = Vec::new();
     {
@@ -505,6 +525,9 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             let _ = uc.emu_stop();
             return;
         }
+        if let Some(effect) = privileged(uc, pc) {
+            s.trace.privileged.push(effect);
+        }
         if body.contains(&pc) {
             prepare_jump(uc, &mut s, &body, pc);
             return;
@@ -586,6 +609,8 @@ pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> O
         Some("call arguments")
     } else if original.device != rewrite.device {
         Some("device accesses")
+    } else if original.privileged != rewrite.privileged {
+        Some("coprocessor effects")
     } else if first_write_apart(&original.ram, &rewrite.ram).is_some() {
         Some("memory writes")
     } else {
@@ -614,6 +639,10 @@ pub fn detail(original: &Trace, rewrite: &Trace, cause: &str) -> String {
         "device accesses" => {
             let n = (0..).find(|&n| original.device.get(n) != rewrite.device.get(n)).unwrap_or(0);
             format!("access {n}: {:x?} | {:x?}", original.device.get(n), rewrite.device.get(n))
+        }
+        "coprocessor effects" => {
+            let n = (0..).find(|&n| original.privileged.get(n) != rewrite.privileged.get(n)).unwrap_or(0);
+            format!("effect {n}: {:x?} | {:x?}", original.privileged.get(n), rewrite.privileged.get(n))
         }
         "memory writes" => {
             let at = first_write_apart(&original.ram, &rewrite.ram);

@@ -330,6 +330,19 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_or_changed_coprocessor_write_is_a_difference() {
+        // mtc0 a0,$12; jr ra; nop
+        let code = [0x4084_6000, 0x03e0_0008, 0];
+        let unit = |body: &str| format!("#![feature(asm_experimental_arch)]\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) {{ {body} }}\n");
+        let written = |u: &str, tag: &str| verdict_of(None, &code, &[], &unit(u), tag, &Extra::default());
+        assert_eq!(written("core::arch::asm!(\"mtc0 {0}, $12\", in(reg) x);", "cp0-kept"), Verdict::Pass);
+        for (body, tag) in [("", "cp0-lost"), ("core::arch::asm!(\"mtc0 {0}, $12\", in(reg) x ^ 1);", "cp0-changed")] {
+            let Verdict::Differs(cause, _) = written(body, tag) else { panic!("{tag}") };
+            assert_eq!(cause, "coprocessor effects");
+        }
+    }
+
+    #[test]
     fn a_global_named_for_its_address_or_by_the_facts_is_that_datum() {
         // lui v0,0x8100; lw v0,16(v0); jr ra; nop; then the datum
         let code = [0x3c02_8100, 0x8c42_0010, 0x03e0_0008, 0];
