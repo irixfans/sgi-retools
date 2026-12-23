@@ -79,7 +79,7 @@ fn literal_casts_lose_the_cast_and_the_suffix_where_the_context_types_them() {
 #[test]
 fn fresh_place_temporaries_are_folded_into_the_store() {
     let (t, _) = run("", "let mut x: uint = 1; let ref mut fresh0 = *(a0 as *mut uint); *fresh0 = x; 0");
-    has(&t, "*(arg0 as *mut u32) = x;");
+    has(&t, "::core::ptr::write_volatile(arg0 as *mut u32, x);");
     assert!(!t.contains("fresh0"), "{t}");
 }
 
@@ -125,7 +125,7 @@ fn a_local_holding_a_constant_base_still_names_the_register_and_shifted_terms_pi
 #[test]
 fn table_loads_are_big_endian_reads_and_other_globals_stay_addresses() {
     let (t, left) = run("", "*(0x81070000 as ::core::ffi::c_uint as *mut uint) = *((0x81048010 as ::core::ffi::c_uint).wrapping_add(a1) as *mut uint); *(0x81048004 as ::core::ffi::c_uint as *mut ::core::ffi::c_short) as ::core::ffi::c_int");
-    has(&t, "*(0x81070000usize as *mut u32) = recomp_rt::be_read32( 0x81048010u32.wrapping_add(arg1) as usize, );");
+    has(&t, "::core::ptr::write_volatile( 0x81070000usize as *mut u32, recomp_rt::be_read32(0x81048010u32.wrapping_add(arg1) as usize), );");
     has(&t, "recomp_rt::be_read16(0x81048004) as i16 as i32");
     assert!(left.iter().any(|l| l.contains("global 0x81070000")), "{left:?}");
 }
@@ -231,4 +231,14 @@ fn volatile_accesses_to_a_cp0_static_go_to_the_runtime_too() {
     has(&t, "recomp_rt::mtc0::<12>(arg1);");
     has(&t, "recomp_rt::mfc0::<12>()");
     assert!(!t.contains("Status") && !t.contains("volatile"), "{t}");
+}
+
+#[test]
+fn pointer_accesses_are_volatile_so_rustc_keeps_their_widths() {
+    let (t, _) = run("", "let p = a0 as usize as *mut u8; let q = p as *mut u32; *p = *p.offset(1); *q |= 4; let r = &raw mut *p; (*(p as *mut [u8; 2]))[1] = 0; 0");
+    has(&t, "::core::ptr::write_volatile(p, ::core::ptr::read_volatile(p.offset(1)));");
+    has(&t, "let __at = q;");
+    has(&t, "::core::ptr::write_volatile(__at, ::core::ptr::read_volatile(__at) | __value) };");
+    has(&t, "let r = &raw mut *p;");
+    has(&t, "::core::ptr::write_volatile(&raw mut (*(p as *mut [u8; 2]))[1], 0);");
 }

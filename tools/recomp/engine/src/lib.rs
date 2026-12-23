@@ -5,6 +5,7 @@ mod normalize;
 mod rules;
 mod tidy;
 mod ty;
+mod volatile;
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -123,6 +124,7 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     let (used, mut called) = (symbols.used, symbols.called);
     tidy::function(&mut function, &env);
     tidy::parameters(&mut function);
+    volatile::Volatile.visit_block_mut(&mut function.block);
     for attributes in rules.attributes.iter().filter(|a| (a.start..a.end).contains(&address)).take(1) {
         for line in &attributes.lines {
             let line = line.replace("{offset:05x}", &format!("{:05x}", address - attributes.offset_from));

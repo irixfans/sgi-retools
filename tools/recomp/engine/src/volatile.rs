@@ -1,0 +1,104 @@
+//! Every access through a raw pointer is volatile: rustc otherwise splits, merges or drops device accesses.
+
+use syn::visit_mut::{self, VisitMut};
+use syn::{BinOp, Expr, UnOp, parse_quote};
+
+use crate::ty::unparen;
+
+pub struct Volatile;
+
+/// Does this expression name memory reached through a pointer?
+fn through_pointer(e: &Expr) -> bool {
+    match e {
+        Expr::Unary(u) => matches!(u.op, UnOp::Deref(_)),
+        Expr::Field(f) => through_pointer(&f.base),
+        Expr::Index(i) => through_pointer(&i.expr),
+        Expr::Paren(p) => through_pointer(&p.expr),
+        _ => false,
+    }
+}
+
+impl Volatile {
+    /// Visit a place without loading from it: only the pointers and indices inside it are values.
+    fn place(&mut self, e: &mut Expr) {
+        match e {
+            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => self.visit_expr_mut(&mut u.expr),
+            Expr::Field(f) => self.place(&mut f.base),
+            Expr::Index(i) => {
+                self.place(&mut i.expr);
+                self.visit_expr_mut(&mut i.index);
+            }
+            Expr::Paren(p) => self.place(&mut p.expr),
+            other => self.visit_expr_mut(other),
+        }
+    }
+}
+
+fn pointer(place: &Expr, mutable: bool) -> Expr {
+    match unparen(place) {
+        Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => unparen(&u.expr).clone(),
+        other if mutable => parse_quote!(&raw mut #other),
+        other => parse_quote!(&raw const #other),
+    }
+}
+
+fn operator(op: &BinOp) -> Option<BinOp> {
+    Some(match op {
+        BinOp::AddAssign(_) => parse_quote!(+),
+        BinOp::SubAssign(_) => parse_quote!(-),
+        BinOp::MulAssign(_) => parse_quote!(*),
+        BinOp::DivAssign(_) => parse_quote!(/),
+        BinOp::RemAssign(_) => parse_quote!(%),
+        BinOp::BitXorAssign(_) => parse_quote!(^),
+        BinOp::BitAndAssign(_) => parse_quote!(&),
+        BinOp::BitOrAssign(_) => parse_quote!(|),
+        BinOp::ShlAssign(_) => parse_quote!(<<),
+        BinOp::ShrAssign(_) => parse_quote!(>>),
+        _ => return None,
+    })
+}
+
+impl VisitMut for Volatile {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        match e {
+            Expr::Assign(a) if through_pointer(&a.left) => {
+                self.place(&mut a.left);
+                self.visit_expr_mut(&mut a.right);
+                let (to, value) = (pointer(&a.left, true), &a.right);
+                *e = parse_quote!(::core::ptr::write_volatile(#to, #value));
+            }
+            Expr::Binary(b) if operator(&b.op).is_some() && through_pointer(&b.left) => {
+                self.place(&mut b.left);
+                self.visit_expr_mut(&mut b.right);
+                let (at, value, op) = (pointer(&b.left, true), &b.right, operator(&b.op));
+                *e = parse_quote!({
+                    let __at = #at;
+                    let __value = #value;
+                    ::core::ptr::write_volatile(__at, ::core::ptr::read_volatile(__at) #op __value)
+                });
+            }
+            Expr::Reference(r) => self.place(&mut r.expr),
+            Expr::RawAddr(r) => self.place(&mut r.expr),
+            // c2rust takes array places by autoref
+            Expr::MethodCall(m) if matches!(m.method.to_string().as_str(), "as_mut_ptr" | "as_ptr") => {
+                self.place(&mut m.receiver);
+                m.args.iter_mut().for_each(|a| self.visit_expr_mut(a));
+            }
+            _ if through_pointer(e) => {
+                self.place(e);
+                let from = pointer(e, false);
+                *e = parse_quote!(::core::ptr::read_volatile(#from));
+            }
+            _ => visit_mut::visit_expr_mut(self, e),
+        }
+    }
+
+    fn visit_local_mut(&mut self, local: &mut syn::Local) {
+        // `let ref mut x = *p` borrows the place
+        let borrows = matches!(&local.pat, syn::Pat::Ident(p) if p.by_ref.is_some());
+        match &mut local.init {
+            Some(init) if borrows => self.place(&mut init.expr),
+            _ => visit_mut::visit_local_mut(self, local),
+        }
+    }
+}

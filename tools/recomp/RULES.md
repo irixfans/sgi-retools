@@ -83,6 +83,8 @@ lines = ['#[link_section = ".text.fn_{offset:05x}"]', '#[export_name = "rb_fn_{o
   to the base) are not part of the window match. They are passed first: `hub.read64(node << 32, REG)`.
 - An offset inside a register array takes the index: `path.read64(registers::CPU_ENABLE(i))`, where `i` is the
   constant or variable term that is a multiple of `stride`.
+- Every other load or store through a raw pointer becomes `core::ptr::read_volatile` or `write_volatile`, so rustc
+  keeps its width and its place.
 - A `[[struct]]` rule does the same for `(*p).field` when `p` has that type.
 - A read or write of a static named in `[cp0.registers]` becomes the `[cp0]` call, and its `extern` declaration is
   dropped. The statics are all declared 64-bit, so the width comes from the routine's CP0 instructions, not the type.
