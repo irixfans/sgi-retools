@@ -10,10 +10,10 @@
 //
 // Arguments: START-END[,START-END...]   hex addresses, END exclusive
 //   MarkVolatileWindows.java 10000-11000,4000-8000
-// A range that no block covers becomes a new uninitialized read/write block
-// named volatile_<start>. A range inside an existing block marks that whole
-// block volatile (a block cannot be split here), so give ranges that lie in
-// no code or data block, or accept that the block as a whole becomes volatile.
+// Each stretch of a range that no block covers becomes a new uninitialized
+// read/write block named volatile_<start>. A data block the range touches is
+// marked volatile as a whole (a block cannot be split here); a code block is
+// left alone unless the range lies inside it.
 //
 // This fixes an address that is a constant: a window mapped at a fixed
 // process address. A FIFO reached through a pointer loaded from a record
@@ -25,6 +25,11 @@ import ghidra.program.model.address.*;
 import ghidra.program.model.mem.*;
 
 public class MarkVolatileWindows extends GhidraScript {
+    private void mark(MemoryBlock b) throws Exception {
+        b.setVolatile(true);
+        println("MarkVolatileWindows: " + b.getName() + " " + b.getStart() + "-" + b.getEnd() + " volatile");
+    }
+
     @Override
     public void run() throws Exception {
         String[] a = getScriptArgs();
@@ -33,19 +38,24 @@ public class MarkVolatileWindows extends GhidraScript {
         for (String r : a[0].split(",")) {
             String[] se = r.split("-");
             long start = Long.parseUnsignedLong(se[0], 16), end = Long.parseUnsignedLong(se[1], 16);
-            Address s = toAddr(start);
-            MemoryBlock b = mem.getBlock(s);
-            if (b == null) {
-                if (mem.intersects(s, toAddr(end - 1))) {
-                    printerr("MarkVolatileWindows: " + r + " overlaps a block without starting in one; split the range");
-                    continue;
-                }
-                b = mem.createUninitializedBlock("volatile_" + Long.toHexString(start), s, end - start, false);
+            Address s = toAddr(start), last = toAddr(end - 1);
+            // The range may surround loaded blocks, such as a RAM copy of code in uncached space: cover the
+            // gaps between them.
+            AddressSet gaps = new AddressSet(s, last);
+            for (MemoryBlock b : mem.getBlocks()) {
+                if (!gaps.intersects(b.getStart(), b.getEnd())) continue;
+                // code is left alone unless the whole range is inside it, which asks for that block
+                if (!b.isExecute() || b.contains(s) && b.contains(last)) mark(b);
+                gaps.delete(b.getStart(), b.getEnd());
+            }
+            for (AddressRange gap : gaps) {
+                Address from = gap.getMinAddress();
+                MemoryBlock b = mem.createUninitializedBlock("volatile_" + Long.toHexString(from.getOffset()), from,
+                    gap.getLength(), false);
                 b.setRead(true);
                 b.setWrite(true);
+                mark(b);
             }
-            b.setVolatile(true);
-            println("MarkVolatileWindows: " + b.getName() + " " + b.getStart() + "-" + b.getEnd() + " volatile");
         }
     }
 }

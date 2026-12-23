@@ -47,6 +47,10 @@ run='proj=$(mktemp -d); cd /work
             -postScript FixtureSetup.java in/mips-functions.tsv -postScript BudgetProbe.java /work/budget$n.tsv \
             -deleteProject > /work/headless-budget$n.txt 2>&1
     done
+    # A volatile range around a loaded block covers both sides of it.
+    analyzeHeadless "$proj" vol -import in/mips.bin -loader BinaryLoader -loader-baseAddr 0xbfc00000 \
+        -processor MIPS:BE:64:64-32addr -noanalysis -scriptPath /work/scripts \
+        -preScript MarkVolatileWindows.java bf000000-bfd00000 -deleteProject > /work/headless-volatile.txt 2>&1
     # Hand functions: set before analysis, and put back after it.
     m="-import in/mips.bin -loader BinaryLoader -loader-baseAddr 0xbfc00000 -processor MIPS:BE:64:64-32addr -noanalysis -scriptPath /work/scripts"
     analyzeHeadless "$proj" hpre $m -preScript ReHandFunctions.java in/hand-pair.json \
@@ -83,7 +87,7 @@ one() {  # one DIR
     $engine start -a "$cid" >/dev/null 2>&1 || true
     for f in mips-calls.tsv mips-accesses.tsv mips-edges.tsv mips-sites.tsv mips-stores.tsv mips-helper.tsv headless-mips.txt \
              ia64-calls.tsv ia64-accesses.tsv ia64-edges.tsv ia64-sites.tsv ia64-stores.tsv ia64-helper.tsv headless-ia64.txt \
-             budget1.tsv budget2.tsv hand.tsv headless-hand-drop.txt export/functions.jsonl export-ia64/functions.jsonl \
+             budget1.tsv budget2.tsv hand.tsv headless-hand-drop.txt headless-volatile.txt export/functions.jsonl export-ia64/functions.jsonl \
              proto/functions.jsonl proto/types.json \
              xref-mips/xref-functions.jsonl xref-mips/xref-sites.jsonl xref-mips/xref-strings.jsonl \
              xref-ia64/xref-functions.jsonl xref-ia64/xref-sites.jsonl xref-ia64/xref-strings.jsonl; do
@@ -100,6 +104,10 @@ python3 $T/mips_synthetic.py check-walks "$out" mips- || status=1
 python3 $T/mips_synthetic.py check-walks "$out" ia64- || status=1
 python3 $T/mips_synthetic.py check-xref "$out/xref-mips" "" || status=1
 python3 $T/mips_synthetic.py check-budget "$out" || status=1
+for gap in bf000000-bfbfffff 'bfc[0-9a-f]*-bfcfffff'; do
+    grep -q "MarkVolatileWindows: volatile_[0-9a-f]* $gap volatile" "$out/headless-volatile.txt" ||
+        { echo "FAIL: no volatile block over $gap"; status=1; }
+done
 python3 $T/mips_synthetic.py check-hand "$out" || status=1
 python3 $T/mips_synthetic.py check-proto "$out/proto" || status=1
 python3 $T/mips_synthetic.py check-accesses "$out/export/functions.jsonl" || status=1
