@@ -354,15 +354,27 @@ retools/tools/re-run --ghidra-export IMAGE --sgi-prom MANIFEST [--program NAME] 
   identifier inside a string of the image is not ours: `publish` makes it a `working-label` and records `name_source`
   (`source-identifier`, `symbol` or `image-string`, in that order of preference). The match is made in memory and
   nothing of the source is written.
+  A shared tail (code the routine before it runs on into) that some routine calls or a sure pointer aims at is entered
+  like a routine, so it is listed as one (`kind` function, not `tail`) and the build prints how many. A tail that only
+  jumps and branches enter stays a tail.
   `<image>.pointers.json` lists the pointers the image stores in its data, for a link step that moves code: a sorted
   list of `{segment, address, width, target, target_kind, target_row, sure, in_code, why}` (the `pointer` definition
   of the schema). A word is listed when it is not an instruction, is spelled as an address of its unit's kind and lands
   on a routine start (`routine`) or inside a data row of the code file (`data`). `sure` is true only for an entry of
-  a table (three or more listed words of one kind a constant stride apart, at most 64 bytes) or a word that code loads
-  from its constant address and then calls or jumps through or reads or writes through; `why` says which, or what is
-  missing. `in_code` marks a literal pool among a routine's instructions, listed only when code loads it. Not listed:
-  values that land inside a routine rather than on its start (switch tables), pointers into another segment, and
-  strings no data row covers. `publish` writes the same file for each image. A pointer to code that runs at another
+  a table (three or more listed words of one kind a constant stride apart, at most 64 bytes), or one of three or more
+  routine pointers outside any table that are each at most 64 bytes from the one before (records of mixed width), or a
+  word that code loads from its constant address (or through a saved register that starts at a constant, also when the
+  delay slot of the only branch into the loop sets it up, and only steps by a constant, as a loop over a table does: then
+  the words from the first up to the first that is no pointer) and then calls or jumps through or reads or writes
+  through, or a word that code loads from its constant address whose value is exactly a routine start; `why` says which, or what is missing. The build prints how many doubtful pointers aim at a routine
+  start (a relink leaves those unrelocated) and whether each is alone or in a run of two. `in_code` marks a literal pool among a routine's instructions, listed only when code loads it. Not listed:
+  values that land inside a routine rather than on its start (except as below), pointers into another segment, and
+  strings no data row covers. A switch table is found from its dispatch (`symbols/jumptables.py`): an index is compared with
+  a limit (`sltiu`, `sltu` against a constant or an `andi` mask), shifted by the entry width, added to a table address built
+  from constants, loaded and jumped through. The limit bounds the table; it is refused unless every entry lands on an
+  instruction of the same routine. Each entry is a sure row of kind `label` (`routine` when it is a routine start), `target_row`
+  the routine that holds it, and the table is one `void *[n]` data row. A dispatch whose base is a register (a table built
+  at run time) or whose index is scaled by a right shift is not recognised. `publish` writes the same file for each image. A pointer to code that runs at another
   address (below) is listed when the image builds that block's link address as a constant: `target` is the stored
   value and `target_row` the routine's address in the image.
   A word that aims at the unit's data (from the end of its last routine to the end of its bytes and the zero-filled data
