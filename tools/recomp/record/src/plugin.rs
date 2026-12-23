@@ -77,16 +77,18 @@ pub static qemu_plugin_version: c_int = 7;
 
 /// One instruction of a watched routine.
 struct Watched {
-    routine: u32,
-    size: u32,
-    pc: u32,
+    routine: u64,
+    size: u64,
+    pc: u64,
     word: u32,
 }
 
 struct State {
     /// By address; leaked once so callbacks can point at them.
-    instructions: HashMap<u32, &'static Watched>,
-    /// Handles of r2 to r5 (v0, v1, a0, a1), r6, r7, sp and ra, by register number.
+    instructions: HashMap<u64, &'static Watched>,
+    /// The routines are 64-bit ones, with eight argument registers.
+    wide: bool,
+    /// Handles of the general registers, by number.
     registers: HashMap<u32, usize>,
     recorder: Recorder,
     out: File,
@@ -99,15 +101,16 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 impl State {
-    fn register(&self, number: u32) -> u32 {
+    fn register(&self, number: u32) -> u64 {
         let Some(&handle) = self.registers.get(&number) else { return 0 };
         unsafe {
             let buffer = g_byte_array_new();
             g_byte_array_set_size(buffer, 0);
             let mut value = 0;
-            if qemu_plugin_read_register(handle as *const c_void, buffer) && (*buffer).len >= 4 {
+            let width = if self.wide { 8 } else { 4 };
+            if qemu_plugin_read_register(handle as *const c_void, buffer) && (*buffer).len as usize >= width {
                 let bytes = std::slice::from_raw_parts((*buffer).data, (*buffer).len as usize);
-                value = u32::from_be_bytes(bytes[bytes.len() - 4..].try_into().expect("four bytes"));
+                value = bytes[bytes.len() - width..].iter().fold(0, |v, &b| v << 8 | u64::from(b));
             }
             g_byte_array_free(buffer, 1);
             value
@@ -147,8 +150,10 @@ extern "C" fn execute(_: c_uint, data: *mut c_void) {
     let watched = unsafe { &*data.cast::<Watched>() };
     let mut s = state();
     if watched.pc == watched.routine {
-        let registers = [4, 5, 6, 7, 29, 31].map(|n| s.register(n));
-        s.recorder.enter(watched.routine, watched.size, registers);
+        let last = if s.wide { 11 } else { 7 };
+        let args: Vec<u64> = (4..=last).map(|n| s.register(n)).collect();
+        let (sp, ra) = (s.register(29), s.register(31));
+        s.recorder.enter(watched.routine, watched.size, &args, sp, ra);
         s.write(false);
     }
     let s = &mut *s;
@@ -173,7 +178,9 @@ extern "C" fn memory(_: c_uint, info: u32, address: u64, data: *mut c_void) {
         };
         (1 << shift, qemu_plugin_mem_is_store(info), value)
     };
-    state().recorder.access(watched.routine, write, address as u32, size, value);
+    let mut s = state();
+    let address = if s.wide { address } else { u64::from(address as u32) };
+    s.recorder.access(watched.routine, write, address, size, value);
 }
 
 extern "C" fn translated(tb: *mut c_void, _: *mut c_void) {
@@ -181,7 +188,9 @@ extern "C" fn translated(tb: *mut c_void, _: *mut c_void) {
     unsafe {
         for i in 0..qemu_plugin_tb_n_insns(tb) {
             let insn = qemu_plugin_tb_get_insn(tb, i);
-            let Some(&watched) = s.instructions.get(&(qemu_plugin_insn_vaddr(insn) as u32)) else { continue };
+            let pc = qemu_plugin_insn_vaddr(insn);
+            let pc = if s.wide { pc } else { u64::from(pc as u32) };
+            let Some(&watched) = s.instructions.get(&pc) else { continue };
             // other code runs at these addresses once an OS has taken the memory back
             let mut bytes = [0u8; 4];
             qemu_plugin_insn_data(insn, bytes.as_mut_ptr().cast(), 4);
@@ -199,19 +208,23 @@ extern "C" fn exit(_: *mut c_void) {
     state().write(true);
 }
 
-fn instructions(text: &str) -> Option<HashMap<u32, &'static Watched>> {
+/// The watch list's instructions, and whether it names 64-bit routines: those are written with 16 digits.
+fn instructions(text: &str) -> Option<(HashMap<u64, &'static Watched>, bool)> {
     let mut all = HashMap::new();
+    let mut wide = false;
     for line in text.lines() {
         let (address, bytes) = line.split_once(' ')?;
-        let routine = u32::from_str_radix(address.strip_prefix("0x")?, 16).ok()?;
-        let size = u32::try_from(bytes.len() / 2).ok()?;
+        let digits = address.strip_prefix("0x")?;
+        wide |= digits.len() > 8;
+        let routine = u64::from_str_radix(digits, 16).ok()?;
+        let size = (bytes.len() / 2) as u64;
         for (i, chunk) in bytes.as_bytes().chunks_exact(8).enumerate() {
             let word = u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
-            let pc = routine + 4 * i as u32;
+            let pc = routine + 4 * i as u64;
             all.insert(pc, &*Box::leak(Box::new(Watched { routine, size, pc, word })));
         }
     }
-    Some(all)
+    Some((all, wide))
 }
 
 fn start(arguments: &[String]) -> Result<State, String> {
@@ -220,9 +233,9 @@ fn start(arguments: &[String]) -> Result<State, String> {
     };
     let (routines, out) = (get("routines")?, get("out")?);
     let text = std::fs::read_to_string(routines).map_err(|e| format!("{routines}: {e}"))?;
-    let instructions = instructions(&text).ok_or_else(|| format!("{routines}: not a routine list"))?;
+    let (instructions, wide) = instructions(&text).ok_or_else(|| format!("{routines}: not a routine list"))?;
     let out = File::create(out).map_err(|e| format!("{out}: {e}"))?;
-    Ok(State { instructions, registers: HashMap::new(), recorder: Recorder::default(), out })
+    Ok(State { instructions, wide, registers: HashMap::new(), recorder: Recorder::new(wide), out })
 }
 
 /// # Safety

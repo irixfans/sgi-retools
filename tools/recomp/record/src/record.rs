@@ -10,43 +10,49 @@ pub const READS: usize = 4096;
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct Read {
     pub calls: usize,
-    pub address: u32,
+    pub address: u64,
     pub size: u8,
     pub value: u64,
 }
 
 #[derive(Debug, Default, PartialEq, serde::Serialize)]
 pub struct Call {
-    pub routine: u32,
-    pub args: [u32; 4],
-    pub sp: u32,
-    pub ra: u32,
+    pub routine: u64,
+    pub args: Vec<u64>,
+    pub sp: u64,
+    pub ra: u64,
     pub reads: Vec<Read>,
     /// v0 and v1 after each callee.
-    pub returns: Vec<(u32, u32)>,
+    pub returns: Vec<(u64, u64)>,
 }
 
 #[derive(Default)]
 struct Open {
     call: Call,
     /// What the routine already knows memory holds, so only news is recorded.
-    known: HashMap<u32, u8>,
+    known: HashMap<u64, u8>,
     /// Where the callee it is in will come back to.
-    pending: Option<u32>,
+    pending: Option<u64>,
     returned: bool,
 }
 
 #[derive(Default)]
 pub struct Recorder {
-    open: HashMap<u32, Open>,
-    kept: HashMap<u32, Vec<[u32; 4]>>,
+    /// The routines are 64-bit ones.
+    wide: bool,
+    open: HashMap<u64, Open>,
+    kept: HashMap<u64, Vec<Vec<u64>>>,
     done: Vec<Call>,
 }
 
-/// Devices on an O2 are read afresh every time; the boot ROM among them is ordinary memory.
-fn device(address: u32) -> bool {
+/// Registers are read afresh every time. On an O2 the boot ROM among them is ordinary memory; a 64-bit machine's
+/// are what it reaches uncached in IO space, as the checker has it.
+fn device(wide: bool, address: u64) -> bool {
+    if wide {
+        return address >> 62 == 0b10 && address >> 59 & 7 == 2 && address >> 57 & 3 != 3;
+    }
     let physical = address & 0x1fff_ffff;
-    address >> 30 == 0b10 && (0x1000_0000..0x1fc0_0000).contains(&physical)
+    address >> 30 & 3 == 0b10 && (0x1000_0000..0x1fc0_0000).contains(&physical)
 }
 
 fn links(word: u32) -> bool {
@@ -55,10 +61,13 @@ fn links(word: u32) -> bool {
 }
 
 impl Recorder {
-    /// The routine's first instruction is about to run. `registers` are a0 to a3, sp and ra.
-    pub fn enter(&mut self, routine: u32, size: u32, registers: [u32; 6]) {
-        let done: Vec<u32> = self.open.iter().filter(|(a, o)| o.returned || **a == routine).map(|(a, _)| *a).collect();
-        let [a0, a1, a2, a3, sp, ra] = registers;
+    pub fn new(wide: bool) -> Recorder {
+        Recorder { wide, ..Recorder::default() }
+    }
+
+    /// The routine's first instruction is about to run. `args` are its argument registers.
+    pub fn enter(&mut self, routine: u64, size: u64, args: &[u64], sp: u64, ra: u64) {
+        let done: Vec<u64> = self.open.iter().filter(|(a, o)| o.returned || **a == routine).map(|(a, _)| *a).collect();
         // a recursive call cuts the outer one short, so neither is usable
         let recursive = (routine..routine + size).contains(&ra);
         for address in done {
@@ -67,18 +76,18 @@ impl Recorder {
                 self.done.push(open.call);
             }
         }
-        let args = [a0, a1, a2, a3];
+        let args = args.to_vec();
         let kept = self.kept.entry(routine).or_default();
         if recursive || kept.len() >= CALLS || kept.contains(&args) {
             return;
         }
-        kept.push(args);
+        kept.push(args.clone());
         let call = Call { routine, args, sp, ra, ..Call::default() };
         self.open.insert(routine, Open { call, ..Open::default() });
     }
 
     /// An instruction of the routine is about to run; `result` reads v0 and v1.
-    pub fn step(&mut self, routine: u32, pc: u32, word: u32, result: impl FnOnce() -> (u32, u32)) {
+    pub fn step(&mut self, routine: u64, pc: u64, word: u32, result: impl FnOnce() -> (u64, u64)) {
         let Some(open) = self.open.get_mut(&routine) else { return };
         if open.pending == Some(pc) {
             open.pending = None;
@@ -92,12 +101,12 @@ impl Recorder {
     }
 
     /// An instruction of the routine read or wrote memory.
-    pub fn access(&mut self, routine: u32, write: bool, address: u32, size: u8, value: u64) {
+    pub fn access(&mut self, routine: u64, write: bool, address: u64, size: u8, value: u64) {
         let Some(open) = self.open.get_mut(&routine) else { return };
         let bytes = &value.to_be_bytes()[8 - usize::from(size)..];
         // its own frame is laid out differently by every compiler, so nothing in it is an input
         let own_frame = address < open.call.sp && open.call.sp - address <= 0x1_0000;
-        if device(address) {
+        if device(self.wide, address) {
             if !write {
                 open.call.reads.push(Read { calls: open.call.returns.len(), address, size, value });
             }
@@ -126,18 +135,18 @@ impl Recorder {
 mod tests {
     use super::*;
 
-    const AT: u32 = 0x8100_0000;
-    const SP: u32 = 0x8120_0000;
+    const AT: u64 = 0x8100_0000;
+    const SP: u64 = 0x8120_0000;
     const JAL: u32 = 0x0c40_0400;
     const JR_RA: u32 = 0x03e0_0008;
 
     fn entered() -> Recorder {
         let mut r = Recorder::default();
-        r.enter(AT, 0x40, [1, 2, 3, 4, SP, 0x8100_2000]);
+        r.enter(AT, 0x40, &[1, 2, 3, 4], SP, 0x8100_2000);
         r
     }
 
-    fn reads(r: &mut Recorder) -> Vec<(usize, u32, u64)> {
+    fn reads(r: &mut Recorder) -> Vec<(usize, u64, u64)> {
         r.take(true).remove(0).reads.iter().map(|x| (x.calls, x.address, x.value)).collect()
     }
 
@@ -178,7 +187,7 @@ mod tests {
         let mut r = entered();
         r.step(AT, AT + 0x20, JR_RA, || unreachable!());
         assert!(r.take(false).is_empty());
-        r.enter(AT + 0x100, 0x40, [0; 6]);
+        r.enter(AT + 0x100, 0x40, &[0; 4], 0, 0);
         assert_eq!(r.take(false).iter().map(|c| c.routine).collect::<Vec<_>>(), [AT]);
     }
 
@@ -186,11 +195,30 @@ mod tests {
     fn calls_are_bounded_distinct_and_never_recursive() {
         let mut r = Recorder::default();
         for n in 0..40 {
-            r.enter(AT, 0x40, [n / 2, 0, 0, 0, SP, 0x8100_2000]);
+            r.enter(AT, 0x40, &[n / 2, 0, 0, 0], SP, 0x8100_2000);
         }
         assert_eq!(r.take(true).len(), CALLS);
         let mut r = entered();
-        r.enter(AT, 0x40, [9, 0, 0, 0, SP, AT + 8]);
+        r.enter(AT, 0x40, &[9, 0, 0, 0], SP, AT + 8);
         assert!(r.take(true).is_empty());
+    }
+
+    #[test]
+    fn a_64_bit_routine_keeps_eight_arguments_and_whole_addresses() {
+        const AT: u64 = 0xc000_0000_1fc0_0000;
+        const SP: u64 = 0xa800_0000_0120_0000;
+        const UALIAS: u64 = 0x9200_0000_0100_0000;
+        let mut r = Recorder::new(true);
+        r.enter(AT, 0x40, &[1, 2, 3, 4, 5, 6, 7, 8], SP, AT + 0x1000);
+        for _ in 0..2 {
+            // uncached IO space is a register, cached memory is not
+            r.access(AT, false, UALIAS, 8, 1);
+            r.access(AT, false, SP + 8, 8, 2);
+        }
+        r.access(AT, false, SP - 8, 8, 3);
+        let call = r.take(true).remove(0);
+        assert_eq!(call.args, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let reads: Vec<_> = call.reads.iter().map(|x| (x.address, x.value)).collect();
+        assert_eq!(reads, [(UALIAS, 1), (SP + 8, 2), (UALIAS, 1)]);
     }
 }

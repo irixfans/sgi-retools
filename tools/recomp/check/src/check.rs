@@ -249,7 +249,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         gp: image.gp,
     };
     let real = image.recorded.get(&address).map_or(&[][..], Vec::as_slice).iter().enumerate().map(|(n, r)| Case {
-        args: r.args.iter().map(|a| canonical(Abi::O32, (*a).into())).collect(),
+        args: r.args.clone(),
         seed: mix(0x5347_4921, n as u64),
         recorded: Some(r.clone()),
     });

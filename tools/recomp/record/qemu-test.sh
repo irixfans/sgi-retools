@@ -19,9 +19,16 @@ callee="03e00008 24020007"
     words $callee
 } >"$dir/bios"
 truncate -s 4M "$dir/bios"
-echo "0xbfc00040 $(echo "$routine" | tr -d ' ')" >"$dir/routines"
-timeout --signal=INT 3 "$1" -M malta -bios "$dir/bios" -display none -monitor none -serial null -nic none -vga none \
-    -plugin "$2,routines=$dir/routines,out=$dir/calls" || [ $? = 124 ]
-want='{"routine":3217031232,"args":[5,0,0,0],"sp":2149580800,"ra":3217031196,"reads":[{"calls":0,"address":2148532224,"size":4,"value":5},{"calls":1,"address":2148532228,"size":4,"value":0}],"returns":[[7,0]]}'
-got=$(cat "$dir/calls")
-[ "$got" = "$want" ] && echo PASS || { printf 'FAIL\nwant %s\ngot  %s\n' "$want" "$got"; exit 1; }
+# run ADDRESS WANT: record the routine listed at ADDRESS
+run() {
+    echo "$1 $(echo "$routine" | tr -d ' ')" >"$dir/routines"
+    rm -f "$dir/calls"
+    timeout --signal=INT 3 "$qemu" -M malta -bios "$dir/bios" -display none -monitor none -serial null -nic none -vga none \
+        -plugin "$plugin,routines=$dir/routines,out=$dir/calls" || [ $? = 124 ]
+    got=$(cat "$dir/calls")
+    [ "$got" = "$2" ] && echo "PASS $1" || { printf 'FAIL %s\nwant %s\ngot  %s\n' "$1" "$2" "$got"; exit 1; }
+}
+qemu=$1 plugin=$2
+run 0xbfc00040 '{"routine":3217031232,"args":[5,0,0,0],"sp":2149580800,"ra":3217031196,"reads":[{"calls":0,"address":2148532224,"size":4,"value":5},{"calls":1,"address":2148532228,"size":4,"value":0}],"returns":[[7,0]]}'
+# 16 digits: eight argument registers and whole addresses; the fifth is t0, which main set
+run 0xffffffffbfc00040 '{"routine":18446744072631615552,"args":[5,0,0,0,18446744071563116544,0,0,0],"sp":18446744071564165120,"ra":18446744072631615516,"reads":[{"calls":0,"address":18446744071563116544,"size":4,"value":5},{"calls":1,"address":18446744071563116548,"size":4,"value":0}],"returns":[[7,0]]}'

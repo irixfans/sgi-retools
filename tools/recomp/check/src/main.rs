@@ -90,8 +90,11 @@ fn watch_list(image: &Image) -> String {
         });
         if let Some(bytes) = found {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            // the recorder is 32-bit
-            out += &format!("{:#010x} {hex}\n", address as u32);
+            // the recorder takes 16 digits to mean 64-bit registers
+            out += &match image.abi {
+                Abi::O32 => format!("{:#010x} {hex}\n", address as u32),
+                Abi::N64 => format!("{address:#018x} {hex}\n"),
+            };
         }
     }
     out
@@ -130,7 +133,8 @@ fn main() -> Result<()> {
         let text = std::fs::read_to_string(&file).with_context(|| format!("cannot read {}", file.display()))?;
         for line in text.lines() {
             let call: emu::Recorded = serde_json::from_str(line).context("recorded call")?;
-            image.recorded.entry(canonical(Abi::O32, call.routine.into())).or_default().push(call);
+            let call = call.extended(image.abi);
+            image.recorded.entry(call.routine).or_default().push(call);
         }
     }
     let mut units = Vec::new();

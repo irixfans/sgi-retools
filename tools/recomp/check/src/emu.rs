@@ -59,7 +59,7 @@ pub struct Case {
 #[derive(Clone, serde::Deserialize)]
 pub struct Read {
     pub calls: usize,
-    pub address: u32,
+    pub address: u64,
     pub size: u8,
     pub value: u64,
 }
@@ -67,11 +67,37 @@ pub struct Read {
 /// A real call, as sgi-record writes it.
 #[derive(Clone, serde::Deserialize)]
 pub struct Recorded {
-    pub routine: u32,
-    pub args: [u32; 4],
-    pub sp: u32,
+    pub routine: u64,
+    pub args: Vec<u64>,
+    pub sp: u64,
     pub reads: Vec<Read>,
-    pub returns: Vec<(u32, u32)>,
+    pub returns: Vec<(u64, u64)>,
+}
+
+impl Recorded {
+    /// A 32-bit recording holds the low halves of registers whose upper halves copy bit 31.
+    pub fn extended(mut self, abi: Abi) -> Recorded {
+        if abi == Abi::O32 {
+            let wide = |v: &mut u64| *v = extend(*v as u32);
+            wide(&mut self.routine);
+            wide(&mut self.sp);
+            self.args.iter_mut().for_each(wide);
+            self.reads.iter_mut().for_each(|r| wide(&mut r.address));
+            self.returns.iter_mut().for_each(|(v0, v1)| {
+                wide(v0);
+                wide(v1);
+            });
+        }
+        self
+    }
+}
+
+/// Whether an access to this physical address is one of a device's registers.
+fn is_device(abi: Abi, phys: u64, loaded: &[Range<u64>]) -> bool {
+    match abi {
+        Abi::O32 => phys >= DEVICES && !loaded.iter().any(|r| r.contains(&phys)),
+        Abi::N64 => phys & ORIGIN_DEVICE != 0,
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -203,14 +229,14 @@ fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
 }
 
 /// Puts in memory what the recorded call found there once `calls` callees had returned.
-fn replay(uc: &mut Unicorn<()>, state: &mut State, recorded: &Recorded, calls: usize) {
+fn replay(uc: &mut Unicorn<()>, state: &mut State, abi: Abi, recorded: &Recorded, calls: usize) {
     let mut set = HashSet::new();
     for read in recorded.reads.iter().filter(|r| r.calls == calls) {
         // arguments on the stack move with it
         let above = read.address.wrapping_sub(recorded.sp);
-        let address = extend(if above < 0x100 { STACK_TOP + above } else { read.address });
+        let address = if above < 0x100 { extend(STACK_TOP + above as u32) } else { read.address };
         let phys = physical(address);
-        if phys >= DEVICES && !state.loaded.iter().any(|r| r.contains(&phys)) {
+        if is_device(abi, phys, &state.loaded) {
             continue;
         }
         let size = usize::from(read.size);
@@ -367,10 +393,10 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         s.loaded.clone_from(&loaded);
         map(&mut uc, &mut s, extend(STOP));
         if let Some(recorded) = &case.recorded {
-            replay(&mut uc, &mut s, recorded, 0);
+            replay(&mut uc, &mut s, side.abi, recorded, 0);
             for read in &recorded.reads {
-                let phys = physical(extend(read.address));
-                if phys >= DEVICES {
+                let phys = physical(read.address);
+                if is_device(side.abi, phys, &loaded) {
                     s.devices.entry(phys).or_default().push_back(read.value);
                 }
             }
@@ -418,11 +444,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             return true;
         }
         let mut value = written as u64 & (u64::MAX >> (64 - 8 * size.min(8)));
-        let device = match abi {
-            Abi::O32 => phys >= DEVICES && !s.loaded.iter().any(|r| r.contains(&phys)),
-            Abi::N64 => phys & ORIGIN_DEVICE != 0,
-        };
-        if device {
+        if is_device(abi, phys, &s.loaded) {
             if !write {
                 // a device register changes between reads, so a polling loop can end
                 s.reads += 1;
@@ -476,10 +498,10 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             if let Some(recorded) = &recorded {
                 let n = s.trace.calls.len();
                 if let Some(&(v0, v1)) = recorded.returns.get(n - 1) {
-                    let _ = uc.reg_write(R::V0, extend(v0));
-                    let _ = uc.reg_write(R::V1, extend(v1));
+                    let _ = uc.reg_write(R::V0, v0);
+                    let _ = uc.reg_write(R::V1, v1);
                 }
-                replay(uc, &mut s, recorded, n);
+                replay(uc, &mut s, abi, recorded, n);
             }
         }
         if s.stubs.contains(&pc) {
@@ -583,11 +605,15 @@ mod tests {
     }
 
     fn run_case(words: &[u32], case: &Case) -> Trace {
+        run_case_as(Abi::O32, words, case)
+    }
+
+    fn run_case_as(abi: Abi, words: &[u32], case: &Case) -> Trace {
         let segments = [(extend(AT), words.iter().flat_map(|w| w.to_be_bytes()).collect())];
         let callees = HashMap::from([(extend(0x8100_1000), "helper".to_string())]);
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u32::MAX.into()], result: u32::MAX.into() })]);
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
-        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0 };
+        let side = Side { abi, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0 };
         execute(&side, case).unwrap()
     }
 
@@ -661,8 +687,8 @@ mod tests {
     fn a_recorded_call_supplies_memory_devices_stack_arguments_and_what_callees_did() {
         let read = |calls, address, value| Read { calls, address, size: 4, value };
         let recorded = Recorded {
-            routine: AT,
-            args: [0; 4],
+            routine: AT.into(),
+            args: vec![0; 4],
             sp: 0x8120_0000,
             reads: vec![read(0, 0x8030_0000, 10), read(0, 0xb400_0000, 20), read(0, 0x8120_0010, 40), read(1, 0x8030_0000, 80)],
             returns: vec![(160, 0)],
@@ -674,9 +700,27 @@ mod tests {
             0x3c01_8030, 0x8c28_0000, 0x3c01_b400, 0x8c29_0000, 0x8faa_0010, 0x0109_8021, 0x020a_8021, 0x27bd_ffe8,
             0xafbf_0010, 0x0c40_0400, 0, 0x3c01_8030, 0x8c28_0000, 0x0208_8021, 0x0202_1021, 0x8fbf_0010, JR_RA, 0x27bd_0018,
         ];
-        let case = Case { args: recorded.args.iter().map(|a| extend(*a)).collect(), seed: 7, recorded: Some(recorded) };
+        let recorded = recorded.extended(Abi::O32);
+        let case = Case { args: recorded.args.clone(), seed: 7, recorded: Some(recorded) };
         // s0 is kept across the call, so the sum is every input once
         assert!(matches!(run_case(&words, &case).end, End::Returned(v, _) if v == 10 + 20 + 40 + 80 + 160));
+    }
+
+    #[test]
+    fn a_64_bit_recording_is_replayed_at_its_own_addresses() {
+        const UALIAS: u64 = 0x9200_0000_0100_0000;
+        let read = |address, value| Read { calls: 0, address, size: 8, value };
+        let recorded = Recorded {
+            routine: extend(AT),
+            args: vec![0xa800_0000_0030_0000, UALIAS, 0, 0, 0, 0, 0, 0],
+            sp: 0xa800_0000_0120_0000,
+            reads: vec![read(0xa800_0000_0030_0000, 0x1_0000_0002), read(UALIAS, 0x20)],
+            returns: Vec::new(),
+        };
+        // ld t0,0(a0); ld t1,0(a1); jr ra; daddu v0,t0,t1
+        let words = [0xdc88_0000, 0xdca9_0000, JR_RA, 0x0109_102d];
+        let case = Case { args: recorded.args.clone(), seed: 7, recorded: Some(recorded) };
+        assert!(matches!(run_case_as(Abi::N64, &words, &case).end, End::Returned(v, _) if v == 0x1_0000_0022));
     }
 
     fn wide(words: &[u32], a0: u64) -> Trace {

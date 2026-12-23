@@ -13,4 +13,5 @@ A line of `calls.jsonl` is one call: its argument registers, what its instructio
 (tagged with how many callees had returned by then), and what each callee returned. Up to 16 calls with different
 arguments are kept per routine. Instructions are matched by address and bytes, so an OS reusing the addresses is ignored.
 
-It needs QEMU 9.1 or later built with plugins, and records 32-bit O2 routines only.
+It needs QEMU 9.1 or later built with plugins, A watch list with 16-digit addresses is a 64-bit image's:
+eight argument registers and whole addresses are recorded.
