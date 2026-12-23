@@ -37,6 +37,8 @@ struct Function {
     size: String,
     name: Option<String>,
     confidence: Option<u32>,
+    /// Where it runs, when that is not where its bytes sit.
+    link_address: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -62,12 +64,13 @@ fn image(code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<Image> {
     map.functions.iter().filter_map(|f| f.name.as_deref()).for_each(|n| *uses.entry(n).or_default() += 1);
     let (mut routines, mut names) = (HashMap::new(), HashMap::new());
     for f in &map.functions {
-        let address = canonical(abi, hex(&f.address.address)?);
+        let at = hex(f.link_address.as_ref().unwrap_or(&f.address.address))?;
+        let address = canonical(abi, at);
         let name = f
             .name
             .as_deref()
             .filter(|n| f.confidence.unwrap_or(0) >= MIN_CONFIDENCE && uses[n] == 1)
-            .map_or_else(|| format!("fn_{:x}", hex(&f.address.address).unwrap_or(address)), str::to_owned);
+            .map_or_else(|| format!("fn_{at:x}"), str::to_owned);
         routines.insert(name.clone(), (address, hex(&f.size)?));
         names.insert(address, name);
     }
@@ -189,4 +192,16 @@ fn main() -> Result<()> {
     }
     println!("{:6}  routines", verdicts.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_routine_is_checked_where_it_runs() {
+        let code = r#"{"functions":[{"address":{"address":"0xbfc06fd0"},"size":"0x10","link_address":"0xa0004000"}]}"#;
+        let image = image(code, Vec::new()).unwrap();
+        assert_eq!(image.routines["fn_a0004000"], (0xffff_ffff_a000_4000, 0x10));
+    }
 }
