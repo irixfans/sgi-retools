@@ -13,6 +13,8 @@ pub struct Rules {
     pub alias_masks: Vec<(u64, u64, u64)>,
     pub types: BTreeMap<String, String>,
     pub names: BTreeMap<u64, String>,
+    /// Routine starts, for a constant that is a function pointer.
+    pub code: BTreeMap<u64, String>,
     pub windows: Vec<Window>,
     pub data: Vec<Data>,
     /// Data a reference to which becomes a symbol: (start, size).
@@ -82,6 +84,8 @@ struct File {
     data: Vec<FileData>,
     #[serde(default)]
     symbol: Vec<FileSymbol>,
+    #[serde(default)]
+    code: BTreeMap<String, String>,
     #[serde(default)]
     privileged: BTreeMap<String, String>,
     cp0: Option<FileCp0>,
@@ -242,6 +246,9 @@ impl Rules {
         }
         for d in file.data {
             self.data.push(Data { start: hex(&d.start)?, end: hex(&d.end)?, read: d.read });
+        }
+        for (address, name) in file.code {
+            self.code.insert(hex(&address)?, name);
         }
         for s in file.symbol {
             self.symbols.push((hex(&s.start)?, hex(&s.size)?));

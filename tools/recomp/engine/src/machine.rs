@@ -416,23 +416,32 @@ impl Machine<'_> {
 pub struct Symbols<'m, 'r> {
     pub machine: &'m Machine<'r>,
     pub used: BTreeSet<u64>,
+    /// Routines a constant turned out to be.
+    pub called: BTreeSet<String>,
 }
 
 impl VisitMut for Symbols<'_, '_> {
     fn visit_expr_mut(&mut self, e: &mut Expr) {
         // a local holding an address keeps its name; its initializer is what changes
         let constant = (!matches!(e, Expr::Path(_))).then(|| self.machine.constant(e)).flatten();
-        let Some((address, start)) = constant.and_then(|a| Some((a, self.machine.rules.symbol(a)?))) else {
-            return visit_mut::visit_expr_mut(self, e);
+        let new: Expr = if let Some(name) = constant.and_then(|a| self.machine.rules.code.get(&a)) {
+            self.called.insert(name.clone());
+            let name = syn::Ident::new(name, Span::call_site());
+            parse_quote!(#name as usize)
+        } else {
+            let Some((address, start)) = constant.and_then(|a| Some((a, self.machine.rules.symbol(a)?))) else {
+                return visit_mut::visit_expr_mut(self, e);
+            };
+            self.used.insert(start);
+            let name = syn::Ident::new(&format!("g_{start:x}"), Span::call_site());
+            match address.wrapping_sub(start) {
+                0 => parse_quote!(::core::ptr::addr_of_mut!(#name) as usize),
+                offset => {
+                    let number = LitInt::new(&format!("{offset:#x}"), Span::call_site());
+                    parse_quote!(::core::ptr::addr_of_mut!(#name) as usize + #number)
+                }
+            }
         };
-        self.used.insert(start);
-        let name = syn::Ident::new(&format!("g_{start:x}"), Span::call_site());
-        let mut new: Expr = parse_quote!(::core::ptr::addr_of_mut!(#name) as usize);
-        let offset = address.wrapping_sub(start);
-        if offset != 0 {
-            let number = LitInt::new(&format!("{offset:#x}"), Span::call_site());
-            new = parse_quote!(::core::ptr::addr_of_mut!(#name) as usize + #number);
-        }
         *e = match self.machine.env.type_of(e) {
             Some(Ty::Other(t)) if t == "usize" => parse_quote!((#new)),
             Some(ty) => match syn::parse_str::<syn::Type>(&self.machine.spell(&ty)) {

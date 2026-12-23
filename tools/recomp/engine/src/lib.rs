@@ -118,9 +118,9 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     machine.constants = machine::constants(&machine, &function.block);
     machine.visit_block_mut(&mut function.block);
     left.extend(std::mem::take(&mut machine.left));
-    let mut symbols = machine::Symbols { machine: &machine, used: BTreeSet::new() };
+    let mut symbols = machine::Symbols { machine: &machine, used: BTreeSet::new(), called: BTreeSet::new() };
     symbols.visit_block_mut(&mut function.block);
-    let used = symbols.used;
+    let (used, mut called) = (symbols.used, symbols.called);
     tidy::function(&mut function, &env);
     tidy::parameters(&mut function);
     for attributes in rules.attributes.iter().filter(|a| (a.start..a.end).contains(&address)).take(1) {
@@ -153,6 +153,24 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
         }
     }
     file.items.retain(|i| !matches!(i, Item::ForeignMod(m) if m.items.is_empty()));
+    // a routine the unit already declares or defines needs no second declaration
+    for item in &file.items {
+        match item {
+            Item::Fn(f) => drop(called.remove(&f.sig.ident.to_string())),
+            Item::ForeignMod(m) => m.items.iter().for_each(|f| {
+                if let ForeignItem::Fn(f) = f {
+                    called.remove(&f.sig.ident.to_string());
+                }
+            }),
+            _ => {}
+        }
+    }
+    if !called.is_empty() {
+        let names = called.iter().map(|n| quote::format_ident!("{n}"));
+        let block: Item = syn::parse_quote!(extern "C" { #(fn #names();)* });
+        let at = file.items.iter().position(|i| matches!(i, Item::Fn(_))).context("unit defines no routine")?;
+        file.items.insert(at, block);
+    }
     if !used.is_empty() {
         let names = used.iter().map(|a| quote::format_ident!("g_{a:x}"));
         let block: Item = syn::parse_quote!(extern "C" { #(static mut #names: u8;)* });

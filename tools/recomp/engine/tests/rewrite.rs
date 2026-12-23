@@ -211,6 +211,18 @@ fn addresses_of_known_data_become_symbols_after_windows_and_tables() {
 }
 
 #[test]
+fn a_routine_address_used_as_a_value_names_the_routine() {
+    let mut rules = Rules::parse(RULES).unwrap();
+    rules.merge("format = 1\n[code]\n\"0x8103e600\" = \"handler\"\n").unwrap();
+    let unit = format!(
+        "{HEAD}extern \"C\" {{ fn hook(a: ::core::ffi::c_int); }}\n#[no_mangle]\npub unsafe extern \"C\" fn f() {{ hook(-(0x7efc1a00 as ::core::ffi::c_int)); }}\n"
+    );
+    let t = rewrite(&unit, &rules, 0x8100_0000).unwrap().text.split_whitespace().collect::<Vec<_>>().join(" ");
+    has(&t, "fn handler();");
+    has(&t, "hook((handler as usize) as i32);");
+}
+
+#[test]
 fn volatile_accesses_to_a_cp0_static_go_to_the_runtime_too() {
     let (t, _) = run("static mut Status: ::core::ffi::c_ulonglong;", "::core::ptr::write_volatile(::core::ptr::addr_of_mut!(Status), a1 as ::core::ffi::c_ulonglong); ::core::ptr::read_volatile::<::core::ffi::c_ulonglong>(::core::ptr::addr_of!(Status)) as ::core::ffi::c_int");
     has(&t, "recomp_rt::mtc0::<12>(arg1);");

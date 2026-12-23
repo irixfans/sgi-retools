@@ -85,7 +85,7 @@ pub fn parse_hex(text: &str) -> Result<u64> {
 }
 
 /// The engine's `[[symbol]]` rules: each datum, a datum inside another left to the outer one.
-pub fn symbol_rules(data: &[Datum]) -> Result<String> {
+pub fn symbol_rules(data: &[Datum], routines: &[Routine]) -> Result<String> {
     let mut rows = Vec::new();
     for d in data {
         // a datum of unknown size is only its first byte
@@ -99,6 +99,10 @@ pub fn symbol_rules(data: &[Datum]) -> Result<String> {
             out += &format!("\n[[symbol]]\nstart = \"{start:#x}\"\nsize = \"{size:#x}\"\n");
             end = start.saturating_add(size);
         }
+    }
+    out += "\n[code]\n";
+    for r in routines {
+        out += &format!("\"{:#x}\" = \"{}\"\n", r.address, r.name);
     }
     Ok(out)
 }
@@ -193,8 +197,8 @@ mod tests {
             name: "n".into(),
             size: size.map(str::to_owned),
         };
-        let rules = symbol_rules(&[at("0x1010", None), at("0x1004", Some("0x2")), at("0x1000", Some("0x8"))]).unwrap();
-        assert_eq!(rules, "format = 1\n\n[[symbol]]\nstart = \"0x1000\"\nsize = \"0x8\"\n\n[[symbol]]\nstart = \"0x1010\"\nsize = \"0x1\"\n");
+        let rules = symbol_rules(&[at("0x1010", None), at("0x1004", Some("0x2")), at("0x1000", Some("0x8"))], &[Routine { address: 0x2000, size: 4, name: "go".into(), prototype: None }]).unwrap();
+        assert_eq!(rules, "format = 1\n\n[[symbol]]\nstart = \"0x1000\"\nsize = \"0x8\"\n\n[[symbol]]\nstart = \"0x1010\"\nsize = \"0x1\"\n\n[code]\n\"0x2000\" = \"go\"\n");
     }
 
     #[test]

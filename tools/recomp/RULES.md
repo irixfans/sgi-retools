@@ -50,6 +50,9 @@ read = "prom_rt::be_read{bits}"      # called with the address; {bits} is the ac
 start = "0x81049440"
 size = "0x10"
 
+[code]                                # a routine's start; a constant equal to it names the routine
+"0x8101883c" = "_exception_handler"
+
 [privileged]                         # pseudo-operation name in c2rust's output = replacement
 # {N} is argument N, which must be a constant; {aN} is argument N as an expression.
 "getCopReg" = "recomp_rt::mfc0::<{0}>()"
@@ -90,6 +93,8 @@ lines = ['#[link_section = ".text.fn_{offset:05x}"]', '#[export_name = "rb_fn_{o
   becomes `addr_of_mut!(g_<start>) as usize` plus its offset from `start`, with `static mut g_<start>: u8` declared.
   An uncached view of a datum is that symbol plus the difference. The link step places `g_<start>`. `sgi-recomp
   translate` writes these rules from the facts to `<work>/symbols.toml`.
+- A constant equal to a `[code]` address becomes `<name> as usize`, with `fn <name>();` declared when the unit has no
+  declaration of it. `sgi-recomp translate` writes these to `symbols.toml` too.
 - A constant call target, `FUN_...` or `func_0x...` takes its name from `[names]`; with no entry it keeps the name and is
   reported.
 - Output that still has a register name, a `fn_<hex>` identifier, `asm!`, an integer cast to a function pointer or a
