@@ -28,21 +28,32 @@ fn through_pointer(e: &Expr) -> bool {
 }
 
 impl Volatile<'_> {
-    fn wide(&self, pointer: &Expr) -> Option<&Access64> {
-        let split = matches!(self.env.type_of(pointer), Some(Ty::Ptr(to)) if matches!(*to, Ty::Int { bits: 64, .. }));
-        self.access64.filter(|_| split && self.env.pointer_bits == 32)
+    /// The runtime's calls and whether the value is signed, when this access would be split.
+    fn wide(&self, pointer: &Expr) -> Option<(syn::Path, syn::Path, bool)> {
+        let Some(Ty::Ptr(to)) = self.env.type_of(pointer) else { return None };
+        let Ty::Int { bits: 64, signed } = *to else { return None };
+        let access = self.access64.filter(|_| self.env.pointer_bits == 32)?;
+        Some((syn::parse_str(&access.read).ok()?, syn::parse_str(&access.write).ok()?, signed))
     }
 
     fn load(&self, from: &Expr) -> Expr {
-        match self.wide(from).and_then(|a| syn::parse_str::<syn::Path>(&a.read).ok()) {
-            Some(read) => parse_quote!(#read(#from)),
+        match self.wide(from) {
+            Some((read, _, false)) => parse_quote!(#read(#from)),
+            Some((read, _, true)) => {
+                let from = atom(from);
+                parse_quote!(#read(#from.cast()) as i64)
+            }
             None => parse_quote!(::core::ptr::read_volatile(#from)),
         }
     }
 
     fn store(&self, to: &Expr, value: &Expr) -> Expr {
-        match self.wide(to).and_then(|a| syn::parse_str::<syn::Path>(&a.write).ok()) {
-            Some(write) => parse_quote!(#write(#to, #value)),
+        match self.wide(to) {
+            Some((_, write, false)) => parse_quote!(#write(#to, #value)),
+            Some((_, write, true)) => {
+                let (to, value) = (atom(to), atom(value));
+                parse_quote!(#write(#to.cast(), #value as u64))
+            }
             None => parse_quote!(::core::ptr::write_volatile(#to, #value)),
         }
     }
@@ -67,6 +78,14 @@ fn pointer(place: &Expr, mutable: bool) -> Expr {
         Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => unparen(&u.expr).clone(),
         other if mutable => parse_quote!(&raw mut #other),
         other => parse_quote!(&raw const #other),
+    }
+}
+
+/// Parenthesised where quoting it before `.` or `as` would bind differently.
+fn atom(e: &Expr) -> Expr {
+    match e {
+        Expr::Path(_) | Expr::Lit(_) | Expr::Paren(_) | Expr::Call(_) | Expr::MethodCall(_) => e.clone(),
+        other => parse_quote!((#other)),
     }
 }
 
@@ -99,14 +118,17 @@ impl VisitMut for Volatile<'_> {
                 self.place(&mut b.left);
                 self.visit_expr_mut(&mut b.right);
                 let (at, value, op) = (pointer(&b.left, true), &b.right, operator(&b.op));
-                let (load, store): (Expr, Expr) = match self.wide(&at).map(|a| (&a.read, &a.write)) {
-                    Some((read, write)) => (syn::parse_str(read).unwrap_or_else(|_| parse_quote!(::core::ptr::read_volatile)), syn::parse_str(write).unwrap_or_else(|_| parse_quote!(::core::ptr::write_volatile))),
-                    None => (parse_quote!(::core::ptr::read_volatile), parse_quote!(::core::ptr::write_volatile)),
+                let update: Expr = match self.wide(&at) {
+                    Some((read, write, false)) => parse_quote!(#write(__at, #read(__at) #op __value)),
+                    Some((read, write, true)) => {
+                        parse_quote!(#write(__at.cast(), ((#read(__at.cast()) as i64) #op __value) as u64))
+                    }
+                    None => parse_quote!(::core::ptr::write_volatile(__at, ::core::ptr::read_volatile(__at) #op __value)),
                 };
                 *e = parse_quote!({
                     let __at = #at;
                     let __value = #value;
-                    #store(__at, #load(__at) #op __value)
+                    #update
                 });
             }
             Expr::Reference(r) => self.place(&mut r.expr),

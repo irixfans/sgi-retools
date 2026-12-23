@@ -278,3 +278,14 @@ fn a_64_bit_access_on_a_32_bit_image_is_one_runtime_call() {
     has(&t, "recomp_rt::store64(p, x);");
     assert!(!t.contains("volatile"), "{t}");
 }
+
+#[test]
+fn a_signed_64_bit_access_converts_to_the_runtimes_unsigned_one() {
+    let body = "let p: *mut i64 = a0 as usize as *mut i64; let v: i64 = *p; *p = v; *p += 1; 0";
+    let unit = format!("{HEAD}#[no_mangle]\npub unsafe extern \"C\" fn f(a0: ::core::ffi::c_int, a1: uint) -> ::core::ffi::c_int {{ {body} }}\n");
+    let rules = Rules::parse(&format!("{RULES}\n[access64]\nread = \"recomp_rt::load64\"\nwrite = \"recomp_rt::store64\"\n")).unwrap();
+    let t = rewrite(&unit, &rules, 0x8100_0000).unwrap().text.split_whitespace().collect::<Vec<_>>().join(" ");
+    has(&t, "let v: i64 = recomp_rt::load64(p.cast()) as i64;");
+    has(&t, "recomp_rt::store64(p.cast(), v as u64);");
+    has(&t, "__at.cast(), ((recomp_rt::load64(__at.cast()) as i64) + __value) as u64,");
+}
