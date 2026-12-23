@@ -75,20 +75,20 @@ impl Extra {
         let registers = registers.map(|r| r.canonicalize().with_context(|| format!("cannot read {}", r.display()))).transpose()?;
         let Some(source) = runtime else { return Ok(Extra { runtime: None, registers, data: HashMap::new() }) };
         let rlib = dir.join("librecomp_rt.rlib");
-        tool(rustc(abi).args(["--crate-type", "rlib", "--crate-name", "recomp_rt", "-o"]).arg(&rlib).arg(source))?;
+        tool(rustc(abi, false).args(["--crate-type", "rlib", "--crate-name", "recomp_rt", "-o"]).arg(&rlib).arg(source))?;
         Ok(Extra { runtime: Some(rlib), registers, data: HashMap::new() })
     }
 }
 
 /// rustc for the image's ISA, without the standard library.
-fn rustc(abi: Abi) -> Command {
+fn rustc(abi: Abi, fp: bool) -> Command {
     let (triple, cpu, isa) = target(abi);
     let mut command = Command::new("rustc");
     command
         .args(["--sysroot", "/opt/sysroot", "--target", triple, "-Zcrate-attr=no_std", "-Zcrate-attr=no_builtins", "--edition", "2021", "-A", "warnings"])
         .args(["-Copt-level=2", "-Crelocation-model=static"])
         .arg(format!("-Ctarget-cpu={cpu}"))
-        .arg(format!("-Ctarget-feature=+soft-float,+noabicalls,{isa}"))
+        .arg(format!("-Ctarget-feature={},+noabicalls,{isa}", if fp { "-soft-float" } else { "+soft-float" }))
         .args(["-Cpanic=abort", "-Ccodegen-units=1"]);
     command
 }
@@ -125,7 +125,10 @@ fn data_address(name: &str, abi: Abi, extra: &Extra) -> Option<u64> {
 fn build(source: &Path, unit: &Unit, routine: u64, image: &Image, extra: &Extra, dir: &Path) -> Result<Rewrite> {
     let (object_file, elf_file) = (dir.join("r.o"), dir.join("r.elf"));
     let triple = target(image.abi).0;
-    let mut compile = rustc(image.abi);
+    let text = std::fs::read_to_string(source)?;
+    // the runtime's FP register moves need the FPU; other units stay off it so the compiler cannot use it
+    let fp = text.contains("mtc1") || text.contains("mfc1");
+    let mut compile = rustc(image.abi, fp);
     compile.args(["--extern"]).arg(format!("libc=/opt/sysroot/liblibc-{triple}.rlib"));
     if let Some(rlib) = &extra.runtime {
         compile.arg("--extern").arg(format!("recomp_rt={}", rlib.display()));
@@ -133,7 +136,6 @@ fn build(source: &Path, unit: &Unit, routine: u64, image: &Image, extra: &Extra,
     let source = match &extra.registers {
         Some(registers) => {
             let wrapped = dir.join("unit.rs");
-            let text = std::fs::read_to_string(source)?;
             std::fs::write(&wrapped, format!("{text}\n#[path = {registers:?}]\nmod registers;\n"))?;
             wrapped
         }
@@ -364,6 +366,14 @@ mod tests {
             let Verdict::Differs(cause, _) = written(body, tag) else { panic!("{tag}") };
             assert_eq!(cause, "coprocessor effects");
         }
+    }
+
+    #[test]
+    fn a_unit_that_moves_through_fp_registers_builds() {
+        // mtc1 a0,$f12; jr ra; nop
+        let code = [0x4484_6000, 0x03e0_0008, 0];
+        let unit = "#![feature(asm_experimental_arch)]\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) { core::arch::asm!(\"mtc1 {0}, $f12\", in(reg) x); }\n";
+        assert_eq!(verdict_of(None, &code, &[], unit, "fp-moves", &Extra::default()), Verdict::Pass);
     }
 
     #[test]
