@@ -46,6 +46,9 @@ pub struct Side<'a> {
     pub gp: u64,
     /// Whether moves to and from FP registers are compared, as `keeps_data_in_fp` of the original says.
     pub fp_moves: bool,
+    /// The original's indirect call sites and how many argument registers each sets. None for a rewrite, which
+    /// records them all.
+    pub indirect: Option<&'a HashMap<u64, u32>>,
 }
 
 /// Whether a routine moves raw values through FP registers and does no floating point. In one that does, the
@@ -117,6 +120,8 @@ pub enum Value {
     Stack,
     /// A pointer to a string in the loaded bytes.
     Text(Vec<u8>),
+    /// An argument register the original left as the last call clobbered it.
+    Unset,
 }
 
 #[derive(Debug, PartialEq)]
@@ -543,6 +548,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let body = side.body.clone();
     let abi = side.abi;
     let fp_moves = side.fp_moves;
+    let indirect = side.indirect.cloned();
     let recorded = case.recorded.clone();
     let (callees, signatures) = (side.callees.clone(), side.signatures.clone());
     uc.add_code_hook(1, 0, move |uc, pc, _| {
@@ -570,6 +576,19 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             let sig = signatures.get(&name).cloned().unwrap_or_default();
             let mut args = arguments(uc, &mut s, &loaded, abi, &sig);
             drop_unread(&name, &mut args);
+            // nothing declares what a pointer is called with
+            if !signatures.contains_key(&name) && args.is_empty() {
+                let all = if abi == Abi::O32 { 4 } else { 8 };
+                let count = indirect.as_ref().map_or(all, |sites| sites.get(&back.wrapping_sub(8)).copied().unwrap_or(0));
+                let word = if abi == Abi::O32 { u64::from(u32::MAX) } else { u64::MAX };
+                // what the last call left behind, which a site reached over another path never overwrote
+                let last = (!s.trace.calls.is_empty()).then(|| mix(s.seed, 0x2000 + s.trace.calls.len() as u64));
+                let given: Vec<(R, u64)> = ARGS.iter().take(count as usize).map(|&r| (r, uc.reg_read(r).unwrap_or(0) & word)).collect();
+                for (register, w) in given {
+                    let left = CLOBBERED.iter().position(|c| *c == register).zip(last).map(|(i, r)| extend(mix(r, i as u64) as u32) & word);
+                    args.push(if indirect.is_some() && left == Some(w) { Value::Unset } else { value(uc, &loaded, w) });
+                }
+            }
             s.trace.calls.push((name.clone(), args));
             let r = mix(s.seed, 0x2000 + s.trace.calls.len() as u64);
             for (i, reg) in CLOBBERED.iter().enumerate() {
@@ -677,7 +696,7 @@ pub fn prefix_difference(original: &Trace, rewrite: &Trace) -> Option<&'static s
             return Some("rewrite faults");
         }
     }
-    if apart(&original.calls, &rewrite.calls, needed) {
+    if apart(&original.calls, &comparable(original, rewrite), needed) {
         Some("calls")
     } else if apart(&original.device, &rewrite.device, needed) {
         Some("device accesses")
@@ -702,9 +721,10 @@ pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> O
         (End::Returned(..), End::Limit) => return Some("rewrite does not return"),
         _ => return Some("original does not return"),
     }
-    if original.calls.iter().map(|c| &c.0).ne(rewrite.calls.iter().map(|c| &c.0)) {
+    let cut = comparable(original, rewrite);
+    if original.calls.iter().map(|c| &c.0).ne(cut.iter().map(|c| &c.0)) {
         Some("calls")
-    } else if original.calls != rewrite.calls {
+    } else if original.calls != cut {
         Some("call arguments")
     } else if !same_accesses(&original.device, &rewrite.device) {
         Some("device accesses")
@@ -717,10 +737,22 @@ pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> O
     }
 }
 
+/// The rewrite's calls, cut to the arguments the original's record: a rewrite records every argument register for a
+/// pointer call, the original only those its site sets.
+fn comparable(original: &Trace, rewrite: &Trace) -> Vec<(String, Vec<Value>)> {
+    let cut = |(n, (name, args)): (usize, &(String, Vec<Value>))| {
+        let Some((_, wanted)) = original.calls.get(n) else { return (name.clone(), args.clone()) };
+        let as_original = |(a, w): (&Value, &Value)| if *w == Value::Unset { Value::Unset } else { a.clone() };
+        (name.clone(), args.iter().zip(wanted).map(as_original).collect())
+    };
+    rewrite.calls.iter().enumerate().map(cut).collect()
+}
+
 fn show(value: &Value) -> String {
     match value {
         Value::Word(w) => format!("{w:#x}"),
         Value::Stack => "<stack>".into(),
+        Value::Unset => "<unset>".into(),
         Value::Text(t) => format!("{:?}", String::from_utf8_lossy(t)),
     }
 }
@@ -732,8 +764,9 @@ pub fn detail(original: &Trace, rewrite: &Trace, cause: &str) -> String {
     };
     match cause {
         "calls" | "call arguments" => {
-            let n = (0..).find(|&n| original.calls.get(n) != rewrite.calls.get(n)).unwrap_or(0);
-            format!("call {n}: {} | {}", call(original.calls.get(n)), call(rewrite.calls.get(n)))
+            let calls = comparable(original, rewrite);
+            let n = (0..).find(|&n| original.calls.get(n) != calls.get(n)).unwrap_or(0);
+            format!("call {n}: {} | {}", call(original.calls.get(n)), call(calls.get(n)))
         }
         "device accesses" => {
             let n = (0..).find(|&n| original.device.get(n) != rewrite.device.get(n)).unwrap_or(0);
@@ -766,13 +799,21 @@ mod tests {
         run_case_as(Abi::O32, words, case)
     }
 
+    fn run_counting(words: &[u32], indirect: Option<&HashMap<u64, u32>>) -> Trace {
+        let segments = [(extend(AT), words.iter().flat_map(|w| w.to_be_bytes()).collect())];
+        let (callees, signatures) = (HashMap::new(), HashMap::new());
+        let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
+        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0, fp_moves: false, indirect };
+        execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap()
+    }
+
     fn run_case_as(abi: Abi, words: &[u32], case: &Case) -> Trace {
         let segments = [(extend(AT), words.iter().flat_map(|w| w.to_be_bytes()).collect())];
         let callees = HashMap::from([(extend(0x8100_1000), "helper".to_string())]);
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u32::MAX.into()], result: u32::MAX.into() })]);
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
         let fp_moves = keeps_data_in_fp(words);
-        let side = Side { abi, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0, fp_moves };
+        let side = Side { abi, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0, fp_moves, indirect: None };
         execute(&side, case).unwrap()
     }
 
@@ -816,6 +857,34 @@ mod tests {
         // add.s: real floating point, where the compiler's choice of registers is free
         assert!(!keeps_data_in_fp(&[0x4484_6000, 0x4600_6000, JR_RA]));
         assert!(run(&[0x4484_6000, 0x4600_6000, JR_RA, NOP], 5).privileged.is_empty());
+    }
+
+    #[test]
+    fn an_argument_register_nothing_set_since_the_last_call_is_not_compared() {
+        // move s0,ra; li t9,0x81001008; jalr t9; nop; li a0,7; li t9,0x81001008; jalr t9; nop; jr s0
+        let call = [0x3c19_8100, 0x3739_1008, 0x0320_f809, NOP];
+        let words = |a0: u32| [&[0x03e0_8025][..], &call, &[0x2404_0000 | a0], &call, &[0x0200_0008, NOP]].concat();
+        // the site sets a1 on some other path
+        let sites = HashMap::from([(extend(AT) + 32, 2)]);
+        let original = run_counting(&words(7), Some(&sites));
+        assert_eq!(original.calls[1].1, [Value::Word(7), Value::Unset]);
+        assert_eq!(difference(&original, &run_counting(&words(7), None), Abi::O32, 0), None);
+        assert_eq!(difference(&original, &run_counting(&words(8), None), Abi::O32, 0), Some("call arguments"));
+    }
+
+    #[test]
+    fn an_indirect_call_is_compared_on_the_arguments_its_site_sets() {
+        // move s0,ra; li a0,7; li a1,9; li t9,0x81001008; jalr t9; nop; jr s0
+        let words = |a1: u32| [0x03e0_8025, 0x2404_0007, 0x2405_0000 | a1, 0x3c19_8100, 0x3739_1008, 0x0320_f809, NOP, 0x0200_0008, NOP];
+        let sites = HashMap::from([(extend(AT) + 20, 2)]);
+        let original = run_counting(&words(9), Some(&sites));
+        assert_eq!(original.calls[0].1, [Value::Word(7), Value::Word(9)]);
+        assert_eq!(difference(&original, &run_counting(&words(9), None), Abi::O32, 0), None);
+        let wrong = run_counting(&words(8), None);
+        assert_eq!(difference(&original, &wrong, Abi::O32, 0), Some("call arguments"));
+        assert!(detail(&original, &wrong, "call arguments").ends_with("(0x7, 0x8)"));
+        assert_eq!(prefix_difference(&original, &run_counting(&words(9), None)), None);
+        assert_eq!(prefix_difference(&original, &wrong), Some("calls"));
     }
 
     #[test]
@@ -934,7 +1003,7 @@ mod tests {
         let callees = HashMap::from([(HIGH + 0x1000, "helper".to_string())]);
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u64::MAX], result: u64::MAX })]);
         let body = HIGH..HIGH + 4 * words.len() as u64;
-        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH, body, callees: &callees, signatures: &signatures, gp: 0, fp_moves: false };
+        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH, body, callees: &callees, signatures: &signatures, gp: 0, fp_moves: false, indirect: None };
         execute(&side, &Case { args: vec![a0], seed: 7, recorded: None }).unwrap()
     }
 
@@ -956,7 +1025,7 @@ mod tests {
         assert_eq!(global_pointer(&built), 0x1fc0_7ff0);
         let segments = [(HIGH, bytes)];
         let (callees, signatures) = (HashMap::new(), HashMap::new());
-        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH + 16, body: HIGH..HIGH + 24, callees: &callees, signatures: &signatures, gp: HIGH, fp_moves: false };
+        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH + 16, body: HIGH..HIGH + 24, callees: &callees, signatures: &signatures, gp: HIGH, fp_moves: false, indirect: None };
         let end = execute(&side, &Case { args: Vec::new(), seed: 7, recorded: None }).unwrap().end;
         assert!(matches!(end, End::Returned(1234, _)), "{end:?}");
     }

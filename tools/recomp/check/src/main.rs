@@ -75,7 +75,7 @@ fn image(code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<Image> {
         names.insert(address, name);
     }
     let gp = if abi == Abi::N64 { emu::global_pointer(&segments) } else { 0 };
-    Ok(Image { abi, segments, routines, names, recorded: HashMap::new(), gp, trace: false })
+    Ok(Image { abi, segments, routines, names, recorded: HashMap::new(), indirect: HashMap::new(), gp, trace: false })
 }
 
 /// Each loaded routine's address and bytes, a line apiece.
@@ -124,6 +124,10 @@ fn main() -> Result<()> {
     }
     let (work, code_map) = (work.context(USAGE)?, code_map.context(USAGE)?);
     let mut image = image(&std::fs::read_to_string(&code_map).with_context(|| format!("cannot read {code_map}"))?, segments)?;
+    // absent for units made without the pipeline; their pointer calls go uncompared
+    if let Ok(sites) = std::fs::read_to_string(work.join("check/calls.tsv")) {
+        image.indirect = sites.lines().filter_map(|l| l.split_once('\t')).filter_map(|(at, n)| Some((canonical(image.abi, u64::from_str_radix(at, 16).ok()?), n.parse().ok()?))).collect();
+    }
     if let Some(file) = routines {
         // the recorder's watch list: nothing is checked
         std::fs::write(file, watch_list(&image))?;
