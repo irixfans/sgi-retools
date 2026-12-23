@@ -1,4 +1,4 @@
-// Gives indirect calls the decompiler left short of arguments the count the instructions set up.
+// Gives indirect calls the argument count the instructions set up, each no wider than its register.
 // Reads calls.tsv beside this script: call address, argument count.
 // @category recomp
 import java.io.File;
@@ -48,24 +48,31 @@ public class CallArguments extends GhidraScript {
                     call = op;
                 }
             }
-            int count = Integer.parseInt(field[1]);
-            if (call == null || call.getNumInputs() - 1 >= count) {
+            if (call == null) {
                 continue;
             }
             // o32 addresses and arguments are both four bytes, n64 eight
             DataType word = currentProgram.getDefaultPointerSize() == 8 ? Undefined8DataType.dataType : Undefined4DataType.dataType;
+            int count = Math.max(Integer.parseInt(field[1]), call.getNumInputs() - 1);
+            // under o32 a later pass may still widen an argument, so every signature is pinned there
+            if (word.getLength() == 8 && count == call.getNumInputs() - 1) {
+                continue;
+            }
             ParameterDefinition[] parameters = new ParameterDefinition[count];
             for (int i = 0; i < count; i++) {
                 DataType type = i + 1 < call.getNumInputs() ? call.getInput(i + 1).getHigh().getDataType() : word;
+                // an o32 register reads as eight bytes, but passes four
+                type = type.getLength() > word.getLength() ? word : type;
                 parameters[i] = new ParameterDefinitionImpl("a" + i, type, null);
             }
             FunctionDefinitionDataType signature = new FunctionDefinitionDataType("indirect" + field[0]);
             signature.setArguments(parameters);
-            signature.setReturnType(call.getOutput() == null ? word : call.getOutput().getHigh().getDataType());
+            DataType result = call.getOutput() == null ? word : call.getOutput().getHigh().getDataType();
+            signature.setReturnType(result.getLength() > word.getLength() ? word : result);
             HighFunctionDBUtil.writeOverride(function, at, signature);
             given++;
         }
         decompiler.dispose();
-        println("CallArguments: " + given + " indirect calls given arguments");
+        println("CallArguments: " + given + " indirect call signatures corrected");
     }
 }

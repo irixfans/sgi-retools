@@ -77,30 +77,55 @@ fn written(w: u32) -> Option<u32> {
 }
 
 /// How many argument registers each indirect call in a routine is given: up to the highest one set since the
-/// previous call, or, before the first call, passed in by its own caller.
+/// previous call on any path there, or passed in by its own caller if there was none.
 pub fn indirect_arguments(code: &[u32], base: u64, params: u32, argument_registers: u32) -> Vec<(u64, u32)> {
-    let calls = |w: u32| w >> 26 == 3 || (w >> 26 == 0 && w & 63 == 9);
-    let index = |w: u32| written(w).and_then(|r| r.checked_sub(4)).filter(|&n| n < argument_registers);
-    let mut given = params.min(argument_registers);
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i < code.len() {
-        let w = code[i];
-        if calls(w) {
-            let count = code.get(i + 1).copied().and_then(index).map_or(given, |n| given.max(n + 1));
-            if w >> 26 == 0 {
-                found.push((base + 4 * i as u64, count));
-            }
-            given = 0;
-            i += 2;
+    let bit = |i: usize| {
+        let register = code.get(i).copied().and_then(written).and_then(|r| r.checked_sub(4)).filter(|&n| n < argument_registers);
+        register.map_or(0u32, |n| 1 << n)
+    };
+    // the registers set on the way into each instruction, over every path found to it
+    let mut given: Vec<Option<u32>> = vec![None; code.len()];
+    let mut found: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut work = Vec::new();
+    for root in 0..code.len() {
+        if given[root].is_some() || (root > 0 && code[root] == 0) {
             continue;
         }
-        if let Some(n) = index(w) {
-            given = given.max(n + 1);
+        work.push((root, if root == 0 { (1u32 << params.min(argument_registers)) - 1 } else { 0 }));
+        while let Some((i, mask)) = work.pop() {
+            let Some(&w) = code.get(i) else { continue };
+            let joined = given[i].unwrap_or(0) | mask;
+            if given[i] == Some(joined) {
+                continue;
+            }
+            given[i] = Some(joined);
+            let (op, rs, rt) = fields(w);
+            let through_delay = joined | bit(i + 1);
+            let relative = (i as i64 + 1 + i64::from(w as i16)) as usize;
+            let jumped = (((base + 4 * i as u64 + 4) & !0x0fff_ffff) | u64::from(w & 0x03ff_ffff) << 2).checked_sub(base).map(|at| at as usize / 4);
+            match (op, w & 63) {
+                (3, _) | (0, 9) => {
+                    if op == 0 {
+                        *found.entry(base + 4 * i as u64).or_default() |= through_delay;
+                    }
+                    work.push((i + 2, 0));
+                }
+                (2, _) => work.extend(jumped.map(|at| (at, through_delay))),
+                (0, 8) => {}
+                (1, _) if matches!(rt, 16 | 17) => work.push((i + 2, 0)),
+                (1 | 4..=7 | 20..=23, _) => {
+                    work.push((relative, through_delay));
+                    // `b` is beq zero,zero
+                    if !(op == 4 && rs == 0 && rt == 0) {
+                        work.push((i + 2, through_delay));
+                    }
+                }
+                (17, _) if rs == 8 => work.extend([(relative, through_delay), (i + 2, through_delay)]),
+                _ => work.push((i + 1, joined | bit(i))),
+            }
         }
-        i += 1;
     }
-    found
+    found.into_iter().map(|(at, mask)| (at, 32 - mask.leading_zeros())).collect()
 }
 
 /// objdump's text for each instruction address: mnemonic and operands.
@@ -599,6 +624,9 @@ mod tests {
             0x8e040004, 0x8d99_00dc, 0x0320_f809, 0x0000_0000, 0x8e040004, 0xa3a50026, 0x8db9_00d8, 0x0320_f809, 0x0000_0000, 0x93a5_0026,
         ];
         assert_eq!(indirect_arguments(&words, 0x8101_b714, 2, 4), [(0x8101_b744, 2), (0x8101_b758, 1)]);
+        // a call on the other side of a branch takes nothing from this one: li a1; bne a0,zero; jalr; jr ra; jalr
+        let branched = [0x2405_0005, 0x1480_0005, 0, 0x0320_f809, 0, 0x03e0_0008, 0, 0, 0x0320_f809, 0];
+        assert_eq!(indirect_arguments(&branched, 0, 0, 4), [(12, 2), (32, 2)]);
         // untouched incoming arguments are passed on before the first call
         assert_eq!(indirect_arguments(&[0x0320_f809, 0], 0, 3, 4), [(0, 3)]);
     }
