@@ -7,7 +7,7 @@ committed facts. Nothing in the output is edited by hand: fix the facts and run 
 |---|---|
 | device windows | chips `devices/address-map.toml` |
 | registers | `generated/json/` of chips and of each `--registers` repository (schema `defs-flat/1`) |
-| names, integer data tables | the image's chips `code.json` |
+| names | the image's chips `code.json` |
 | runtime crate and module paths | `--project`, a file of the consuming project: `runtime = "..."`, `registers = "..."` |
 
 ```sh
@@ -17,8 +17,7 @@ sgi-rulesgen --chips CHIPS@REV --registers CRIME@REV --platform ip32 \
 ```
 
 `DIR` gets `rules.toml` and `registers.rs`. A region or register no rule covers is printed as `skipped:` with its reason.
-Only integer tables chips marks `writable: false` are read big-endian; the others are listed as skipped. For a table that is
-not a string, `false` is evidence rather than proof: a store through `$gp` or a loaded pointer is not seen.
+Data tables get no read rule: the image packer puts them in the CPU's byte order.
 
 A 64-bit window's base is its region's `base_formula` at nasid 0 and widget 0. A formula with either variable also gets
 `variable_shift`, the lowest shift of one, and a `NodeWindow` in `registers.rs`. A region with no formula, or with a

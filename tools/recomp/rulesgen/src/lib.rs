@@ -106,8 +106,6 @@ struct Row {
 #[derive(Deserialize)]
 struct CodeMap {
     functions: Vec<Function>,
-    #[serde(default)]
-    data: Vec<Datum>,
 }
 
 #[derive(Deserialize)]
@@ -115,16 +113,6 @@ struct Function {
     address: Address,
     name: Option<String>,
     confidence: Option<u32>,
-}
-
-#[derive(Deserialize)]
-struct Datum {
-    address: Address,
-    size: String,
-    #[serde(rename = "type")]
-    ty: String,
-    name: Option<String>,
-    writable: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -167,11 +155,6 @@ impl Registers {
             r.name = format!("{}_{}", identifier(&r.unit), r.name);
         }
     }
-}
-
-fn hex(text: &str) -> Result<u64> {
-    let digits = text.strip_prefix("0x").with_context(|| format!("not a hex number: {text}"))?;
-    u64::from_str_radix(digits, 16).with_context(|| format!("not a hex number: {text}"))
 }
 
 fn identifier(name: &str) -> String {
@@ -366,34 +349,6 @@ pub fn generate(inputs: &Inputs) -> Result<Output> {
             names.insert(f.address.address.clone(), text(name));
         }
     }
-    // tables of integers: bytes read the same either way, so strings need no rule
-    let mut ranges = Vec::new();
-    for d in code.data.iter().filter(|d| !d.ty.starts_with("char")) {
-        let start = hex(&d.address.address)?;
-        let name = d.name.as_deref().unwrap_or("?");
-        match d.writable {
-            Some(false) => ranges.push((start, start + hex(&d.size)?)),
-            // a written table holds the machine's own byte order once stored to, so no fixed read rule fits it
-            Some(true) => skipped.push(format!("{name}: written at run time, its initial values need a byte order")),
-            None => skipped.push(format!("{name}: may be written through a pointer, so it has no read rule")),
-        }
-    }
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (start, end) in ranges {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
-    let data = merged.iter().map(|(start, end)| {
-        Value::Table(table([
-            ("start", text(format!("{start:#x}"))),
-            ("end", text(format!("{end:#x}"))),
-            ("read", text(format!("{runtime}::be_read{{bits}}"))),
-        ]))
-    });
-
     let cp0_call = |call: &str| text(format!("{runtime}::{call}"));
     let cp0 = table([
         ("read32", cp0_call("mfc0::<{0}>()")),
@@ -415,7 +370,6 @@ pub fn generate(inputs: &Inputs) -> Result<Output> {
         ("types", Value::Table(TYPES.iter().map(|(c, r)| (c.to_string(), text(*r))).collect())),
         ("names", Value::Table(names)),
         ("window", Value::Array(window_rules)),
-        ("data", Value::Array(data.collect())),
         ("privileged", Value::Table(PRIVILEGED.iter().map(|(n, call)| (n.to_string(), cp0_call(call))).collect())),
         ("cp0", Value::Table(cp0)),
     ]);
@@ -572,24 +526,13 @@ kind = "registers"
     }
 
     #[test]
-    fn names_are_the_confident_unique_ones_and_data_is_merged_integer_ranges() {
+    fn names_are_the_confident_unique_ones_and_data_tables_get_no_read_rule() {
         let r = rules();
         let names = r["names"].as_table().unwrap();
         assert_eq!(names.len(), 1);
         assert_eq!(names["0x81000000"].as_str(), Some("start"));
-        let data = r["data"].as_array().unwrap();
-        assert_eq!(data.len(), 1);
-        assert_eq!((data[0]["start"].as_str(), data[0]["end"].as_str()), (Some("0x81048000"), Some("0x81048020")));
-        assert_eq!(data[0]["read"].as_str(), Some("rt::be_read{bits}"));
-    }
-
-    #[test]
-    fn only_tables_nothing_writes_are_read_big_endian() {
-        let skipped = run().skipped;
-        for line in ["counter: written at run time", "unsure: may be written"] {
-            assert!(skipped.iter().any(|s| s.contains(line)), "{skipped:?}");
-        }
-        assert_eq!(rules()["data"].as_array().unwrap().len(), 1);
+        // the image packer puts the tables in the CPU's byte order, so a read rule would reverse them again
+        assert!(r.get("data").is_none());
     }
 
     #[test]
