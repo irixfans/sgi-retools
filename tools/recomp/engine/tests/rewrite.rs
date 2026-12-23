@@ -304,3 +304,10 @@ fn stack_locals_nobody_points_at_stay_separate() {
     let (t, _) = run("", "let mut uStack_18: u32 = 1; uStack_18 as ::core::ffi::c_int");
     assert!(!t.contains("Frame"), "{t}");
 }
+
+#[test]
+fn a_sign_extended_pointer_vararg_takes_one_register_on_o32() {
+    let (t, _) = run("fn p(a: *mut i8, ...);", "p(::core::ptr::null_mut::<i8>(), 0xffffffff8104eec8 as ::core::ffi::c_ulonglong, 0x100000000 as ::core::ffi::c_ulonglong); 0");
+    has(&t, "0x8104eec8u32,");
+    has(&t, "0x100000000u64");
+}

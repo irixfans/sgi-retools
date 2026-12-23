@@ -100,6 +100,7 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     normalize::fresh(&mut file);
     normalize::constant_calls(&mut file, rules);
     normalize::names(&mut file, rules);
+    normalize::varargs(&mut file, rules);
     let mut left = BTreeSet::new();
     let mut statics = HashMap::new();
     for item in &file.items {

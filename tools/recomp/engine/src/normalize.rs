@@ -215,6 +215,52 @@ pub fn constant_calls(file: &mut syn::File, rules: &Rules) {
     }
 }
 
+/// Ghidra prints a 32-bit pointer in a variadic list sign-extended to 64 bits, which o32 passes in two registers.
+pub fn varargs(file: &mut syn::File, rules: &Rules) {
+    if rules.pointer_bits != 32 {
+        return;
+    }
+    let fixed: std::collections::HashMap<String, usize> = file
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::ForeignMod(m) => Some(&m.items),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|i| match i {
+            ForeignItem::Fn(f) if f.sig.variadic.is_some() => Some((f.sig.ident.to_string(), f.sig.inputs.len())),
+            _ => None,
+        })
+        .collect();
+    Narrow(fixed).visit_file_mut(file);
+}
+
+struct Narrow(std::collections::HashMap<String, usize>);
+
+fn literal_behind_casts(e: &Expr) -> Option<u64> {
+    match e {
+        Expr::Cast(c) => literal_behind_casts(&c.expr),
+        Expr::Paren(p) => literal_behind_casts(&p.expr),
+        Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }) => n.base10_parse().ok(),
+        _ => None,
+    }
+}
+
+impl VisitMut for Narrow {
+    fn visit_expr_call_mut(&mut self, call: &mut syn::ExprCall) {
+        syn::visit_mut::visit_expr_call_mut(self, call);
+        let Expr::Path(path) = &*call.func else { return };
+        let Some(&fixed) = path.path.get_ident().and_then(|i| self.0.get(&i.to_string())) else { return };
+        for argument in call.args.iter_mut().skip(fixed) {
+            if let Some(value) = literal_behind_casts(argument).filter(|v| v >> 31 == 0x1_ffff_ffff) {
+                let narrow = syn::LitInt::new(&format!("{:#x}u32", value as u32), proc_macro2::Span::call_site());
+                *argument = parse_quote!(#narrow);
+            }
+        }
+    }
+}
+
 fn has_call(e: &Expr) -> bool {
     struct Find(bool);
     impl<'a> syn::visit::Visit<'a> for Find {
