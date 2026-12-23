@@ -184,7 +184,8 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     // Retyping a result can expose the same loss in what that routine calls, hence more than two passes.
     let value = if image.abi == "n64" { "undefined8" } else { "undefined4" };
     let mut applied = BTreeSet::new();
-    args.extend(facts.routines.iter().filter(|r| pairs.contains(&r.address)).flat_map(|r| ["--return-pair".to_string(), r.name.clone()]));
+    let pair_names: BTreeSet<String> = facts.routines.iter().filter(|r| pairs.contains(&r.address)).map(|r| r.name.clone()).collect();
+    args.extend(pair_names.iter().flat_map(|n| ["--return-pair".to_string(), n.clone()]));
     let (file, export) = loop {
         let shown = re_run(paths, &args)?;
         let file = shown.lines().last().context("ghidra-export named no output file")?.to_string();
@@ -193,6 +194,7 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
         // o32 passes 64 bits as two registers, but Ghidra lets one register be a 64-bit parameter.
         if image.abi == "o32" {
             rules.extend(wide_params(&export).into_iter().map(|r| ["--param-type".into(), r]));
+            rules.extend(wide_results(&export, &pair_names).into_iter().map(|r| ["--return-type".into(), r]));
         }
         rules.retain(|r| applied.insert(r.clone()));
         if rules.is_empty() {
@@ -262,6 +264,24 @@ fn add_linked(manifest: &Path, linked: &[Linked]) -> Result<()> {
     Ok(())
 }
 
+/// `--return-type` rules for 64-bit results that are one register, not one of the `pairs`.
+fn wide_results(export: &Export, pairs: &BTreeSet<String>) -> Vec<String> {
+    export
+        .functions
+        .iter()
+        .filter(|f| !pairs.contains(&f.name))
+        .filter_map(|f| {
+            let head = f.c.as_deref().and_then(header)?;
+            let narrow = match head.split_whitespace().next()? {
+                "ulonglong" => "uint",
+                "longlong" | "undefined8" => "int",
+                _ => return None,
+            };
+            (!head.split_once('(')?.0.contains('*')).then(|| format!("{}:{narrow}", f.name))
+        })
+        .collect()
+}
+
 fn write(facts: &Facts, export: &Export, out: &Path) -> Result<()> {
     if out.exists() {
         std::fs::remove_dir_all(out)?;
@@ -307,6 +327,17 @@ mod tests {
         let c = "void f(ulonglong param_1,int param_2,undefined8 *param_3,longlong param_4)\n{\n}\n";
         let export: Export = serde_json::from_value(json!({"functions": [{"address": "0x0", "name": "f", "c": c}]})).unwrap();
         assert_eq!(wide_params(&export), ["f:0:uint", "f:3:int"]);
+    }
+
+    #[test]
+    fn narrows_results_one_register_holds_unless_they_are_pairs() {
+        let export: Export = serde_json::from_value(json!({"functions": [
+            {"address": "0x0", "name": "single", "c": "undefined8 single(void)\n{\n}\n"},
+            {"address": "0x4", "name": "pair", "c": "ulonglong pair(void)\n{\n}\n"},
+            {"address": "0x8", "name": "pointer", "c": "undefined8 * pointer(void)\n{\n}\n"},
+        ]}))
+        .unwrap();
+        assert_eq!(wide_results(&export, &["pair".to_string()].into()), ["single:int"]);
     }
 
     #[test]
