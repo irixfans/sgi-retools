@@ -378,6 +378,14 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_into_the_routines_own_uncached_alias_runs_it() {
+        // lui t0,0xa100; addiu t0,16; jr t0; nop; li v0,7; jr ra; nop
+        let code = [0x3c08_a100, 0x2508_0010, 0x0100_0008, 0, 0x2402_0007, 0x03e0_0008, 0];
+        assert_eq!(verdict_on(&code, &[], "7", "alias", &Extra::default()), Verdict::Pass);
+        assert!(matches!(verdict_on(&code, &[], "helper(x)", "alias-lost", &Extra::default()), Verdict::Differs(..)));
+    }
+
+    #[test]
     fn a_global_named_for_its_address_or_by_the_facts_is_that_datum() {
         // lui v0,0x8100; lw v0,16(v0); jr ra; nop; then the datum
         let code = [0x3c02_8100, 0x8c42_0010, 0x03e0_0008, 0];

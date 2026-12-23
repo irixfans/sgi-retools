@@ -325,6 +325,11 @@ const GPR: [R; 32] = [
     R::S0, R::S1, R::S2, R::S3, R::S4, R::S5, R::S6, R::S7, R::T8, R::T9, R::K0, R::K1, R::GP, R::SP, R::FP, R::RA,
 ];
 
+/// A routine also runs through the other views of its own bytes, such as the uncached one.
+fn within(body: &Range<u64>, address: u64) -> bool {
+    body.contains(&address) || (physical(body.start)..physical(body.start) + (body.end - body.start)).contains(&physical(address))
+}
+
 /// Gets memory ready for a jump before it runs: Unicorn runs it again if memory is mapped under it, and
 /// loses the delay slot if a hook moves PC. So a target outside the routine is made to return by itself.
 fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: u64) {
@@ -343,7 +348,7 @@ fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: 
         17 if jump >> 21 & 31 == 8 => relative,
         _ => return,
     };
-    if !body.contains(&target) && target != extend(STOP) && target % 4 == 0 && map(uc, state, target) && state.stubs.insert(target) {
+    if !within(body, target) && target != extend(STOP) && target % 4 == 0 && map(uc, state, target) && state.stubs.insert(target) {
         // jr ra; nop
         let _ = uc.mem_write(physical(target), &[0x03, 0xe0, 0x00, 0x08, 0, 0, 0, 0]);
     }
@@ -531,7 +536,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         if let Some(effect) = privileged(uc, pc) {
             s.trace.privileged.push(effect);
         }
-        if body.contains(&pc) {
+        if within(&body, pc) {
             prepare_jump(uc, &mut s, &body, pc);
             return;
         }
