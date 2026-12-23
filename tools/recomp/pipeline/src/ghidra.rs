@@ -35,7 +35,7 @@ fn declares_something(header: &str) -> bool {
     }
 }
 
-/// `int a0` says only that a register is passed, and on n64 that register holds 64 bits.
+/// A generic `int` says only that a register is passed or returned, and on n64 it holds 64 bits.
 fn widen(prototype: &str) -> String {
     let mut parts = prototype.split("int a");
     let mut out = parts.next().unwrap_or_default().to_owned();
@@ -45,7 +45,10 @@ fn widen(prototype: &str) -> String {
         out += if generic { "long a" } else { "int a" };
         out += part;
     }
-    out
+    match out.strip_prefix("int ") {
+        Some(rest) if !rest.starts_with('*') => format!("long {rest}"),
+        _ => out,
+    }
 }
 
 /// The `--types` spec: the chips header, typed data and prototypes.
@@ -326,7 +329,8 @@ mod tests {
 
     #[test]
     fn a_generic_argument_keeps_its_whole_register_on_n64() {
-        assert_eq!(widen("int f(int a0, char *a1, int a2)"), "int f(long a0, char *a1, long a2)");
+        assert_eq!(widen("int f(int a0, char *a1, int a2)"), "long f(long a0, char *a1, long a2)");
+        assert_eq!(widen("int *g(void)"), "int *g(void)");
         assert_eq!(widen("void g(int count, int a1x)"), "void g(int count, int a1x)");
     }
 
