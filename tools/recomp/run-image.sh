@@ -37,6 +37,7 @@ set --
 for marker in "$base"/rust/*.rs.typed; do set -- "$@" "${marker%.typed}"; done
 "$bin/sgi-engine" --rules "$rules/rules.toml" --rules "$base/symbols.toml" --out "$out/rust" "$@"
 for marker in "$base"/rust/*.rs.typed; do cp "$marker" "$out/rust/"; done
+"$bin/sgi-recomp" accessors --image-config "$config" --chips "$CHIPS" --work "$base" --retools "$here/../.." --out "$out/rust"
 
 git -C "$CHIPS" show "$pin:$map.code.json" >"$out/check/code.json"
 set -- --work "$out" --code-map "$out/check/code.json" --prom "$(echo "$base"/unpack/*.prom.json)" \

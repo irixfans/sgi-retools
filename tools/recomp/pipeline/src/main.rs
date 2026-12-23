@@ -1,5 +1,6 @@
 //! The generic stages of the PROM decompile-to-Rust pipeline (docs/designs/prom-recomp-pipeline.md).
 
+mod accessors;
 mod config;
 mod asm;
 mod counts;
@@ -14,9 +15,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
-const USAGE: &str = "usage: sgi-recomp ghidra|second-look|translate --image-config FILE (--chips DIR | --facts DIR) --work DIR [--retools DIR] [--cpus N]
+const USAGE: &str = "usage: sgi-recomp ghidra|second-look|translate|accessors --image-config FILE (--chips DIR | --facts DIR) --work DIR [--retools DIR] [--cpus N]
   --facts is the --out directory of `promkit build`; --chips reads chips at the pin
   ghidra also wants --images DIR, the directory holding the PROM images
+  accessors wants --out DIR, the rewritten units, and the output of ghidra in --work
   second-look wants --m2c DIR, an m2c checkout, and the output of ghidra in --work";
 
 fn main() -> Result<()> {
@@ -28,7 +30,7 @@ fn main() -> Result<()> {
         options.insert(flag, value);
     }
     let path = |name: &str| options.get(name).map(PathBuf::from).with_context(|| format!("{name} is required\n{USAGE}"));
-    if !["ghidra", "second-look", "translate"].contains(&command.as_str()) {
+    if !["ghidra", "second-look", "translate", "accessors"].contains(&command.as_str()) {
         bail!("{USAGE}");
     }
     let retools = options.get("--retools").map_or_else(|| PathBuf::from("."), PathBuf::from).canonicalize()?;
@@ -51,6 +53,13 @@ fn main() -> Result<()> {
         let volatile = image.volatile.iter().map(|[a, b]| Ok((facts::parse_hex(a)?, facts::parse_hex(b)?))).collect::<Result<Vec<_>>>()?;
         std::fs::write(work.join("symbols.toml"), facts::symbol_rules(&facts.data, &facts.routines)?)?;
         return translate::run(&image, &volatile, facts.types.as_deref(), &work, cpus);
+    }
+    if command == "accessors" {
+        let code = second::load_image(&work.join("unpack"), &image.image)?.0;
+        let routines: Vec<(u64, u64)> = facts.routines.iter().map(|r| (r.address, r.size)).collect();
+        let replaced = accessors::run(&code, &routines, &path("--out")?)?;
+        println!("{replaced} register-move routines translated from their instructions");
+        return Ok(());
     }
     if command == "second-look" {
         let options = second::Options { retools, m2c: path("--m2c")?.canonicalize()?, work, cpus };
