@@ -225,6 +225,46 @@ class NameAudit(unittest.TestCase):
             self.gen({'unit': {'source': 'ours', 'cite': 'a'}, 'registers': {'0x99': {'source': 'public', 'cite': 'b'}}})
 
 
+class NameAuditRows(unittest.TestCase):
+    """name_audit needs no unit entry, a source needs no cite, and a row of an address space is keyed SPACE/OFFSET."""
+
+    def setUp(self):
+        self.old = os.getcwd()
+        self.addCleanup(os.chdir, self.old)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        os.chdir(tmp.name)
+        os.makedirs('tools/configs')
+        d = 'chips/bedrock/census/'
+        write(d + 'census.tsv', ['variant', 'space', 'offset', 'idx', 'name', 'access_seen', 'widths', 'halves', 'sites', 'functions', 'images'],
+              [['bedrock', '', '0x78', '0', '', 'r', '8', '0', '1', '1', 'ip35-kernel'],
+               ['bedrock', 'boot-space', '0x78', '0', '', 'r', '8', '0', '1', '1', 'ip35-kernel']])
+        write(d + 'census-sites.tsv', SITE[:-1] + ['space', 'basis'],
+              [['ip35-kernel', 'reads_reg', '0', 'ld', 'r', '8', '0x78', '0', 'bedrock', '', 'image-hint'],
+               ['ip35-kernel', 'reads_boot', '0', 'ld', 'r', '8', '0x78', '0', 'bedrock', 'boot-space', 'image-hint']])
+        write(d + 'fields.tsv', ['variant', 'register', 'kind', 'bits_or_value', 'source', 'sites'], [])
+        json.dump({'address_spaces': {'window-18': {'space': 'boot-space', 'slot_bytes': 4}},
+                   'unit_note': 'Rows the sibling units name are left out.',
+                   'name_audit': {'registers': {'0x78': {'name': 'reg_a', 'source': 'ours'},
+                                                'boot-space/0x78': {'name': 'off_000078'}}}},
+                  open('tools/configs/bedrock.json', 'w'))
+
+    def test_registers_are_renamed_without_a_unit_entry_or_a_cite(self):
+        unit = gen_headers.gen('bedrock', gen_headers.CHIPS['bedrock'])[0]
+        self.assertEqual(sorted(unit['registers']), ['boot_space_off_000078', 'reg_a'])
+        self.assertEqual(unit['registers']['reg_a']['name_source'], 'ours')
+        self.assertNotIn('name_cite', unit['registers']['reg_a'])
+        self.assertNotIn('name_source', unit)
+
+    def test_unit_note_is_part_of_the_unit_doc(self):
+        unit = gen_headers.gen('bedrock', gen_headers.CHIPS['bedrock'])[0]
+        self.assertIn('Rows the sibling units name are left out.', unit['doc'])
+
+    def test_audited_names_do_not_claim_routine_names(self):
+        unit = gen_headers.gen('bedrock', gen_headers.CHIPS['bedrock'])[0]
+        self.assertNotIn('accessor routine names', unit['doc'])
+
+
 class AddressTaken(unittest.TestCase):
     """A row that mixes an address taken with word accesses is a register; an address taken alone is a constant."""
 
@@ -433,6 +473,43 @@ class HubAccessMerge(unittest.TestCase):
         self.assertEqual(regs['pi_cpu_num']['access'], 'r')
         self.assertIn('(r)', regs['pi_region_present']['from'])
         self.assertIn('(w, indexed)', regs['pi_region_present']['from'])
+
+
+class AliasFold(unittest.TestCase):
+    """A config's alias_folds puts a register reached through a second alias on the first alias's offset."""
+
+    def setUp(self):
+        self.old = os.getcwd()
+        self.addCleanup(os.chdir, self.old)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        os.chdir(tmp.name)
+        os.makedirs('tools/configs')
+        d = 'chips/bedrock/census/'
+        write(d + 'census.tsv', ROW, [['bedrock', '0x20', '0', '', 'r', '8', '0', '1', '1', 'ip35-kernel'],
+                                      ['bedrock', '0x800020', '1', '', 'w', '8', '0', '1', '1', 'ip35-kernel'],
+                                      ['bedrock', '0x800100', '0', '', 'r', '8', '0', '1', '1', 'ip35-kernel']])
+        write(d + 'census-sites.tsv', SITE, [['ip35-kernel', 'get_slice', '0', 'ld', 'r', '8', '0x20', '0', 'bedrock', 'image-hint'],
+                                             ['ip35-kernel', 'put_slice', '0', 'sd', 'w', '8', '0x800020', '1', 'bedrock', 'image-hint'],
+                                             ['ip35-kernel', 'only_alias', '0', 'ld', 'r', '8', '0x800100', '0', 'bedrock', 'image-hint']])
+        write(d + 'fields.tsv', ['variant', 'register', 'kind', 'bits_or_value', 'source', 'sites'],
+              [['bedrock', '0x800020', 'mask', '3:0', 'load', '1']])
+        json.dump({'alias_folds': [{'lo': '0x800000', 'hi': '0x1000000', 'sub': '0x800000'}]}, open('tools/configs/bedrock.json', 'w'))
+        self.unit = gen_headers.gen('bedrock', gen_headers.CHIPS['bedrock'])[0]
+
+    def test_both_aliases_are_one_register_at_the_first_offset(self):
+        regs = {r['offset']: (n, r) for n, r in self.unit['registers'].items()}
+        self.assertEqual(sorted(regs), [0x20, 0x100])
+        self.assertEqual(regs[0x20][1]['access'], 'rw')
+        self.assertEqual(regs[0x100][0], 'only_alias')
+
+    def test_fields_of_the_alias_follow_the_register(self):
+        self.assertEqual(self.unit['constants']['GET_SLICE_B_3_0']['value'], 0xf)
+
+    def test_without_the_config_the_aliases_stay_apart(self):
+        os.remove('tools/configs/bedrock.json')
+        unit = gen_headers.gen('bedrock', gen_headers.CHIPS['bedrock'])[0]
+        self.assertEqual(sorted(r['offset'] for r in unit['registers'].values()), [0x20, 0x800020, 0x800100])
 
 
 class UnitPrefixNotDoubled(unittest.TestCase):

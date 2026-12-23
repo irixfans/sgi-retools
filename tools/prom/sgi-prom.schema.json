@@ -19,11 +19,12 @@
       "properties": {"segment": {"type": "string"}, "address": {"$ref": "#/$defs/hex"}, "offset": {"$ref": "#/$defs/hex"}}
     },
     "region": {
-      "description": "A run of a segment's bytes that loads at one address. offset is where the bytes start in the segment; null for a zero-filled range.",
+      "description": "A run of a segment's bytes that loads at one address. offset is where the bytes start in the segment; null for a zero-filled range. kind vectors is a table of jump slots the CPU enters; a segment the toolkit analysed as code is split into code, vectors and data regions by its routines and slots (grade inferred), kind unknown is a segment's bytes it has not split. A region with link_exact is a block the segment's code copies to RAM and runs there (the code file's linked list): address is where it runs, offset where its bytes are, so those bytes also belong to the region of the segment that holds them; link_exact says whether the unit builds the copy's link address as a constant, and grade how it was found.",
       "type": "object", "additionalProperties": false, "required": ["name", "address", "offset", "length", "kind"],
       "properties": {
         "name": {"type": "string"}, "address": {"$ref": "#/$defs/hex"}, "offset": {"$ref": "#/$defs/hex_or_null"},
-        "length": {"$ref": "#/$defs/hex_or_null"}, "kind": {"enum": ["code", "readonly", "data", "zero"]}
+        "length": {"$ref": "#/$defs/hex_or_null"}, "kind": {"enum": ["code", "readonly", "data", "zero", "vectors", "unknown"]},
+        "link_exact": {"type": "boolean"}, "grade": {"$ref": "#/$defs/grade"}
       }
     },
     "check": {
@@ -97,14 +98,53 @@
         "assets": {"type": "array", "items": {"$ref": "#/$defs/asset"}}
       }
     },
+    "name_kind": {"enum": ["working-label", "placeholder", "own"], "description": "What the name is. working-label: taken from the IRIX source or a shipped symbol table, an internal label keyed by address that must not reach shipped code. placeholder: made from the address, or no name at all. own: a name the facts file gives that is ours; a facts name that the source, a shipped symbol table or the image's strings already carry is a working-label with name_source."},
+    "name_source": {"enum": ["source-identifier", "symbol", "image-string"], "description": "Why a name the facts file gives is a working label and not ours: the name is a whole identifier of the IRIX source tree, a symbol of a shipped file, or an identifier in a string of the image. Absent on a name that is ours."},
+    "pointer": {
+      "description": "One row of <image>.pointers.json, a sorted list written beside the code file: a word the image stores that holds the address of a routine or a data row of the code file, which a link step that moves code must rewrite. address is the word, width its size in bytes (4, or 8 in a 64-bit unit), target the value it holds as stored, target_kind and target_row the routine (its start) or data row (its start) the value lands on. sure is true only with evidence beyond the value matching: the word is an entry of a table of three or more candidates of one kind a constant stride apart, or code loads it from its address and calls or jumps through the result or reads or writes through it; why says which. Otherwise sure is false and why says what is missing. in_code is true for a word among a routine's instructions (a literal pool): listed only when code loads it. A value that lands inside a routine rather than on its start is not listed. Pointers to routines or data in another segment, and strings no data row covers, are not listed.",
+      "type": "object", "additionalProperties": false,
+      "required": ["segment", "address", "width", "target", "target_kind", "target_row", "sure", "in_code", "why"],
+      "properties": {
+        "segment": {"type": "string"}, "address": {"$ref": "#/$defs/hex"}, "width": {"enum": [4, 8]}, "target": {"$ref": "#/$defs/hex"},
+        "target_kind": {"enum": ["routine", "data"]}, "target_row": {"$ref": "#/$defs/hex"}, "sure": {"type": "boolean"},
+        "in_code": {"type": "boolean"}, "why": {"type": "string"}
+      }
+    },
+    "memory_range": {
+      "description": "Memory the instructions of a segment use beyond its own bytes, at constant addresses: the unit may use more. low and high (not included) bound it, window and cache say which window of the address space it is in from the address's top bits (cache is the window's own attribute: uncached, cached, mapped, or the cache attribute the CPU's configuration sets). kind stack: $sp is set to high and the stack grows down by the frames of the deepest chain of direct calls from the routine that sets it (a lower bound unless sure). Kind written: stores resolve to constant addresses here, merged when within 0x100 bytes of one another (sure is false when a gap was bridged), and nothing says whether the range is RAM or a device. Kind copy-target: the block the segment's code copies to RAM and runs there (the code file's linked list). evidence is the addresses of up to six instructions (the ELF file's header for a block an ELF file gives) that show it, sites how many instructions do.",
+      "type": "object", "additionalProperties": false, "required": ["segment", "low", "high", "kind", "window", "cache", "evidence", "sites", "sure", "why"],
+      "properties": {
+        "segment": {"type": "string"}, "low": {"$ref": "#/$defs/hex"}, "high": {"$ref": "#/$defs/hex"},
+        "kind": {"enum": ["stack", "written", "copy-target"]}, "window": {"type": "string"}, "cache": {"type": "string"},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/hex"}}, "sites": {"type": "integer"}, "sure": {"type": "boolean"}, "why": {"type": "string"}
+      }
+    },
+    "vector_slot": {
+      "description": "One 8-byte slot (a j or jal and its nop) of a table of such slots at the head of a unit, in a run of four or more: the CPU enters the table's slots, so it is not a routine. target is where the slot jumps, when that is inside the unit.",
+      "type": "object", "additionalProperties": false, "required": ["address", "size", "grade"],
+      "properties": {"address": {"$ref": "#/$defs/address"}, "size": {"$ref": "#/$defs/hex"}, "target": {"$ref": "#/$defs/hex"}, "grade": {"$ref": "#/$defs/grade"}}
+    },
+    "link_block": {
+      "description": "A stretch of a segment that the image copies to RAM and runs there, so its code is linked at another address than the one it sits at. address and length say where the bytes are in the image; link_address is where the code runs, and its routines' calls carry that address. link_exact is true when the link address is the block's real one: an embedded ELF file gives it, or the image builds the link address, the source and the end of the copy as constants in one place (grade established); otherwise the block is known only from its calls, whose 28 bits are all a jal holds, so link_address is that low part (plus the unit's own high bits when they are 32), start and end are the routines around the first and last call that fits, and the grade is inferred. end says what bounds the block: program-header (an ELF file inside the segment: its executable loadable segment gives address, length and link address exactly), copy-bound (the end constant of the copy) or last-call (the routine after the last call or call target that fits). calls is how many distinct call targets of unresolved_calls (those that land in no unit of the image) land on a routine start under this one offset.",
+      "type": "object", "additionalProperties": false,
+      "required": ["address", "length", "link_address", "link_exact", "end", "calls", "unresolved_calls", "grade"],
+      "properties": {
+        "address": {"$ref": "#/$defs/address"}, "length": {"$ref": "#/$defs/hex"}, "link_address": {"$ref": "#/$defs/hex"},
+        "link_exact": {"type": "boolean"}, "end": {"enum": ["copy-bound", "last-call", "program-header"]},
+        "calls": {"type": "integer"}, "unresolved_calls": {"type": "integer"}, "grade": {"$ref": "#/$defs/grade"}
+      }
+    },
     "symbol": {
-      "description": "A routine or data object at an address. name, method and confidence appear together once something names it; confidence is a whole percent. aliases are the other source routines one binary function stands for. departures counts what the binary does not share with the routine it was matched to.",
+      "description": "A routine or data object at an address; kind tail is code several routines share, not a routine of its own. name, method and confidence appear together once something names it (method address is a name made from the routine's address, fn_<address>, which says nothing about what it does); confidence is a whole percent. aliases are the other source routines one binary function stands for. departures counts what the binary does not share with the routine it was matched to.",
       "type": "object", "additionalProperties": false, "required": ["address", "grade"],
       "properties": {
-        "kind": {"enum": ["function", "data"]}, "address": {"$ref": "#/$defs/address"}, "size": {"$ref": "#/$defs/hex_or_null"},
+        "kind": {"enum": ["function", "data", "tail"]}, "address": {"$ref": "#/$defs/address"}, "size": {"$ref": "#/$defs/hex_or_null"},
         "grade": {"$ref": "#/$defs/grade"}, "name": {"type": "string"}, "aliases": {"type": "array", "items": {"type": "string"}},
-        "method": {"enum": ["image-symtab", "string-anchor", "data-table", "call-graph", "constant"]},
-        "confidence": {"type": "integer"}, "departures": {"type": "object"}
+        "method": {"enum": ["image-symtab", "symtab-match", "string-anchor", "data-table", "call-graph", "constant", "facts", "address"]},
+        "prototype": {"type": "string", "description": "One C declaration of the routine, in C base types and the types of the image's types header; absent where unsettled or held out."},
+        "confidence": {"type": "integer"}, "departures": {"type": "object"},
+        "name_kind": {"$ref": "#/$defs/name_kind"}, "name_source": {"$ref": "#/$defs/name_source"},
+        "link_address": {"$ref": "#/$defs/hex", "description": "Where the routine runs when its address lies in a block of the code file's linked list: the block's link_address plus the routine's offset in the block. A call to it carries this address, address stays where the bytes are."}
       }
     },
     "code_file": {
@@ -120,6 +160,17 @@
         },
         "functions": {"type": "array", "items": {"$ref": "#/$defs/symbol"}},
         "objects": {"type": "array", "items": {"$ref": "#/$defs/symbol"}},
+        "linked": {"type": "array", "items": {"$ref": "#/$defs/link_block"}, "description": "The blocks of the image that run at another address than they sit at; absent when there are none."},
+        "vectors": {"type": "array", "items": {"$ref": "#/$defs/vector_slot"}, "description": "The slots of the vector table at the head of a unit, which is no routine; absent when there is none."},
+        "memory": {"type": "array", "items": {"$ref": "#/$defs/memory_range"}, "description": "The memory the image's instructions use beyond its own bytes; absent when none is shown."},
+        "data": {
+          "description": "Strings, tables and globals the routines reference by address, each typed with a C type of the image's types header (a base type, or an array of one). writable is true when a store instruction resolves into the object, false when none does and no pointer to it escapes the scan or is held in the image's data, and absent when a write through such a pointer would be invisible.",
+          "type": "array",
+          "items": {"type": "object", "additionalProperties": false, "required": ["address", "size", "type", "name"],
+                    "properties": {"address": {"$ref": "#/$defs/address"}, "size": {"$ref": "#/$defs/hex"},
+                                   "type": {"type": "string"}, "name": {"type": "string"}, "name_kind": {"$ref": "#/$defs/name_kind"},
+                                   "name_source": {"$ref": "#/$defs/name_source"}, "writable": {"type": "boolean"}}}
+        },
         "calls": {"type": "array", "items": {"type": "object", "required": ["from", "to", "grade"],
                   "properties": {"from": {"$ref": "#/$defs/address"}, "to": {"$ref": "#/$defs/address"},
                                  "grade": {"$ref": "#/$defs/grade"}}}},

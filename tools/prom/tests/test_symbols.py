@@ -221,6 +221,17 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(by[fn['gamma_leaf']]['method'], 'call-graph')
         self.assertEqual(by[fn['helper']]['name'], 'helper')
 
+    def test_a_rename_correction_replaces_the_matchers_name(self):
+        t = Tree({'one.c': C_SOURCE}, self)
+        data, fn, at = link(sample_blob)
+        an = analyze(data)
+        fix = [('rename', {'segment': an.segments[0].name, 'address': hex(BASE + fn['alpha']), 'name': 'my_alpha', 'why': 'w'})]
+        doc, _ = code_document(an, 'blob.bin', source.build(t.root), 'test', BASE, None, fix)
+        validate(doc)
+        by = {int(f['address']['address'], 16) - BASE: f for f in doc['functions']}
+        self.assertEqual((by[fn['alpha']]['name'], by[fn['alpha']]['method']), ('my_alpha', 'facts'))
+        self.assertEqual(by[fn['beta']]['name'], 'beta')
+
     def test_output_validates_orders_by_address_and_names_no_file(self):
         doc, by, fn, stats = self.run_pipeline()
         validate(doc)
@@ -304,6 +315,22 @@ class MatchTests(unittest.TestCase):
         self.assertNotEqual(named(None)[0][fn['init']], 'local_init')       # both candidates without a board
         self.assertNotIn(named('ip30')[0][fn['init']], ('local_init', None))
 
+    def test_the_ip35_prom_takes_names_from_the_ip27_source_and_not_from_other_boards(self):
+        text = 'void %s(void) { puts("shared banner text, long enough"); puts("second line of the banner text"); }\n'
+
+        def blob(b):
+            b.func('init', S('shared banner text, long enough'), C('puts'), NOP, S('second line of the banner text'), C('puts'), NOP)
+            b.func('puts', lui(V0, 0x3333), ori(V0, V0, 0x4444))
+            b.func('spare', lui(V0, 0x2222), ori(V0, V0, 0x1111))
+        t = Tree({'IP27prom/a.c': text % 'hub_init', 'lib/c.c': 'int unrelated_lib(void) { return 0x5a5a; }\n'}, self)
+        data, fn, at = link(blob)
+        doc, stats = code_document(analyze(data), 'blob.bin', source.build(t.root), 'test', BASE, 'ip35')
+        got = {int(f['address']['address'], 16) - BASE: f.get('name') for f in doc['functions']}
+        self.assertEqual(got[fn['init']], 'hub_init')
+        self.assertEqual(stats[0]['boards'], ['ip27', 'sn0'])
+        doc, _ = code_document(analyze(data), 'blob.bin', source.build(t.root), 'test', BASE, 'ip30')
+        self.assertNotEqual({int(f['address']['address'], 16) - BASE: f.get('name') for f in doc['functions']}[fn['init']], 'hub_init')
+
     def test_pointer_table_names_its_handlers_and_itself(self):
         src = ('struct cmd { char *n; int (*f)(); char *h; };\nstatic struct cmd cmds[] = {\n'
                ' { "alpha", run_a, "alpha help text" }, { "beta", run_b, "beta help text" },\n'
@@ -332,8 +359,8 @@ class MatchTests(unittest.TestCase):
         self.assertEqual((obj['name'], obj['address']['address'], obj['size']), ('cmds', '0x%x' % (BASE + start), '0x24'))
 
 
-def tiny_elf(symbols):
-    """A 32-bit big-endian ELF with one loadable segment and a symbol table."""
+def tiny_elf(symbols, wide=False):
+    """A big-endian ELF, 32-bit or 64-bit, with one loadable segment and a symbol table."""
     code = struct.pack('>6I', JR_RA, NOP, JR_RA, NOP, JR_RA, NOP)
     strtab = b'\0' + b''.join(n.encode() + b'\0' for n, *_ in symbols)
     syms, off = b'\0' * 16, 1
@@ -344,6 +371,8 @@ def tiny_elf(symbols):
     sym_off = 52 + 32 + len(body)
     str_off = sym_off + len(syms)
     sh_off = str_off + len(strtab)
+    if wide:
+        return wide_elf(code, symbols)
     ehdr = b'\x7fELF\x01\x02\x01' + b'\0' * 9 + struct.pack('>HHIIIIIHHHHHH', 2, 8, 1, 0x80100000, 52, sh_off, 0, 52, 32, 1, 40, 3, 0)
     phdr = struct.pack('>IIIIIIII', 1, 84, 0x80100000, 0x80100000, len(body), len(body), 5, 4)
     sh = b'\0' * 40
@@ -352,7 +381,29 @@ def tiny_elf(symbols):
     return ehdr + phdr + body + syms + strtab + sh
 
 
+def wide_elf(code, symbols):
+    strtab = b'\0' + b''.join(n.encode() + b'\0' for n, *_ in symbols)
+    syms, off = b'\0' * 24, 1
+    for n, value, size in symbols:
+        syms += struct.pack('>IBBHQQ', off, 2, 0, 1, value, size)
+        off += len(n) + 1
+    sym_off = 64 + 56 + len(code)
+    str_off = sym_off + len(syms)
+    sh_off = str_off + len(strtab)
+    ehdr = b'\x7fELF\x02\x02\x01' + b'\0' * 9 + struct.pack('>HHIQQQIHHHHHH', 2, 8, 1, 0x80100000, 64, sh_off, 0, 64, 56, 1, 64, 3, 0)
+    phdr = struct.pack('>IIQQQQQQ', 1, 5, 120, 0x80100000, 0x80100000, len(code), len(code), 4)
+    sh = b'\0' * 64
+    sh += struct.pack('>IIQQQQIIQQ', 0, 2, 0, 0, sym_off, len(syms), 2, 1, 8, 24)
+    sh += struct.pack('>IIQQQQIIQQ', 0, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0)
+    return ehdr + phdr + code + syms + strtab + sh
+
+
 class ElfTests(unittest.TestCase):
+    def test_a_64_bit_symbol_table_is_read(self):
+        loads, syms = elf.parse(tiny_elf([('start_here', 0x80100000, 8)], wide=True))
+        self.assertEqual(loads[0][0], 0x80100000)
+        self.assertEqual(syms, [('start_here', 0x80100000, 8, 2)])
+
     def test_symbol_table_is_read(self):
         loads, syms = elf.parse(tiny_elf([('start_here', 0x80100000, 8)]))
         self.assertEqual(loads[0][0], 0xffffffff80100000)

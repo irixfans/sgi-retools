@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""promkit against catalogued PROM images, found by sha256 in the directory RETOOLS_PROM_IMAGES names.
+"""promkit against catalogued PROM images, found by sha256 anywhere under the directory RETOOLS_PROM_IMAGES names.
 
 An image that is not there skips its test and prints the sha256 to fetch. The expected results are the golden
 sgi-prom documents in golden/ (derived numbers only, no image bytes) and the values the chips pages establish.
@@ -35,11 +35,12 @@ def find(sha):
     """Path of the file under RETOOLS_PROM_IMAGES whose sha256 is sha, else None."""
     root = os.environ.get('RETOOLS_PROM_IMAGES')
     if root and not _found and os.path.isdir(root):
-        for name in sorted(os.listdir(root)):
-            path = os.path.join(root, name)
-            if os.path.isfile(path):
+        for top, dirs, names in os.walk(root, followlinks=True):
+            dirs.sort()
+            for name in sorted(names):
+                path = os.path.join(top, name)
                 with open(path, 'rb') as f:
-                    _found[hashlib.sha256(f.read()).hexdigest()] = path
+                    _found.setdefault(hashlib.sha256(f.read()).hexdigest(), path)
     return _found.get(sha)
 
 
@@ -346,6 +347,109 @@ def facts_of(data):
     return {'tables': rows, 'strings': strings}
 
 
+POINTER_COUNTS = {      # image sha256 prefix -> {(target kind, sure): rows} of the pointers promkit build lists
+    '11230c353cb14fcc': {('routine', True): 194, ('routine', False): 12, ('data', True): 627, ('data', False): 153},
+    '0dbd5d5f7027e380': {('routine', True): 208, ('routine', False): 24, ('data', True): 1267, ('data', False): 236},
+    '024d2f28b526933e': {('routine', True): 424, ('routine', False): 74, ('data', True): 1167, ('data', False): 258},
+    'd74b4b7ef9c11c66': {('routine', True): 367, ('routine', False): 20, ('data', True): 1822, ('data', False): 281},
+}
+
+
+class RealPointers(unittest.TestCase):
+    def test_the_pointers_of_four_images_are_sure_only_with_a_table_or_a_use_and_name_a_row(self):
+        from prom import build
+        from prom.schema import validate_pointers
+        for prefix, want in POINTER_COUNTS.items():
+            find('')                # fills _found
+            full = next((sha for sha in _found if sha.startswith(prefix)), None)
+            if full is None:
+                raise unittest.SkipTest('image %s... not found under RETOOLS_PROM_IMAGES' % prefix)
+            data = load(full)
+            out, _ = build.build(data, 'image', None, [], None)
+            rows = json.loads(out['image.pointers.json'])
+            validate_pointers(rows)
+            code = json.loads(out['image.code.json'])
+            starts = {f['address']['address'] for f in code['functions']}
+            drows = {r['address']['address'] for r in code['data']}
+            counts = {}
+            for r in rows:
+                counts[(r['target_kind'], r['sure'])] = counts.get((r['target_kind'], r['sure']), 0) + 1
+                self.assertIn(r['target_row'], starts if r['target_kind'] == 'routine' else drows, prefix)
+                self.assertTrue(r['why'])
+                if r['sure']:
+                    self.assertRegex(r['why'], r'^entry \d+ of \d+ |code at |beside the sure pointer')
+            self.assertEqual(counts, want, prefix)
+
+
+O2_418 = '11230c353cb14fcc50ede286df228e169e32fc9e5a2206276ae29c259fafb23c'
+IP35_6104 = '044a1205d655d6859f8876e6140ce932c37fd2399ac199ee58d09afd395faaaf'
+IP35_637 = '306f5e0a5a61ec4925f28fc68cfc2df5d264b3a0eb1743eeab390d5af5f41c1c'
+IP35_6131 = '1b57acbc5923db9a02c80a1ebc1e622c633eec3e752b4820e09ead3ce3081821'
+IP35_6142 = 'e636e56b309bedb35d6df64ac7101b37f01b5787cccc01fd222a16b084b7d81d'
+IO6_6156 = '024d2f28b526933e8f00d964fefdfcd9b0e873d504a43d9307099579e2b59ae9'
+
+
+def settled(sha, segment):
+    from prom.symbols import prepare, settle, units
+    ready = [(u, prepare(u, None, True)) for u, _ in units(analyze(load(sha)), True)]
+    settle([i for _, i in ready if i])
+    return next(i for u, i in ready if i and u.segment == segment)
+
+
+class RealLinked(unittest.TestCase):
+    def test_the_o2_second_stage_copies_0x2150_bytes_to_0xa0004000_and_every_call_into_it_lands_on_a_routine(self):
+        from prom.symbols import binary
+        img = settled(O2_418, 'post1')
+        self.assertEqual([(img.base + b.rom, b.length, b.link, b.exact, b.how) for b in img.links],
+                         [(0xbfc06fd0, 0x2150, 0xa0004000, True, 'copy')])
+        starts = {img.base + s for s in binary.find_functions(img, [0])}
+        for rom in (0xbfc07354, 0xbfc077a0, 0xbfc077f0):
+            self.assertIn(rom, starts)
+        calls = {img.offset28((w & 0x3ffffff) << 2, 4 * i) for i, w in enumerate(img.words) if w >> 26 in (2, 3)} - {None}
+        self.assertFalse({img.base + o for o in calls if img.links[0].rom <= o < img.links[0].rom + img.links[0].length} - starts)
+
+    def test_an_old_ip35_image_has_the_embedded_elf_files_load_as_its_block_and_an_io6_image_has_none(self):
+        from prom.symbols import binary
+        for sha, rom, size in ((IP35_637, 0x563a0, 0xb4cd6), (IP35_6104, 0x7dd00, 0x11b226), (IP35_6131, 0x86f00, 0x136f76)):
+            img = settled(sha, 'ip35prom')
+            self.assertEqual([(b.rom, b.length, b.link, b.exact, b.how) for b in img.links], [(rom, size, 0xc000000013000000, True, 'elf')])
+            starts = binary.find_functions(img, [0])
+            self.assertIn(rom + 0x140, starts, sha)         # the file's entry point
+            self.assertEqual([s for s in starts if rom <= s < rom + 0x140], [], sha)      # its headers hold no routine
+        self.assertEqual(settled(IP35_6142, 'ip35prom').links, [])          # a compressed payload is not a unit
+        self.assertEqual(settled(IO6_6156, 'io6prom').links, [])
+
+    def test_the_o2_code_file_lists_the_block_and_gives_its_routines_their_link_addresses(self):
+        from prom import build
+        out, _ = build.build(load(O2_418), 'image', None, [], None)
+        code = json.loads(out['image.code.json'])
+        self.assertEqual([(b['address']['address'], b['length'], b['link_address'], b['grade']) for b in code['linked']],
+                         [('0xbfc06fd0', '0x2150', '0xa0004000', 'established')])
+        rows = {f['address']['address']: f.get('link_address') for f in code['functions'] if f['address']['segment'] == 'post1'}
+        self.assertEqual([rows[a] for a in ('0xbfc06fd0', '0xbfc07354', '0xbfc077a0', '0xbfc077f0')],
+                         ['0xa0004000', '0xa0004384', '0xa00047d0', '0xa0004820'])
+        self.assertIsNone(rows['0xbfc04448'])
+
+
+class RealLinkedManifest(unittest.TestCase):
+    def regions(self, sha, segment):
+        from prom import build
+        out, _ = build.build(load(sha), 'image', None, [], None)
+        return next(s for s in json.loads(out['image.prom.json'])['segments'] if s['name'] == segment)['regions']
+
+    def test_the_o2_manifest_lists_the_second_stage_copy_as_a_region_at_its_link_address(self):
+        regions = self.regions(O2_418, 'post1')
+        *own, block = regions
+        self.assertEqual((block['name'], block['address'], block['offset'], block['length']), ('linked', '0xa0004000', '0x2bd0', '0x2150'))
+        self.assertEqual((block['link_exact'], block['grade']), (True, 'established'))
+        spans = [(int(r['offset'], 16), int(r['offset'], 16) + int(r['length'], 16)) for r in own]
+        self.assertEqual((spans[0][0], spans[-1][1], [a for (_, a), (b, _) in zip(spans, spans[1:]) if a != b]), (0, 0x4d44, []))
+        self.assertEqual({r['kind'] for r in own}, {'code', 'data'})
+
+    def test_an_image_with_no_block_lists_no_linked_region(self):
+        self.assertFalse([r for r in self.regions(IO6_6156, 'io6prom') if 'link_exact' in r])
+
+
 class RealFacts(unittest.TestCase):
     def tables(self, sha):
         return {t['name']: t for t in facts_of(load(sha))['tables']}
@@ -410,6 +514,103 @@ class RealControllers(unittest.TestCase):
         self.assertTrue(an.ok)
         self.assertEqual((flash.extra['version'], flash.extra['build'], len(kernel.data), kernel.stored_length),
                          ('1.4.2', 20010322111315, 1017936, 0x6a09c))
+
+
+IP27_6156 = '0dbd5d5f7027e380383ce81523e1f614d58343ca82e07ec48bb4740b287eba0e'
+
+
+class RealLayout(unittest.TestCase):
+    @classmethod
+    def made(cls, sha):
+        from prom import build
+        out, _ = build.build(load(sha), 'image', None, [], None)
+        return json.loads(out['image.code.json']), json.loads(out['image.prom.json'])
+
+    def test_the_ip27_vector_table_is_vector_slots_and_regions_and_no_routine_holds_it(self):
+        code, prom = self.made(IP27_6156)
+        self.assertEqual(len(code['vectors']), 108)
+        self.assertEqual([hex(int(v['address']['address'], 16) & 0xffff) for v in code['vectors'][:2]], ['0x0', '0x8'])
+        self.assertEqual(code['functions'][0]['address']['address'][-6:], 'c00800')
+        kinds = [(r['kind'], r['offset'], r['length']) for r in prom['segments'][0]['regions']]
+        self.assertEqual(kinds[:5], [('vectors', '0x0', '0x60'), ('data', '0x60', '0xa0'), ('vectors', '0x100', '0x300'), ('data', '0x400', '0x400'), ('code', '0x800', '0x492c')])
+
+    def test_the_io6_entry_is_a_routine_and_its_elf_headers_are_data(self):
+        code, prom = self.made(IO6_6156)
+        self.assertEqual(code['functions'][0]['address']['address'], '0xc000000011c00140')
+        self.assertEqual([(r['kind'], r['offset'], r['length']) for r in prom['segments'][0]['regions']][:2], [('data', '0x0', '0x140'), ('code', '0x140', '0x49c')])
+
+    def test_the_memory_an_image_uses_names_its_stacks_and_the_instructions_that_set_them(self):
+        code, _ = self.made(O2_418)
+        stacks = [m for m in code['memory'] if m['kind'] == 'stack']
+        self.assertTrue(stacks)
+        self.assertTrue(all(m['evidence'] and int(m['low'], 16) < int(m['high'], 16) for m in stacks))
+        self.assertEqual([(m['low'], m['high'], m['sure']) for m in code['memory'] if m['kind'] == 'copy-target'], [('0xa0004000', '0xa0006150', True)])
+
+
+class RealWordTables(unittest.TestCase):
+    WORDS = ('unsigned int', 'unsigned long long', 'void *')
+
+    def test_the_ip27_cache_self_test_tables_are_word_arrays_from_end_to_end(self):
+        from prom import build
+        code = json.loads(build.build(load(IP27_6156), 'image', None, [], None)[0]['image.code.json'])
+        rows = [(int(r['address']['address'], 16), int(r['size'], 16), r['type']) for r in code['data']]
+        base = 0xc00000001fc00000
+        covered = {a + i: t for a, n, t in rows for i in range(n)}
+        for off in range(0x74b00, 0x74c28):
+            self.assertTrue(covered.get(base + off, '').startswith(self.WORDS), hex(off))
+
+    def test_every_word_the_code_loads_in_the_image_of_a_64_bit_prom_is_in_a_word_row(self):
+        from prom import build
+        find('')
+        for sha in (IP27_6156, next((x for x in _found if x.startswith('d74b4b7ef9c11c66')), None)):
+            if sha is None:
+                raise unittest.SkipTest('IP35 6.210 not found under RETOOLS_PROM_IMAGES')
+            out, rep = build.build(load(sha), 'image', None, [], None)
+            rows = sorted((int(r['address']['address'], 16), int(r['address']['address'], 16) + int(r['size'], 16), r['type'])
+                          for r in json.loads(out['image.code.json'])['data'])
+            end = max(int(f['address']['address'], 16) + int(f['size'], 16) for f in json.loads(out['image.code.json'])['functions'])
+            access = {}
+            for st in rep['stats']:
+                for a, w in st['refs'].access.items():
+                    access.setdefault(a, set()).update(w)
+            bad = [hex(a) for a, w in access.items() if a >= end and w <= {4, 8} and not any(x <= a < y and t.startswith(self.WORDS) for x, y, t in rows)
+                   and any(x <= a < y for x, y, _ in rows)]
+            self.assertEqual(bad, [], sha)
+
+
+class RealWidths(unittest.TestCase):
+    def counts(self, sha):
+        from prom import build
+        out, _ = build.build(load(sha), 'image', None, [], None)
+        got = {}
+        for f in json.loads(out['image.code.json'])['functions']:
+            if 'prototype' in f:
+                head, params = f['prototype'].split('(', 1)
+                for t in [head.split()[0]] + [p.split()[0] for p in params.rstrip(')').split(',') if p.strip() not in ('void', '...')]:
+                    got[t] = got.get(t, 0) + 1
+        return got
+
+    def test_a_64_bit_prom_has_long_arguments_and_results_unless_a_32_bit_value_is_shown_and_a_32_bit_one_has_none(self):
+        got = self.counts(IO6_6156)
+        self.assertEqual((got['int'], got['long']), (334, 3566))
+        self.assertNotIn('long', self.counts(O2_418))
+
+
+class RealDataRows(unittest.TestCase):
+    def rows(self):
+        from prom import build
+        out, _ = build.build(load(O2_418), 'image', None, [], None)
+        return {int(r['address']['address'], 16): r for r in json.loads(out['image.code.json'])['data'] if r['address']['segment'] == 'firmware'}
+
+    def test_the_o2_tables_facts_decodes_are_typed_rows_of_their_records(self):
+        rows = self.rows()
+        for addr, typ, size in ((0x81054100, 'void *[84]', 336), (0x810552f4, 'unsigned int[78]', 312), (0x8105fb00, 'unsigned int[90]', 360)):
+            self.assertEqual((rows[addr]['type'], int(rows[addr]['size'], 16)), (typ, size), hex(addr))
+
+    def test_the_o2_data_after_the_code_has_a_row_for_most_of_its_bytes_and_none_overlap(self):
+        rows = sorted((a, int(r['size'], 16)) for a, r in self.rows().items())
+        self.assertFalse([1 for (a, n), (b, _) in zip(rows, rows[1:]) if a + n > b])
+        self.assertGreater(sum(n for a, n in rows if 0x81048e70 <= a < 0x8105ffe0), 56000)       # of 94576 bytes, 27150 before
 
 
 if __name__ == '__main__':

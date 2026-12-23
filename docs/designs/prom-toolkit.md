@@ -321,11 +321,93 @@ retools/tools/re-run python3 retools/tools/prom/promkit identify IMAGE... [--cat
 retools/tools/re-run python3 retools/tools/prom/promkit unpack IMAGE [--out DIR] [--catalog FILE]
 retools/tools/re-run python3 retools/tools/prom/promkit facts IMAGE [--out DIR] [--catalog FILE]
 retools/tools/re-run python3 retools/tools/prom/promkit layouts [--out DIR] [--check]
-retools/tools/re-run python3 retools/tools/prom/promkit publish --target REPO --source TREE [--images DIR] [--held DIR] [--board B]
+retools/tools/re-run python3 retools/tools/prom/promkit bounds IMAGE [--map CODE.json] [--segment S] [--corrections FILE] [--out FILE]
+retools/tools/re-run python3 retools/tools/prom/promkit abi IMAGE [--map CODE.json] [--segment S] [--corrections FILE] [--abi o32|n32]
+retools/tools/re-run python3 retools/tools/prom/promkit dossier IMAGE [--map CODE.json] [--facts FILE] [--disasm LISTING] [--like IMAGE --like-map CODE.json] [--only FILE]
+retools/tools/re-run python3 retools/tools/prom/promkit protos IMAGE --map CODE.json [--facts FILE --types FILE] [--source TREE --draft FILE]
+retools/tools/re-run python3 retools/tools/prom/promkit publish --target REPO --source TREE [--images DIR] [--held DIR] [--board B] [--image NAME]
+retools/tools/re-run python3 retools/tools/prom/promkit build IMAGE [--source TREE ...] [--symbols ELF ...] [--board B] [--out DIR]
+retools/tools/re-run python3 retools/tools/prom/promkit measure IMAGE CODE.json [--source TREE ...] [--symbols ELF ...] [--board B] [--json]
 retools/tools/re-run python3 retools/tools/prom/promkit assets MANIFEST [--out DIR] [--only KIND,...]
 retools/tools/re-run --ghidra-export IMAGE --sgi-prom MANIFEST [--program NAME] [--facts FILE] [OPTIONS]
 ```
 
+- `build` takes an image to the files `publish` writes (`.prom.json`, `.code.json`, `.heldout.json`, `.pointers.json`, `.types.h`) with
+  no per-image input: routines found and their boundaries corrected with the checker's own findings until it has
+  none, prototypes and data regions derived from the instructions, and a routine nobody names called `fn_<address>`.
+  With `--source` (repeatable, a sibling platform's tree allowed) it also matches names. Prototypes always come from the
+  instructions (argument slots, value or void); a source declaration is a hint only. Where it differs in slots, return
+  or variadic-ness, build writes `<image>.prototype-findings.json`, a list of `{segment, address, name, derived,
+  source}` for the checker to settle, and keeps the derived prototype. In a unit of 64-bit code (it saves `ra` with a
+  doubleword store) an argument is `long` and so is the return value, unless the instructions show a 32-bit value: an
+  argument is `int` when it is read by a word-size operation (addu, addiu, subu, a shift, mult, div, sw, sh, sb) and by
+  no doubleword operation, no address use and no call that may take it; a return is `int` when every path sets v0 with
+  an instruction that leaves a sign-extended 32-bit value (addiu, addu, a word or narrower load, a compare, andi, lui, a
+  constant) or with a callee's result that is itself an int. Code of 32-bit units keeps `int`. `--symbols FILE` (repeatable) names the routines
+  whose body equals a function of a shipped ELF file that carries symbols (method `symtab-match`).
+  Every function, object and data row of a code file carries `name_kind`: `working-label` for a name taken from
+  the IRIX source or a shipped symbol table (an internal label keyed by address, not for shipped code), `placeholder`
+  for `fn_<address>`, `str_<address>`, `var_<address>` or no name, `own` for a name a facts file gives that is ours. A facts
+  name that is a whole identifier of the `--source` tree, a symbol of a `--symbols` file (`publish` takes them too) or an
+  identifier inside a string of the image is not ours: `publish` makes it a `working-label` and records `name_source`
+  (`source-identifier`, `symbol` or `image-string`, in that order of preference). The match is made in memory and
+  nothing of the source is written.
+  `<image>.pointers.json` lists the pointers the image stores in its data, for a link step that moves code: a sorted
+  list of `{segment, address, width, target, target_kind, target_row, sure, in_code, why}` (the `pointer` definition
+  of the schema). A word is listed when it is not an instruction, is spelled as an address of its unit's kind and lands
+  on a routine start (`routine`) or inside a data row of the code file (`data`). `sure` is true only for an entry of
+  a table (three or more listed words of one kind a constant stride apart, at most 64 bytes) or a word that code loads
+  from its constant address and then calls or jumps through or reads or writes through; `why` says which, or what is
+  missing. `in_code` marks a literal pool among a routine's instructions, listed only when code loads it. Not listed:
+  values that land inside a routine rather than on its start (switch tables), pointers into another segment, and
+  strings no data row covers. `publish` writes the same file for each image. A pointer to code that runs at another
+  address (below) is listed when the image builds that block's link address as a constant: `target` is the stored
+  value and `target_row` the routine's address in the image.
+  A word that aims at the unit's data (from the end of its last routine to the end of its bytes and the zero-filled data
+  after them) outside every data row is a candidate too, with `target_row` the target itself. It is listed when it is
+  sure (the same rules; a slot beside a sure slot of a table shares its evidence; entries of other kinds may sit between
+  a table's entries) and then the code file gets a data row there, `data_<address>`, up to the next row, pointer target
+  or built constant, at most 0x100 bytes; a doubtful one with no row is left out and counted as `at no data row`.
+  The code file's data rows are completed from the bytes: a table that facts decodes is one row of its records
+  (`void *[n]` when every field is a pointer, `unsigned int[n]` when they are words, else bytes), a NUL-terminated
+  string of four or more characters in a gap is a `char[n]` row, and a byte array (a named table or a row above) is
+  `char[n]` when it is text, `void *[n]` when its non-zero words are all sure pointers, and `unsigned short[n]`,
+  `unsigned int[n]` or `unsigned long long[n]` when it is aligned and the code reads it at that width; with no such
+  evidence it stays bytes. A 64-bit unit's words are doublewords.
+  Code the image copies to RAM and runs there is linked at the RAM address, so its calls land in no unit. The
+  code file lists each such block under `linked` (`address` and `length` in the image, `link_address` where it
+  runs) and gives each routine in it a `link_address` beside its `address`, which stays where the bytes are. Nothing
+  is declared per image: the call targets that land in no unit and in none of the image's other units are voted
+  for one offset that puts the most of them on routine starts, and the offset is accepted when it has at least sixteen
+  such targets and three times the votes of any offset more than 0x100 bytes from it. A routine starts at each such target, and a call or
+  jump inside the block resolves through the offset. The block's source, end and link address are the three constants
+  of the copy call when the image builds them near each other (`link_exact`, `end` `copy-bound`); without them the
+  block runs from the routine of its first call to the routine after its last, and `link_address` has only the 28 bits
+  a jal holds, with the unit's own high bits when it is a 32-bit unit. The offset also takes a pointer to a routine in the block when `link_exact`.
+  A big-endian ELF file inside a flat segment gives the block exactly instead: each executable loadable segment is a
+  block (`link_exact`, `end` `program-header`) with the file's own address, offset and size, the file's entry point
+  is a routine, and the file's headers before it hold no code. A call resolves through a block only when the call
+  is inside it, and a call that lands in a branch's delay slot or among words that are not instructions starts no
+  routine. A file that is already at its load address is the unit, not a block. A big-endian ELF file that is the whole
+  segment gives the unit its entry point as a routine and its headers, and the non-loadable segments that follow them,
+  as bytes that hold no code.
+  A run of four or more 8-byte slots (a j or jal and its nop) at the head of a unit is its vector table: the code
+  file lists each slot under `vectors` (`address`, `size` 0x8, `target` when the jump lands in the unit) and no routine
+  holds the table, while each target is a routine. The manifest splits a segment the analysis found code in into
+  `code` (the routines, and zero padding of up to 0x20 bytes between them), `vectors` (the slots) and `data` (the
+  rest) regions, grade `inferred`, unless the container gave the segment regions of its own.
+  The code file's `memory` lists what the instructions use beyond the unit's own bytes, each range with the window
+  of its address (`kseg0`, `kseg1`, `xkphys-<cca>` and so on, with the window's cache attribute), up to six
+  instruction addresses as `evidence`, and `sure`. A `stack` range ends at a constant given to `$sp` and reaches down
+  the frames of the deepest chain of direct calls from the routine that sets it (a lower bound when that chain calls
+  indirectly or recurses). A `written` range is where stores resolve to constant addresses, merged when within 0x100
+  bytes of one another (not sure when a gap was bridged); it does not say whether the range is RAM or a device. A
+  `copy-target` range is a block copied to RAM and run there. Ranges are what the instructions touch at constant
+  addresses: the image may use more.
+- `measure` runs `build` in memory and counts how its code file matches another code file of the same image,
+  such as the one a corrections file made: routine starts and sizes, prototypes (a heldout file beside either is
+  counted), names, and data regions with their writable flags, including the regions where one says read-only and
+  the other writable.
 - `identify` prints one line per image (or one JSON object with `--json`): sha256, catalogue row or
   `uncatalogued`, byte order and any transform, container, banners with where each was found. It reads
   only the image and the catalogue and writes nothing.
@@ -346,6 +428,37 @@ retools/tools/re-run --ghidra-export IMAGE --sgi-prom MANIFEST [--program NAME] 
   are beside `--sn2-prom`. The OBJECT is the image the manifest describes. `--program` picks one of the manifest's Ghidra programs when there are several
   (each CPU payload of an IO4 container is its own program). `--facts` defaults to the `.prom.json` file's own tables and strings.
 
+- `bounds IMAGE` checks a routine map against the image's instructions and exits 1 when entries need correcting. The
+  map is `--map` (a code file of the same image) or what `symbols` would make, with `--corrections` applied first.
+  It follows each entry's branches, jumps and jump tables (`sltiu`-bounded, 32- or 64-bit entries, the base built
+  from constants or read from the image through `$gp`), and reports an entry that falls into or is branched to by
+  other routines (`merge`, or `tail` when several share it), a branch into the middle of another entry (`split`
+  and `tail`), and an entry nothing reaches that is not code (`remove`, or `trim` of the stack pops or text before
+  its first real word; `merge` instead when the entry before it branches into it). A path that reaches a word no MIPS IV CPU decodes has left the code: the entry is cut
+  there (`cut`), or removed when no code that runs calls it. An extent that runs into the next entry, as when a
+  `jr`'s delay slot is that entry's first word, is cut too. `--out` writes the findings, with any given through
+  `--corrections`, as a corrections file.
+- Corrections live beside the generated files as `software/firmware/<family>/corrections/<image>.toml`, keyed by the
+  image's sha256; `publish` and `symbols --corrections` apply them to the map before names are matched. The kinds
+  and the refusal of one that no longer fits are in `tools/prom/symbols/corrections.py`. A shared tail is written
+  as `"kind": "tail"` in the code file. `add` marks code the sweep missed (reached only through pointers or from
+  another segment) as a routine.
+- `abi IMAGE` prints, one JSON line per routine, what its instructions say about the calling convention (o32 or n32,
+  found from how the code saves `ra`): the argument registers it reads before writing, stack arguments, home-slot
+  stores that mark a variable argument list, whether `v0` leaves it written and whether callers read it.
+- `protos IMAGE` checks the prototypes of a facts file against that evidence and exits 1 on a contradiction (it reads
+  more argument registers than declared, or returns a value while declared void). With `--source` it drafts
+  prototypes for the routines the map names, restated in plain types and kept only where they agree with the code. `--draft` writes the given facts file back with those prototypes added to the routines that have none, so names and
+  settled prototypes already there are kept.
+- `dossier IMAGE` prints one text block per routine for whoever names it: the calling-convention evidence, the strings
+  it uses (those reached through the global pointer table too), its callers and callees by name, and with `--disasm`
+  (an `objdump -D` listing) its instructions. With `--like` a routine whose instructions agree with exactly one named
+  routine of another image, apart from addresses and large constants, says so. It reads only the image.
+- Facts live beside the corrections as `<image>.facts.toml` (names, prototypes, data, keyed by the image's sha256)
+  and `<image>.types.h`. `publish` applies them: a `name`, a `prototype` on each routine (a routine without a fact
+  gets one derived from the evidence where that settles it, and none where it does not), a `data` list, the header
+  and `<image>.heldout.json`, which lists a tenth of the source-settled routines (by a hash of the address) and
+  withholds them from the code file so a recovered prototype can be scored against them.
 - `publish --target REPO --source TREE` runs identify, unpack, facts and symbols for every image in the PROM index and
   writes `software/firmware/<family>/generated/<image>.prom.json` and `.code.json`, plus
   `software/firmware/generated-index.json` (image, family, sha256, version, which steps ran, tool commit), into REPO.
@@ -375,7 +488,11 @@ Two files per image:
   - `segments`: for each, container offset, stored and decoded length, compression, sha256, load and entry
     address, checks, and `regions`. A region is a run of the segment's bytes that loads at one address, with
     its true `offset` in the segment (the O2 firmware's chunks are each 8 bytes past their load-map record, so
-    the offset is not the address minus a base). Segment names are unique in a file and a segment's `parent`, when set, names another segment. A
+    the offset is not the address minus a base). A block the segment's code copies to RAM and runs there (the code
+    file's `linked` list, from the same detection) is a further region of its flat segment: `address` is where it runs,
+    `offset` and `length` say where its bytes are, `link_exact` and `grade` how it was found, and a segment with
+    no regions of its own is split by the analysis into `code`, `vectors` and `data` regions (see the code file's
+    `vectors`) before the block is added. Segment names are unique in a file and a segment's `parent`, when set, names another segment. A
     segment's `offset` is where it starts in the image file; an address's `offset` is the byte offset within the segment.
   - `tables`, `strings`, `assets`: defined, and empty until promkit produces them. Table and string entries
     carry an address and a grade; asset entries add a kind and an output file.
