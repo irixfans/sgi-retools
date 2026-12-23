@@ -208,7 +208,7 @@ fn addresses_of_known_data_become_symbols_after_windows_and_tables() {
     // an uncached view is the symbol plus the difference
     has(&t, "addr_of_mut!(g_81060000) as usize + 0x20000004");
     // the table read is decided on the original address
-    has(&t, "recomp_rt::be_read32( (::core::ptr::addr_of_mut!(g_81048000) as usize + 0x10)");
+    has(&t, "recomp_rt::be_read32((::core::ptr::addr_of_mut!(g_81048000) as usize + 0x10)");
     has(&t, "0x81070000");
     assert!(out.left.iter().any(|l| l == "global 0x81070000") && !out.left.iter().any(|l| l.contains("81060004")), "{:?}", out.left);
 }
@@ -257,4 +257,12 @@ fn the_low_word_of_a_cp0_static_is_the_register() {
 fn a_load_through_a_loaded_pointer_does_not_demand_a_const_one() {
     let (t, _) = run("", "**(a0 as usize as *mut *mut u32) as ::core::ffi::c_int");
     has(&t, "::core::ptr::read_volatile( ::core::ptr::read_volatile(arg0 as usize as *mut *mut u32).cast_const(), )");
+}
+
+#[test]
+fn locals_returns_and_updates_read_as_rust() {
+    let (t, _) = run("fn g(a: *mut u32);", "let mut a: u32 = 1; let mut b: u32 = 2; let mut c: u32 = 3; let mut d: u32 = 0; b = b | a; g(&raw mut c); g(::core::ptr::addr_of_mut!(d)); return (b + c + d) as ::core::ffi::c_int;");
+    has(&t, "let a: u32 = 1; let mut b: u32 = 2; let mut c: u32 = 3; let mut d: u32 = 0;");
+    has(&t, "b |= a;");
+    assert!(!t.contains("return"), "{t}");
 }

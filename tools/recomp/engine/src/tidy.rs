@@ -1,8 +1,10 @@
 //! Last passes: casts that say nothing, C strings, and tests and loops that read backwards.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 
 use proc_macro2::Span;
+use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
 use syn::{BinOp, Expr, Lit, LitInt, Stmt, UnOp, parse_quote};
 
@@ -90,6 +92,28 @@ impl Tidy<'_> {
     }
 }
 
+/// `x = x op y` as `x op= y`; only a plain variable is sure to be the same place both times.
+fn updated(a: &syn::ExprAssign) -> Option<Expr> {
+    let name = path_name(&a.left)?;
+    let Expr::Binary(b) = unparen(&a.right) else { return None };
+    if path_name(&b.left)? != name {
+        return None;
+    }
+    let op: BinOp = match b.op {
+        BinOp::Add(_) => parse_quote!(+=),
+        BinOp::Sub(_) => parse_quote!(-=),
+        BinOp::Mul(_) => parse_quote!(*=),
+        BinOp::BitOr(_) => parse_quote!(|=),
+        BinOp::BitAnd(_) => parse_quote!(&=),
+        BinOp::BitXor(_) => parse_quote!(^=),
+        BinOp::Shl(_) => parse_quote!(<<=),
+        BinOp::Shr(_) => parse_quote!(>>=),
+        _ => return None,
+    };
+    let (left, right) = (&a.left, &b.right);
+    Some(Expr::Binary(syn::ExprBinary { attrs: Vec::new(), left: left.clone(), op, right: right.clone() }))
+}
+
 fn breaks_only(block: &syn::Block) -> bool {
     matches!(block.stmts.as_slice(), [Stmt::Expr(Expr::Break(b), _)] if b.expr.is_none() && b.label.is_none())
 }
@@ -129,7 +153,7 @@ impl VisitMut for Tidy<'_> {
             Expr::Assign(a) => {
                 let left = self.env.type_of(&a.left);
                 self.unsuffix(&mut a.right, left);
-                None
+                updated(a)
             }
             Expr::MethodCall(m) if m.method.to_string().starts_with("wrapping_") => {
                 let receiver = self.env.type_of(&m.receiver);
@@ -184,6 +208,47 @@ impl VisitMut for Tidy<'_> {
     }
 }
 
+/// The variable a place belongs to; writing through a pointer does not change the pointer.
+fn root(e: &Expr) -> Option<String> {
+    match unparen(e) {
+        Expr::Field(f) => root(&f.base),
+        Expr::Index(i) => root(&i.expr),
+        other => path_name(other),
+    }
+}
+
+/// Every variable that is assigned or lent out mutably, so must stay `mut`.
+#[derive(Default)]
+struct Mutated(HashSet<String>);
+
+impl<'a> Visit<'a> for Mutated {
+    fn visit_expr(&mut self, e: &'a Expr) {
+        match e {
+            Expr::Assign(a) => self.0.extend(root(&a.left)),
+            Expr::Binary(b) if matches!(b.op, BinOp::AddAssign(_) | BinOp::SubAssign(_) | BinOp::MulAssign(_) | BinOp::DivAssign(_) | BinOp::RemAssign(_) | BinOp::BitXorAssign(_) | BinOp::BitAndAssign(_) | BinOp::BitOrAssign(_) | BinOp::ShlAssign(_) | BinOp::ShrAssign(_)) => {
+                self.0.extend(root(&b.left))
+            }
+            Expr::Reference(r) if r.mutability.is_some() => self.0.extend(root(&r.expr)),
+            Expr::RawAddr(r) if matches!(r.mutability, syn::PointerMutability::Mut(_)) => self.0.extend(root(&r.expr)),
+            // a method may take its receiver by `&mut`
+            Expr::MethodCall(m) => self.0.extend(root(&m.receiver)),
+            Expr::Macro(m) => self.0.extend(m.mac.tokens.clone().into_iter().map(|t| t.to_string())),
+            _ => {}
+        }
+        visit::visit_expr(self, e);
+    }
+}
+
+struct Unmut(HashSet<String>);
+
+impl VisitMut for Unmut {
+    fn visit_pat_ident_mut(&mut self, p: &mut syn::PatIdent) {
+        if p.by_ref.is_none() && !self.0.contains(&p.ident.to_string()) {
+            p.mutability = None;
+        }
+    }
+}
+
 pub fn function(f: &mut syn::ItemFn, env: &Env) {
     let result = match &f.sig.output {
         syn::ReturnType::Default => None,
@@ -191,6 +256,18 @@ pub fn function(f: &mut syn::ItemFn, env: &Env) {
     };
     let mut pass = Tidy { env, result: result.clone() };
     pass.visit_block_mut(&mut f.block);
+    if let Some(Stmt::Expr(last @ Expr::Return(_), semi)) = f.block.stmts.last_mut() {
+        let Expr::Return(r) = last else { unreachable!() };
+        match r.expr.take() {
+            Some(value) => (*last, *semi) = (*value, None),
+            None => drop(f.block.stmts.pop()),
+        }
+    }
+    let mut mutated = Mutated::default();
+    mutated.visit_block(&f.block);
+    let mut unmut = Unmut(mutated.0);
+    unmut.visit_block_mut(&mut f.block);
+    f.sig.inputs.iter_mut().for_each(|a| unmut.visit_fn_arg_mut(a));
     if let Some(Stmt::Expr(tail, None)) = f.block.stmts.last_mut() {
         pass.unsuffix(tail, result);
     }
