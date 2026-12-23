@@ -406,10 +406,11 @@ fn drop_unread(name: &str, args: &mut Vec<Value>) {
     if !name.ends_with("printf") {
         return;
     }
-    let Some((at, format)) = args.iter().enumerate().find_map(|(i, a)| match a {
-        Value::Text(t) if t.contains(&b'%') => Some((i, t)),
+    let texts = || args.iter().enumerate().filter_map(|(i, a)| match a {
+        Value::Text(t) => Some((i, t)),
         _ => None,
-    }) else {
+    });
+    let Some((at, format)) = texts().find(|(_, t)| t.contains(&b'%')).or_else(|| texts().next()) else {
         return;
     };
     let (mut read, mut open) = (0, false);
@@ -572,7 +573,9 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         let other_view = || callees.iter().find(|(at, _)| physical(**at) == physical(pc)).map(|(_, name)| name.clone());
         let name = callees.get(&pc).cloned().or_else(other_view).unwrap_or_else(|| format!("fn_{:x}", if abi == Abi::O32 { pc & 0xffff_ffff } else { pc }));
         let back = uc.reg_read(R::RA).unwrap_or(0);
-        if signatures.contains_key(&name) || !builtin(uc, &mut s, &name) {
+        // a compiler clears its own locals with memset, which the original need not
+        let frame = name == "memset" && STACK.contains(&physical(uc.reg_read(R::A0).unwrap_or(0))) && builtin(uc, &mut s, &name);
+        if !frame && (signatures.contains_key(&name) || !builtin(uc, &mut s, &name)) {
             let sig = signatures.get(&name).cloned().unwrap_or_default();
             let mut args = arguments(uc, &mut s, &loaded, abi, &sig);
             drop_unread(&name, &mut args);
@@ -984,6 +987,18 @@ mod tests {
     }
 
     #[test]
+    fn clearing_the_frame_is_not_a_call() {
+        // move s0,ra; addiu a0,sp,-64; li a2,16; jal helper; li a1,0; jr s0
+        let words = [0x03e0_8025, 0x27a4_ffc0, 0x2406_0010, 0x0c40_0400, 0x2405_0000, 0x0200_0008, NOP];
+        let segments = [(extend(AT), words.iter().flat_map(|w: &u32| w.to_be_bytes()).collect())];
+        let callees = HashMap::from([(extend(AT) + 0x1000, "memset".to_string())]);
+        let signatures = HashMap::from([("memset".to_string(), Signature { params: vec![u32::MAX.into(); 3], result: 0 })]);
+        let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
+        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0, fp_moves: false, indirect: None };
+        assert!(execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap().calls.is_empty());
+    }
+
+    #[test]
     fn a_format_says_how_many_of_a_printf_calls_arguments_count() {
         let text = |t: &str| Value::Text(t.as_bytes().to_vec());
         let trimmed = |name, mut args: Vec<Value>| {
@@ -995,6 +1010,8 @@ mod tests {
         assert_eq!(trimmed("kf_printf", vec![text("%llx\n"), junk.clone(), junk.clone()]), 2);
         // without a format to read, everything counts
         assert_eq!(trimmed("printf", vec![junk.clone(), junk.clone()]), 2);
+        // a format that converts nothing still ends what counts
+        assert_eq!(trimmed("sprintf", vec![Value::Stack, text("ver"), junk.clone(), junk.clone()]), 2);
         assert_eq!(trimmed("copy", vec![text("%d"), junk.clone(), junk]), 3);
     }
 
