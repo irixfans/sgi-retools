@@ -158,8 +158,9 @@ fn c_type(ty: &str, size: u64) -> String {
 
 /// The address and signedness in a name Ghidra makes up, such as `_DAT_81000000` or `iRambf000040`.
 fn made_up(name: &str) -> Option<(u64, bool)> {
-    let (prefix, digits) = match name.strip_prefix('_') {
-        Some(rest) => ("", rest.strip_prefix("DAT_").or_else(|| rest.strip_prefix("UNK_"))?),
+    let plain = name.strip_prefix('_').unwrap_or(name);
+    let (prefix, digits) = match plain.strip_prefix("DAT_").or_else(|| plain.strip_prefix("UNK_")) {
+        Some(digits) => ("", digits),
         None => name.split_once("Ram")?,
     };
     if !prefix.chars().all(|c| c.is_ascii_lowercase()) || digits.len() < 8 {
@@ -269,6 +270,14 @@ fn whole_tlb_reads(c: &str) -> String {
     out
 }
 
+/// Whether every use of `id` takes its address or a part at an offset, so no width is needed.
+fn only_addressed(c: &str, id: &str) -> bool {
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    c.match_indices(id)
+        .filter(|(at, _)| !c[..*at].ends_with(word) && !c[at + id.len()..].starts_with(word))
+        .all(|(at, _)| c[..at].ends_with('&') || c[at + id.len()..].starts_with("._"))
+}
+
 /// What one unit may refer to.
 pub struct Context<'a> {
     /// Every exported function's name and C signature.
@@ -324,7 +333,12 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     }
     for id in used.iter().filter(|id| !declared.contains(*id)) {
         let Some((address, signed)) = made_up(id) else { continue };
-        let Some(access) = accesses.iter().find(|a| hex(&a.address) == address) else { continue };
+        let Some(access) = accesses.iter().find(|a| hex(&a.address) == address) else {
+            if only_addressed(c, id) {
+                define(id, "undefined", address);
+            }
+            continue;
+        };
         let size = access.size;
         let known = globals.iter().find(|g| hex(&g.address) == address && g.size == size && !g.ty.starts_with("undefined"));
         let pointer = access.ty.as_deref().map(|t| c_type(t, size));
@@ -385,6 +399,9 @@ mod tests {
         assert!(unit.contains("#define uRambf000038 (*(volatile __typeof__(ulonglong) *)0xbf000038U)"));
         assert!(unit.contains("#define _DAT_81000000 (*(__typeof__(uint) *)0x81000000U)"));
         assert!(unit.contains("#define iRam0000000081000010 (*(__typeof__(short) *)0x81000010U)"));
+        // Taking an address needs no width.
+        let unit = build(&ctx, "me", "void me(void) { x = DAT_b4000000._4_4_; }", &[], &[]);
+        assert!(unit.contains("#define DAT_b4000000 (*(__typeof__(undefined) *)0xb4000000U)"));
         // No width, no declaration: better a compile error than a guess.
         assert!(!unit.contains("#define lRam81000020") && !unit.contains("#define uRegister"));
     }
