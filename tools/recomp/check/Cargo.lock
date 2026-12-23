@@ -348,7 +348,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "unicorn-engine"
 version = "2.1.5"
-source = "git+https://github.com/jamesbraid/unicorn?rev=fffde517af9400c2ccc51defd656c7e57bddf145#fffde517af9400c2ccc51defd656c7e57bddf145"
+source = "git+https://github.com/jamesbraid/unicorn?rev=69fca4da572f047e4cd9e4fc2c73cab88a092718#69fca4da572f047e4cd9e4fc2c73cab88a092718"
 dependencies = [
  "bindgen",
  "cc",
@@ -360,7 +360,7 @@ dependencies = [
 [[package]]
 name = "unicorn-engine-sys"
 version = "2.1.5"
-source = "git+https://github.com/jamesbraid/unicorn?rev=fffde517af9400c2ccc51defd656c7e57bddf145#fffde517af9400c2ccc51defd656c7e57bddf145"
+source = "git+https://github.com/jamesbraid/unicorn?rev=69fca4da572f047e4cd9e4fc2c73cab88a092718#69fca4da572f047e4cd9e4fc2c73cab88a092718"
 dependencies = [
  "bindgen",
  "cc",
