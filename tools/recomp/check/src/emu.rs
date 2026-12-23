@@ -132,6 +132,8 @@ pub struct Trace {
     pub device: Vec<Access>,
     /// Coprocessor writes, TLB and cache operations in order: the instruction without its GPR, and its operand.
     pub privileged: Vec<(u32, u64)>,
+    /// Returned or stored words that point at text in the loaded bytes.
+    pub texts: HashMap<u64, Vec<u8>>,
     /// Bytes left written in memory outside the stack.
     pub ram: BTreeMap<u64, u8>,
 }
@@ -423,7 +425,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let e = |x| anyhow!("unicorn: {x:?}");
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | Mode::BIG_ENDIAN).map_err(e)?;
     uc.ctl_set_cpu_model(Mips64CpuModel::R10000 as i32).map_err(e)?;
-    let trace = Trace { end: End::Limit, calls: Vec::new(), device: Vec::new(), privileged: Vec::new(), ram: BTreeMap::new() };
+    let trace = Trace { end: End::Limit, calls: Vec::new(), device: Vec::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new() };
     let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new() }));
     let mut loaded = Vec::new();
     {
@@ -513,6 +515,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     })
     .map_err(e)?;
 
+    let loaded_after = loaded.clone();
     let s = state.clone();
     let body = side.body.clone();
     let abi = side.abi;
@@ -572,21 +575,48 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         (Ok(()), _) => End::Limit,
         (Err(x), pc) => End::Fault(format!("{x:?} at {pc:#x}")),
     };
+    let mut words: Vec<u64> = state.borrow().trace.ram.keys().filter(|&&k| k % 4 == 0).filter_map(|&k| word(&state.borrow().trace.ram, k)).collect();
+    if let End::Returned(v0, v1) = end {
+        words.extend([v0, v1].map(|v| v & 0xffff_ffff));
+    }
+    let mut texts = HashMap::new();
+    for w in words {
+        // shorter runs of printable bytes turn up in any data
+        if let Value::Text(t) = value(&mut uc, &loaded_after, w) {
+            if t.len() >= 4 {
+                texts.insert(w, t);
+            }
+        }
+    }
     drop(uc);
+    state.borrow_mut().trace.texts = texts;
     let mut trace = Rc::try_unwrap(state).map_err(|_| anyhow!("hooks outlived the engine"))?.into_inner().trace;
     trace.end = end;
     Ok(trace)
 }
 
-/// The lowest written byte that differs, where two stored stack addresses count as equal.
-fn first_write_apart(original: &BTreeMap<u64, u8>, rewrite: &BTreeMap<u64, u8>) -> Option<u64> {
+/// The word stored at `at`, when all four of its bytes were written.
+fn word(ram: &BTreeMap<u64, u8>, at: u64) -> Option<u64> {
+    (0..4).try_fold(0u64, |w, i| Some(w << 8 | u64::from(*ram.get(&(at + i))?)))
+}
+
+/// Each build keeps its own copy of a string literal, so what two pointers to text point at is compared.
+fn same_text(original: &Trace, rewrite: &Trace, a: u64, b: u64) -> bool {
+    let text = original.texts.get(&(a & 0xffff_ffff));
+    text.is_some() && text == rewrite.texts.get(&(b & 0xffff_ffff))
+}
+
+/// The lowest written byte that differs, where two stored stack addresses, or pointers to the same text,
+/// count as equal.
+fn first_write_apart(before: &Trace, after: &Trace) -> Option<u64> {
+    let (original, rewrite) = (&before.ram, &after.ram);
+    let text = |at: u64| word(original, at).zip(word(rewrite, at)).is_some_and(|(a, b)| same_text(before, after, a, b));
     // Each build lays out its own frames, so only the fact of pointing into the stack is comparable.
     let stack = |ram: &BTreeMap<u64, u8>, at: u64| {
-        let word = (0..4).try_fold(0u64, |w, i| Some(w << 8 | u64::from(*ram.get(&(at + i))?)));
-        word.is_some_and(|w| w >> 30 == 2 && STACK.contains(&(w & 0x1fff_ffff)))
+        word(ram, at).is_some_and(|w| w >> 30 == 2 && STACK.contains(&(w & 0x1fff_ffff)))
     };
     let keys = original.keys().chain(rewrite.keys());
-    keys.filter(|&&k| original.get(&k) != rewrite.get(&k) && !(stack(original, k & !3) && stack(rewrite, k & !3))).min().copied()
+    keys.filter(|&&k| original.get(&k) != rewrite.get(&k) && !(stack(original, k & !3) && stack(rewrite, k & !3)) && !text(k & !3)).min().copied()
 }
 
 /// The first difference a caller or a device could tell apart, as a short cause.
@@ -595,7 +625,7 @@ pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> O
         (End::Returned(a0, a1), End::Returned(b0, b1)) => {
             let pair = abi == Abi::O32 && result == u64::MAX;
             let whole = |v0: u64, v1: u64| if pair { v0 << 32 | v1 & 0xffff_ffff } else { v0 };
-            if whole(*a0, *a1) & result != whole(*b0, *b1) & result {
+            if whole(*a0, *a1) & result != whole(*b0, *b1) & result && !same_text(original, rewrite, *a0, *b0) {
                 return Some("return value");
             }
         }
@@ -611,7 +641,7 @@ pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> O
         Some("device accesses")
     } else if original.privileged != rewrite.privileged {
         Some("coprocessor effects")
-    } else if first_write_apart(&original.ram, &rewrite.ram).is_some() {
+    } else if first_write_apart(original, rewrite).is_some() {
         Some("memory writes")
     } else {
         None
@@ -645,7 +675,7 @@ pub fn detail(original: &Trace, rewrite: &Trace, cause: &str) -> String {
             format!("effect {n}: {:x?} | {:x?}", original.privileged.get(n), rewrite.privileged.get(n))
         }
         "memory writes" => {
-            let at = first_write_apart(&original.ram, &rewrite.ram);
+            let at = first_write_apart(original, rewrite);
             at.map_or(String::new(), |a| format!("byte {a:#x}: {:x?} | {:x?}", original.ram.get(&a), rewrite.ram.get(&a)))
         }
         _ => format!("{:x?} | {:x?}", original.end, rewrite.end),

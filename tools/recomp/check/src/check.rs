@@ -343,6 +343,16 @@ mod tests {
     }
 
     #[test]
+    fn pointers_to_the_same_text_are_the_same_result() {
+        // lui v0,0x8100; addiu v0,v0,24; sw v0,0(a0); jr ra; nop; nop; then "hello"
+        let code = [0x3c02_8100, 0x2442_0018, 0xac82_0000, 0x03e0_0008, 0, 0];
+        let unit = |text: &str| format!("#[no_mangle]\npub unsafe extern \"C\" fn caller(to: *mut i32) -> i32 {{ let p = c\"{text}\".as_ptr() as i32; core::ptr::write_volatile(to, p); p }}\n");
+        let checked = |text: &str| verdict_of(None, &code, b"hello\0\0\0", &unit(text), text, &Extra::default());
+        assert_eq!(checked("hello"), Verdict::Pass);
+        assert!(matches!(checked("other"), Verdict::Differs(..)));
+    }
+
+    #[test]
     fn a_global_named_for_its_address_or_by_the_facts_is_that_datum() {
         // lui v0,0x8100; lw v0,16(v0); jr ra; nop; then the datum
         let code = [0x3c02_8100, 0x8c42_0010, 0x03e0_0008, 0];
