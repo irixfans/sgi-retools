@@ -35,14 +35,30 @@ fn declares_something(header: &str) -> bool {
     }
 }
 
+/// A generic `int` says only that a register is passed or returned, and on n64 it holds 64 bits.
+fn widen(prototype: &str) -> String {
+    let mut parts = prototype.split("int a");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let digits = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let generic = digits > 0 && part[digits..].starts_with([',', ')']) && out.ends_with(['(', ' ']);
+        out += if generic { "long a" } else { "int a" };
+        out += part;
+    }
+    match out.strip_prefix("int ") {
+        Some(rest) if !rest.starts_with('*') => format!("long {rest}"),
+        _ => out,
+    }
+}
+
 /// The `--types` spec: the chips header, typed data and prototypes.
-pub fn types_spec(facts: &Facts, pairs: &BTreeSet<u64>) -> Value {
+pub fn types_spec(facts: &Facts, pairs: &BTreeSet<u64>, n64: bool) -> Value {
     let prototypes: Vec<Value> = facts
         .routines
         .iter()
         // A prototype is applied after the retype rules and would undo a pair result the binary shows.
         .filter(|r| !pairs.contains(&r.address))
-        .filter_map(|r| r.prototype.as_ref().map(|p| json!({"address": format!("{:#x}", r.address), "prototype": p})))
+        .filter_map(|r| r.prototype.as_ref().map(|p| json!({"address": format!("{:#x}", r.address), "prototype": if n64 { widen(p) } else { p.clone() }})))
         .collect();
     json!({
         "headers": facts.types.as_deref().filter(|t| declares_something(t)).map(|_| vec!["types.h"]).unwrap_or_default(),
@@ -161,7 +177,7 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     } else {
         BTreeSet::new()
     };
-    std::fs::write(input.join("types.json"), types_spec(facts, &pairs).to_string())?;
+    std::fs::write(input.join("types.json"), types_spec(facts, &pairs, image.abi == "n64").to_string())?;
     let mut args: Vec<String> = vec![
         "--ghidra-export".into(),
         format!("in/{name}"),
@@ -331,10 +347,10 @@ mod tests {
     #[test]
     fn spec_names_the_header_only_when_chips_has_one() {
         let mut facts = Facts { routines: vec![routine(0x1000, "a", Some("int a(void)"))], ..Facts::default() };
-        assert_eq!(types_spec(&facts, &BTreeSet::new())["headers"], json!([]));
-        assert_eq!(types_spec(&facts, &BTreeSet::new())["prototypes"][0]["prototype"], "int a(void)");
+        assert_eq!(types_spec(&facts, &BTreeSet::new(), false)["headers"], json!([]));
+        assert_eq!(types_spec(&facts, &BTreeSet::new(), false)["prototypes"][0]["prototype"], "int a(void)");
         facts.types = Some("typedef int x;".into());
-        assert_eq!(types_spec(&facts, &BTreeSet::new())["headers"], json!(["types.h"]));
+        assert_eq!(types_spec(&facts, &BTreeSet::new(), false)["headers"], json!(["types.h"]));
     }
 
     #[test]
@@ -350,5 +366,12 @@ mod tests {
         let status: Vec<_> = rows.iter().map(|(r, c)| (r.status, c.is_some())).collect();
         assert_eq!(status, [("ok", true), ("failed", false), ("missing", false)]);
         assert_eq!(extra, [0x2000]);
+    }
+
+    #[test]
+    fn a_generic_argument_keeps_its_whole_register_on_n64() {
+        assert_eq!(widen("int f(int a0, char *a1, int a2)"), "long f(long a0, char *a1, long a2)");
+        assert_eq!(widen("int *g(void)"), "int *g(void)");
+        assert_eq!(widen("void g(int count, int a1x)"), "void g(int count, int a1x)");
     }
 }
