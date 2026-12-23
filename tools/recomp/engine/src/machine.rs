@@ -316,6 +316,30 @@ impl Machine<'_> {
         }
     }
 
+    /// The CP0 static whose low word this pointer names: Ghidra's `Status._4_4_`, big-endian.
+    fn low_word(&self, pointer: &Expr) -> Option<String> {
+        let Expr::Cast(word) = unparen(pointer) else { return None };
+        let Expr::MethodCall(m) = unparen(&word.expr) else { return None };
+        if m.method != "offset" || self.constant(m.args.first()?) != Some(4) {
+            return None;
+        }
+        let Expr::Cast(bytes) = unparen(&m.receiver) else { return None };
+        let Expr::RawAddr(address) = unparen(&bytes.expr) else { return None };
+        path_name(&address.expr).filter(|n| self.statics.contains_key(n))
+    }
+
+    fn cp0_low(&self, name: &str, write: Option<&Expr>) -> Option<Expr> {
+        let register = self.rules.cp0.registers.get(name)?.to_string();
+        let key = if write.is_some() { "write32" } else { "read32" };
+        let mut call = self.rules.cp0.calls.get(key)?.replace("{0}", &register);
+        if let Some(value) = write {
+            call = call.replace("{a1}", &quote::quote!(#value).to_string());
+            return syn::parse_str(&call).ok();
+        }
+        let call: Expr = syn::parse_str(&call).ok()?;
+        Some(parse_quote!((#call as u32)))
+    }
+
     fn cp0(&self, name: &str, write: Option<Expr>) -> Option<Expr> {
         let register = self.rules.cp0.registers.get(name)?;
         let declared = self.statics.get(name)?;
@@ -479,6 +503,8 @@ impl VisitMut for Machine<'_> {
                 self.visit_expr_mut(&mut a.right);
                 if let Some(name) = path_name(&a.left).filter(|n| self.statics.contains_key(n)) {
                     self.cp0(&name, Some((*a.right).clone()))
+                } else if let Some(name) = deref_of(&a.left).and_then(|p| self.low_word(p)) {
+                    self.cp0_low(&name, Some(&a.right))
                 } else {
                     let stored = deref_of(&a.left).cloned().and_then(|p| self.store(&p, &a.right, None));
                     if stored.is_none() {
@@ -490,11 +516,27 @@ impl VisitMut for Machine<'_> {
             Expr::Binary(b) if compound(&b.op).is_some() => {
                 self.visit_expr_mut(&mut b.right);
                 let op = compound(&b.op);
+                if let Some(name) = deref_of(&b.left).and_then(|p| self.low_word(p)) {
+                    let (read, value) = (self.cp0_low(&name, None), &b.right);
+                    let new = read.and_then(|read| self.cp0_low(&name, Some(&Expr::Binary(syn::ExprBinary {
+                        attrs: Vec::new(),
+                        left: Box::new(read),
+                        op: op.expect("guarded by the arm"),
+                        right: value.clone(),
+                    }))));
+                    if let Some(new) = new {
+                        *e = new;
+                    }
+                    return;
+                }
                 let stored = deref_of(&b.left).cloned().and_then(|p| self.store(&p, &b.right, op));
                 if stored.is_none() {
                     self.place(&mut b.left);
                 }
                 stored
+            }
+            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) && self.low_word(&u.expr).is_some() => {
+                self.low_word(&u.expr).and_then(|n| self.cp0_low(&n, None))
             }
             Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => {
                 self.visit_expr_mut(&mut u.expr);

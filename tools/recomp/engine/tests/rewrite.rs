@@ -242,3 +242,13 @@ fn pointer_accesses_are_volatile_so_rustc_keeps_their_widths() {
     has(&t, "let r = &raw mut *p;");
     has(&t, "::core::ptr::write_volatile(&raw mut (*(p as *mut [u8; 2]))[1], 0);");
 }
+
+#[test]
+fn the_low_word_of_a_cp0_static_is_the_register() {
+    let at = "*((&raw mut Status as *mut i8).offset(4 as isize) as *mut u32)";
+    let (t, _) = run("static mut Status: ::core::ffi::c_ulonglong;", &format!("let x = {at}; {at} = x | 1; {at} |= 2; 0"));
+    has(&t, "let x = (recomp_rt::mfc0::<12>() as u32);");
+    has(&t, "recomp_rt::mtc0::<12>(x | 1);");
+    has(&t, "recomp_rt::mtc0::<12>((recomp_rt::mfc0::<12>() as u32) | 2);");
+    assert!(!t.contains("Status"), "{t}");
+}
