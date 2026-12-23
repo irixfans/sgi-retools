@@ -7,7 +7,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use object::{Object, ObjectSection, ObjectSymbol};
 
-use crate::emu::{Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, mix, plausible};
+use crate::emu::{Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, mix, plausible, keeps_data_in_fp};
 use crate::unit::{self, Unit};
 
 /// The rustc target, CPU and ISA features of an image's ABI. The targets turn release 2 on by their own
@@ -232,6 +232,13 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
     };
     let mut callees = image.names.clone();
     callees.extend(rewrite.stubs.clone());
+    let body: Vec<u32> = image
+        .segments
+        .iter()
+        .find(|(at, bytes)| (*at..*at + bytes.len() as u64).contains(&address))
+        .map(|(at, bytes)| bytes[(address - at) as usize..].chunks_exact(4).take(size as usize / 4).map(|w| u32::from_be_bytes(w.try_into().unwrap())).collect())
+        .unwrap_or_default();
+    let fp_moves = keeps_data_in_fp(&body);
     let original = Side {
         abi: image.abi,
         segments: &image.segments,
@@ -240,6 +247,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         callees: &image.names,
         signatures: &unit.externs,
         gp: image.gp,
+        fp_moves,
     };
     let translated = Side {
         abi: image.abi,
@@ -249,6 +257,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         callees: &callees,
         signatures: &unit.externs,
         gp: image.gp,
+        fp_moves,
     };
     let real = image.recorded.get(&address).map_or(&[][..], Vec::as_slice).iter().enumerate().map(|(n, r)| Case {
         args: r.args.clone(),

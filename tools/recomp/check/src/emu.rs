@@ -44,6 +44,16 @@ pub struct Side<'a> {
     pub signatures: &'a HashMap<String, Signature>,
     /// The image's $gp, which its code loads addresses through; 0 where it sets none.
     pub gp: u64,
+    /// Whether moves to and from FP registers are compared, as `keeps_data_in_fp` of the original says.
+    pub fp_moves: bool,
+}
+
+/// Whether a routine moves raw values through FP registers and does no floating point. In one that does, the
+/// compiler's choice of registers is free and the moves cannot be compared.
+pub fn keeps_data_in_fp(body: &[u32]) -> bool {
+    let moves = |w: &u32| w >> 26 == 17 && matches!(w >> 21 & 31, 0 | 1 | 4 | 5);
+    let float = |w: &u32| (w >> 26 == 17 && w >> 21 & 31 >= 8) || matches!(w >> 26, 49 | 53 | 57 | 61);
+    body.iter().any(moves) && !body.iter().any(float)
 }
 
 #[derive(Clone)]
@@ -366,7 +376,7 @@ fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: 
 }
 
 /// What the instruction at `pc` does to the processor, which leaves no other trace.
-fn privileged(uc: &mut Unicorn<()>, pc: u64) -> Option<(u32, u64)> {
+fn privileged(uc: &mut Unicorn<()>, pc: u64, fp_moves: bool) -> Option<(u32, u64)> {
     let mut bytes = [0; 4];
     uc.mem_read(physical(pc), &mut bytes).ok()?;
     let w = u32::from_be_bytes(bytes);
@@ -377,6 +387,9 @@ fn privileged(uc: &mut Unicorn<()>, pc: u64) -> Option<(u32, u64)> {
         (16, 5) => Some((w & !(31 << 16), register(w >> 16))),
         // tlbr, tlbwi, tlbwr, tlbp
         (16, 16) if matches!(w & 63, 1 | 2 | 6 | 8) => Some((w, 0)),
+        // mfc1, dmfc1, mtc1, dmtc1
+        (17, 0 | 1) if fp_moves => Some((w & !(31 << 16), 0)),
+        (17, 4 | 5) if fp_moves => Some((w & !(31 << 16), register(w >> 16))),
         // cache
         (47, base) => Some((w & 0xfc1f_0000, register(base).wrapping_add(w as i16 as u64))),
         _ => None,
@@ -529,6 +542,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let s = state.clone();
     let body = side.body.clone();
     let abi = side.abi;
+    let fp_moves = side.fp_moves;
     let recorded = case.recorded.clone();
     let (callees, signatures) = (side.callees.clone(), side.signatures.clone());
     uc.add_code_hook(1, 0, move |uc, pc, _| {
@@ -538,7 +552,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             let _ = uc.emu_stop();
             return;
         }
-        if let Some(effect) = privileged(uc, pc) {
+        if let Some(effect) = privileged(uc, pc, fp_moves) {
             s.trace.privileged.push(effect);
         }
         if within(&body, pc) {
@@ -757,7 +771,8 @@ mod tests {
         let callees = HashMap::from([(extend(0x8100_1000), "helper".to_string())]);
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u32::MAX.into()], result: u32::MAX.into() })]);
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
-        let side = Side { abi, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0 };
+        let fp_moves = keeps_data_in_fp(words);
+        let side = Side { abi, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0, fp_moves };
         execute(&side, case).unwrap()
     }
 
@@ -790,6 +805,17 @@ mod tests {
         // move t0,ra; li t9,0xa1001000; jalr t9; jr t0
         let t = run(&[0x03e0_4025, 0x3c19_a100, 0x3739_1000, 0x0320_f809, NOP, 0x0100_0008, NOP], 0);
         assert_eq!(t.calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["helper"]);
+    }
+
+    #[test]
+    fn a_routine_that_only_stores_in_fp_registers_has_those_moves_compared() {
+        // mtc1 a0,$f12; dmfc1 v0,$f13
+        let moves = [0x4484_6000, 0x4422_6800, JR_RA, NOP];
+        assert!(keeps_data_in_fp(&moves));
+        assert_eq!(run(&moves, 5).privileged, [(0x4480_6000, 5), (0x4420_6800, 0)]);
+        // add.s: real floating point, where the compiler's choice of registers is free
+        assert!(!keeps_data_in_fp(&[0x4484_6000, 0x4600_6000, JR_RA]));
+        assert!(run(&[0x4484_6000, 0x4600_6000, JR_RA, NOP], 5).privileged.is_empty());
     }
 
     #[test]
@@ -908,7 +934,7 @@ mod tests {
         let callees = HashMap::from([(HIGH + 0x1000, "helper".to_string())]);
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u64::MAX], result: u64::MAX })]);
         let body = HIGH..HIGH + 4 * words.len() as u64;
-        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH, body, callees: &callees, signatures: &signatures, gp: 0 };
+        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH, body, callees: &callees, signatures: &signatures, gp: 0, fp_moves: false };
         execute(&side, &Case { args: vec![a0], seed: 7, recorded: None }).unwrap()
     }
 
@@ -930,7 +956,7 @@ mod tests {
         assert_eq!(global_pointer(&built), 0x1fc0_7ff0);
         let segments = [(HIGH, bytes)];
         let (callees, signatures) = (HashMap::new(), HashMap::new());
-        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH + 16, body: HIGH..HIGH + 24, callees: &callees, signatures: &signatures, gp: HIGH };
+        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH + 16, body: HIGH..HIGH + 24, callees: &callees, signatures: &signatures, gp: HIGH, fp_moves: false };
         let end = execute(&side, &Case { args: Vec::new(), seed: 7, recorded: None }).unwrap().end;
         assert!(matches!(end, End::Returned(1234, _)), "{end:?}");
     }
