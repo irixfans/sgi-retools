@@ -29,7 +29,7 @@ pub struct Access {
 const CP0: &[&str] = &[
     "Index", "Random", "EntryLo0", "EntryLo1", "Context", "PageMask", "Wired", "BadVAddr", "Count", "EntryHi",
     "Compare", "Status", "Cause", "EPC", "PRId", "Config", "LLAddr", "WatchLo", "WatchHi", "XContext", "ErrCtl",
-    "CacheErr", "TagLo", "TagHi", "ErrorEPC",
+    "CacheErr", "TagLo", "TagHi", "ErrorEPC", "HWREna", "cop0_reg21", "cop0_reg22", "Debug", "DEPC", "PerfCnt", "DESAVE",
 ];
 
 /// Rewrites Ghidra's `name._offset_size_` as a cast, which is not C otherwise.
@@ -411,6 +411,17 @@ mod tests {
     fn a_register_printed_as_two_halves_is_the_register() {
         let c = "setCopReg(0,CONCAT44(uRegister000020e8,TagHi),x); y = CONCAT44(uRegister00002060,Status); z = CONCAT44(a,b);";
         assert_eq!(whole_registers(c), "setCopReg(0,TagHi,x); y = Status; z = CONCAT44(a,b);");
+    }
+
+    #[test]
+    fn every_coprocessor_register_ghidra_names_is_declared() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 4 };
+        let c = "void me(void) { x = HWREna + cop0_reg21 + cop0_reg22 + Debug + DEPC + PerfCnt + DESAVE; }";
+        let unit = build(&ctx, "me", c, &[], &[]);
+        for name in ["HWREna", "cop0_reg21", "cop0_reg22", "Debug", "DEPC", "PerfCnt", "DESAVE"] {
+            assert!(unit.contains(&format!("extern volatile unsigned long long {name};")), "{name}");
+        }
     }
 
     #[test]
