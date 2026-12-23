@@ -55,6 +55,11 @@ fn in_container(image: &str, dir: &Path, command: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// c2rust renames a C `main` to `main_0`; the routine keeps the name its callers use.
+fn restore_main(rs: &str) -> String {
+    rs.replace("main_0(", "main(")
+}
+
 /// Why a routine did not make it through, or None when its Rust type-checks.
 fn failure(name: &str, rs: Option<&str>, c2rust_log: &str, typed: bool, rustc_log: &str) -> Option<String> {
     // c2rust leaves out what clang could not parse and still writes the routine.
@@ -199,7 +204,12 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     for row in &routines {
         let stem = format!("r_{}", &row.address[2..]);
         let read = |suffix: &str| std::fs::read_to_string(out.join(format!("{stem}{suffix}")));
-        let rs = read(".rs").ok();
+        let mut rs = read(".rs").ok();
+        // callers are renamed as well as the routine
+        if let Some(text) = rs.as_mut().filter(|t| t.contains("main_0(")) {
+            *text = restore_main(text);
+            std::fs::write(out.join(format!("{stem}.rs")), text.as_bytes())?;
+        }
         emitted += usize::from(rs.as_deref().is_some_and(|rs| defines(rs, &row.name)));
         let typed = out.join(format!("{stem}.rs.typed")).exists();
         let c2rust_log = read(".c.log").unwrap_or_default();
@@ -318,5 +328,12 @@ mod tests {
         assert!(defines("pub unsafe extern \"C\" fn f(a: i32) -> i32 { a }", "f"));
         assert!(!defines("extern \"C\" { fn f(a: i32) -> i32; }", "f"));
         assert!(!defines("fn ff() {}", "f"));
+    }
+
+    #[test]
+    fn a_routine_called_main_keeps_its_name() {
+        let rs = restore_main("pub unsafe extern \"C\" fn main_0() { main_0(); }");
+        assert_eq!(rs, "pub unsafe extern \"C\" fn main() { main(); }");
+        assert!(defines(&rs, "main"));
     }
 }
