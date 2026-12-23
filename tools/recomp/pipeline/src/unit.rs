@@ -230,6 +230,21 @@ fn respell(c: &str, globals: &[Global]) -> String {
     c
 }
 
+/// Ghidra names only the low half of a 64-bit coprocessor register, and prints its other half as a register
+/// of no name joined to it.
+fn whole_registers(c: &str) -> String {
+    const HEAD: &str = "CONCAT44(uRegister";
+    let mut parts = c.split(HEAD);
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        match part.split_once(',').and_then(|(_, rest)| rest.split_once(')')) {
+            Some((register, rest)) => out.extend([register, rest]),
+            None => out.extend([HEAD, part]),
+        }
+    }
+    out
+}
+
 /// What one unit may refer to.
 pub struct Context<'a> {
     /// Every exported function's name and C signature.
@@ -242,7 +257,7 @@ pub struct Context<'a> {
 
 /// The translation unit for the routine `name` whose Ghidra C is `c`.
 pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &[Access]) -> String {
-    let c = &respell(c, globals);
+    let c = &whole_registers(&respell(c, globals));
     let used = identifiers(c);
     let mut out = String::from(PRELUDE);
     if let Some(types) = ctx.types {
@@ -390,6 +405,12 @@ mod tests {
         assert!(unit.contains("extern volatile unsigned long long Status;"));
         // Three bytes have no C type.
         assert!(unit.contains("x = uStack_8._1_3_;"));
+    }
+
+    #[test]
+    fn a_register_printed_as_two_halves_is_the_register() {
+        let c = "setCopReg(0,CONCAT44(uRegister000020e8,TagHi),x); y = CONCAT44(uRegister00002060,Status); z = CONCAT44(a,b);";
+        assert_eq!(whole_registers(c), "setCopReg(0,TagHi,x); y = Status; z = CONCAT44(a,b);");
     }
 
     #[test]
