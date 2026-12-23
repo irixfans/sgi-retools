@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::asm;
 use crate::config::Image;
-use crate::facts::{Facts, Routine, parse_hex};
+use crate::facts::{Facts, Linked, Routine, parse_hex};
 use crate::second::load_image;
 use crate::translate::{header, lost_result};
 
@@ -155,6 +155,7 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
             "unpack".into(),
         ],
     )?;
+    add_linked(&paths.work.join(format!("unpack/{name}.prom.json")), &facts.linked)?;
     let pairs = if image.abi == "o32" {
         let ranges: Vec<(u64, u64)> = facts.routines.iter().map(|r| (r.address, r.size)).collect();
         asm::pair_results(&load_image(&paths.work.join("unpack"), name)?.0, &ranges)
@@ -235,6 +236,32 @@ fn wide_params(export: &Export) -> Vec<String> {
     rules
 }
 
+/// Map each linked block a second time, where it runs, so calls into it find code.
+fn add_linked(manifest: &Path, linked: &[Linked]) -> Result<()> {
+    if linked.is_empty() {
+        return Ok(());
+    }
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(manifest)?)?;
+    for block in linked {
+        let segments = doc["segments"].as_array_mut().context("the manifest has no segments")?;
+        let (segment, load) = segments
+            .iter_mut()
+            .filter_map(|s| Some((parse_hex(s["load"].as_str()?).ok()?, parse_hex(s["length"].as_str()?).ok()?, s)))
+            .find(|&(load, length, _)| (load..load + length).contains(&block.rom))
+            .map(|(load, _, s)| (s, load))
+            .with_context(|| format!("no segment holds the linked block at {:#x}", block.rom))?;
+        let whole = json!({"name": segment["name"], "address": segment["load"], "offset": "0x0", "length": segment["length"], "kind": "code"});
+        let regions = segment["regions"].as_array_mut().context("a segment has no regions list")?;
+        if regions.is_empty() {
+            regions.push(whole);
+        }
+        regions.push(json!({"name": format!("linked_{:x}", block.link), "address": format!("{:#x}", block.link),
+            "offset": format!("{:#x}", block.rom - load), "length": format!("{:#x}", block.length), "kind": "code"}));
+    }
+    std::fs::write(manifest, serde_json::to_string_pretty(&doc)?)?;
+    Ok(())
+}
+
 fn write(facts: &Facts, export: &Export, out: &Path) -> Result<()> {
     if out.exists() {
         std::fs::remove_dir_all(out)?;
@@ -263,6 +290,17 @@ fn write(facts: &Facts, export: &Export, out: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linked_block_is_mapped_where_it_runs() {
+        let path = std::env::temp_dir().join(format!("sgi-linked-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"segments":[{"name":"post1","load":"0xbfc04400","length":"0x4000","regions":[]}]}"#).unwrap();
+        add_linked(&path, &[Linked { rom: 0xbfc0_6fd0, length: 0x20, link: 0xa000_4000 }]).unwrap();
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let regions = doc["segments"][0]["regions"].as_array().unwrap();
+        assert_eq!((regions.len(), regions[1]["address"].as_str(), regions[1]["offset"].as_str()), (2, Some("0xa0004000"), Some("0x2bd0")));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn narrows_arguments_one_register_cannot_pass() {
