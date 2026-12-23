@@ -21,6 +21,7 @@ pub struct Rules {
     pub symbols: Vec<(u64, u64)>,
     pub privileged: BTreeMap<String, String>,
     pub cp0: Cp0,
+    pub access64: Option<Access64>,
     pub attributes: Vec<Attributes>,
     /// `[[struct]]` rules are read but not applied yet.
     pub structs: usize,
@@ -49,6 +50,14 @@ pub struct Data {
     pub start: u64,
     pub end: u64,
     pub read: String,
+}
+
+/// The runtime's single-instruction 64-bit load and store, for a 32-bit image whose compiler splits them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Access64 {
+    pub read: String,
+    pub write: String,
 }
 
 #[derive(Debug, Default)]
@@ -89,6 +98,7 @@ struct File {
     #[serde(default)]
     privileged: BTreeMap<String, String>,
     cp0: Option<FileCp0>,
+    access64: Option<Access64>,
     #[serde(default)]
     attributes: Vec<FileAttributes>,
 }
@@ -254,6 +264,7 @@ impl Rules {
             self.symbols.push((hex(&s.start)?, hex(&s.size)?));
         }
         self.privileged.extend(file.privileged);
+        self.access64 = file.access64.or_else(|| self.access64.take());
         if let Some(cp0) = file.cp0 {
             for (key, call) in [("read32", cp0.read32), ("write32", cp0.write32), ("read64", cp0.read64), ("write64", cp0.write64)] {
                 if let Some(call) = call {

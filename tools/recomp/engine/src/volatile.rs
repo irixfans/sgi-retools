@@ -3,9 +3,14 @@
 use syn::visit_mut::{self, VisitMut};
 use syn::{BinOp, Expr, UnOp, parse_quote};
 
-use crate::ty::unparen;
+use crate::rules::Access64;
+use crate::ty::{Env, Ty, unparen};
 
-pub struct Volatile;
+pub struct Volatile<'a> {
+    pub env: &'a Env,
+    /// Used only where a 64-bit access would otherwise be split.
+    pub access64: Option<&'a Access64>,
+}
 
 fn is_load(call: &syn::ExprCall) -> bool {
     matches!(&*call.func, Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "read_volatile"))
@@ -22,7 +27,26 @@ fn through_pointer(e: &Expr) -> bool {
     }
 }
 
-impl Volatile {
+impl Volatile<'_> {
+    fn wide(&self, pointer: &Expr) -> Option<&Access64> {
+        let split = matches!(self.env.type_of(pointer), Some(Ty::Ptr(to)) if matches!(*to, Ty::Int { bits: 64, .. }));
+        self.access64.filter(|_| split && self.env.pointer_bits == 32)
+    }
+
+    fn load(&self, from: &Expr) -> Expr {
+        match self.wide(from).and_then(|a| syn::parse_str::<syn::Path>(&a.read).ok()) {
+            Some(read) => parse_quote!(#read(#from)),
+            None => parse_quote!(::core::ptr::read_volatile(#from)),
+        }
+    }
+
+    fn store(&self, to: &Expr, value: &Expr) -> Expr {
+        match self.wide(to).and_then(|a| syn::parse_str::<syn::Path>(&a.write).ok()) {
+            Some(write) => parse_quote!(#write(#to, #value)),
+            None => parse_quote!(::core::ptr::write_volatile(#to, #value)),
+        }
+    }
+
     /// Visit a place without loading from it: only the pointers and indices inside it are values.
     fn place(&mut self, e: &mut Expr) {
         match e {
@@ -62,23 +86,27 @@ fn operator(op: &BinOp) -> Option<BinOp> {
     })
 }
 
-impl VisitMut for Volatile {
+impl VisitMut for Volatile<'_> {
     fn visit_expr_mut(&mut self, e: &mut Expr) {
         match e {
             Expr::Assign(a) if through_pointer(&a.left) => {
                 self.place(&mut a.left);
                 self.visit_expr_mut(&mut a.right);
-                let (to, value) = (pointer(&a.left, true), &a.right);
-                *e = parse_quote!(::core::ptr::write_volatile(#to, #value));
+                let to = pointer(&a.left, true);
+                *e = self.store(&to, &a.right);
             }
             Expr::Binary(b) if operator(&b.op).is_some() && through_pointer(&b.left) => {
                 self.place(&mut b.left);
                 self.visit_expr_mut(&mut b.right);
                 let (at, value, op) = (pointer(&b.left, true), &b.right, operator(&b.op));
+                let (load, store): (Expr, Expr) = match self.wide(&at).map(|a| (&a.read, &a.write)) {
+                    Some((read, write)) => (syn::parse_str(read).unwrap_or_else(|_| parse_quote!(::core::ptr::read_volatile)), syn::parse_str(write).unwrap_or_else(|_| parse_quote!(::core::ptr::write_volatile))),
+                    None => (parse_quote!(::core::ptr::read_volatile), parse_quote!(::core::ptr::write_volatile)),
+                };
                 *e = parse_quote!({
                     let __at = #at;
                     let __value = #value;
-                    ::core::ptr::write_volatile(__at, ::core::ptr::read_volatile(__at) #op __value)
+                    #store(__at, #load(__at) #op __value)
                 });
             }
             Expr::Reference(r) => self.place(&mut r.expr),
@@ -95,7 +123,12 @@ impl VisitMut for Volatile {
                 if matches!(&from, Expr::Call(c) if is_load(c)) {
                     from = parse_quote!(#from.cast_const());
                 }
-                *e = parse_quote!(::core::ptr::read_volatile(#from));
+                *e = self.load(&from);
+            }
+            // c2rust's own volatile accesses split the same way
+            Expr::Call(c) if (is_load(c) && c.args.len() == 1) && self.wide(&c.args[0]).is_some() => {
+                self.visit_expr_mut(&mut c.args[0]);
+                *e = self.load(&c.args[0]);
             }
             _ => visit_mut::visit_expr_mut(self, e),
         }

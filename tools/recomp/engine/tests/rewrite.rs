@@ -266,3 +266,15 @@ fn locals_returns_and_updates_read_as_rust() {
     has(&t, "b |= a;");
     assert!(!t.contains("return"), "{t}");
 }
+
+#[test]
+fn a_64_bit_access_on_a_32_bit_image_is_one_runtime_call() {
+    let body = "let p: *mut u64 = a0 as usize as *mut u64; *p |= 4; let x = ::core::ptr::read_volatile(a1 as usize as *mut u64); *p = x; 0";
+    let unit = format!("{HEAD}#[no_mangle]\npub unsafe extern \"C\" fn f(a0: ::core::ffi::c_int, a1: uint) -> ::core::ffi::c_int {{ {body} }}\n");
+    let rules = Rules::parse(&format!("{RULES}\n[access64]\nread = \"recomp_rt::load64\"\nwrite = \"recomp_rt::store64\"\n")).unwrap();
+    let t = rewrite(&unit, &rules, 0x8100_0000).unwrap().text.split_whitespace().collect::<Vec<_>>().join(" ");
+    has(&t, "recomp_rt::store64(__at, recomp_rt::load64(__at) | __value)");
+    has(&t, "let x = recomp_rt::load64(arg1 as usize as *mut u64);");
+    has(&t, "recomp_rt::store64(p, x);");
+    assert!(!t.contains("volatile"), "{t}");
+}
