@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::accessors;
 use crate::asm;
 use crate::config::Image;
 use crate::facts::{Facts, Routine, parse_hex};
@@ -185,7 +186,11 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     } else {
         BTreeSet::new()
     };
-    std::fs::write(input.join("types.json"), types_spec(facts, &pairs, image.abi == "n64").to_string())?;
+    let mut spec = types_spec(facts, &pairs, image.abi == "n64");
+    if image.abi == "n64" {
+        move_prototypes(&mut spec, &code, &facts.routines);
+    }
+    std::fs::write(input.join("types.json"), spec.to_string())?;
     let mut args: Vec<String> = vec![
         "--ghidra-export".into(),
         format!("in/{name}"),
@@ -238,6 +243,19 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
 fn parameter_count(prototype: &str) -> u32 {
     let inside = prototype.split_once('(').and_then(|(_, rest)| rest.rsplit_once(')')).map_or("", |(inside, _)| inside.trim());
     if inside.is_empty() || inside == "void" { 0 } else { inside.split(',').count() as u32 }
+}
+
+/// A register-move routine takes and returns what its instructions say, whatever the facts declare.
+fn move_prototypes(spec: &mut Value, code: &asm::Image, routines: &[Routine]) {
+    let Some(prototypes) = spec["prototypes"].as_array_mut() else { return };
+    for r in routines {
+        let words: Vec<u32> = (0..r.size / 4).filter_map(|i| code.word(r.address + 4 * i)).collect();
+        if let Some(prototype) = accessors::prototype(&words, &r.name) {
+            let address = format!("{:#x}", r.address);
+            prototypes.retain(|p| p["address"] != address.as_str());
+            prototypes.push(json!({"address": address, "prototype": prototype}));
+        }
+    }
 }
 
 /// The indirect calls that are given arguments, one `address<TAB>count` to a line.

@@ -65,18 +65,35 @@ fn translate(words: &[u32]) -> Option<(usize, bool, Vec<String>)> {
     moved.then_some((params, written[2], body))
 }
 
-/// The unit with its routine's body replaced, keeping the name the rewrite gave it.
+/// The C prototype the instructions support, so callers and the routine agree on what is passed.
+pub fn prototype(words: &[u32], name: &str) -> Option<String> {
+    let (params, returns, _) = translate(words)?;
+    let params: Vec<String> = (0..params).map(|n| format!("unsigned long long a{n}")).collect();
+    let params = if params.is_empty() { "void".to_owned() } else { params.join(", ") };
+    Some(format!("{} {name}({params})", if returns { "unsigned long long" } else { "void" }))
+}
+
+/// The unit with its routine's body replaced. The signature stays, because callers declare it.
 fn replace(unit: &str, words: &[u32]) -> Option<String> {
-    let (params, returns, mut body) = translate(words)?;
+    let (params, returns, body) = translate(words)?;
     let at = unit.find("#[no_mangle]").or_else(|| unit.find("#[export_name"))?;
-    let name = unit[at..].split_once(" fn ")?.1.split_once('(')?.0;
-    let params: Vec<String> = (0..params).map(|n| format!("arg{n}: u64")).collect();
-    if returns {
-        body.push("r2".to_owned());
+    let open = at + unit[at..].find('{')?;
+    let signature = &unit[at..open];
+    let (_, rest) = signature.split_once(" fn ")?.1.split_once('(')?;
+    let (inside, result) = rest.rsplit_once(')')?;
+    let declared: Vec<(&str, &str)> = inside.split(',').filter_map(|p| p.split_once(':')).map(|(n, t)| (n.trim().trim_start_matches("mut "), t.trim())).collect();
+    let result = result.trim().strip_prefix("->").map(str::trim);
+    // a routine that reads more than it is handed, or must return what it never sets, stays as it is
+    if declared.len() < params || (result.is_some() && !returns) {
+        return None;
     }
-    let result = if returns { " -> u64" } else { "" };
-    let attribute = unit[at..].lines().next()?;
-    Some(format!("{}{attribute}\npub unsafe extern \"C\" fn {name}({}){result} {{\n    {}\n}}\n", &unit[..at], params.join(", "), body.join("\n    ")))
+    let mut lines: Vec<String> = (0..params).map(|n| format!("let arg{n}: u64 = {} as u64;", declared[n].0)).collect();
+    // the registers' names may shadow the declared ones, so those are read first
+    lines.extend(body);
+    if let Some(ty) = result {
+        lines.push(format!("r2 as {ty}"));
+    }
+    Some(format!("{}{{\n    {}\n}}\n", &unit[..open], lines.join("\n    ")))
 }
 
 /// Rewrites the units in `out` of every routine that is only register moves, and says how many there were.
@@ -103,15 +120,20 @@ mod tests {
 
     #[test]
     fn a_routine_of_register_moves_is_translated_from_its_instructions() {
-        let unit = "#![allow(dead_code)]\n#[no_mangle]\npub unsafe extern \"C\" fn get_bit() -> i64 {\n    0\n}\n";
+        let unit = |signature: &str| format!("#![allow(dead_code)]\n#[no_mangle]\npub unsafe extern \"C\" fn get_bit({signature} {{\n    0\n}}\n");
         // dmfc1 v0,$f0; dsrl v0,v0,16; jr ra; andi v0,v0,1
-        let got = replace(unit, &[0x4422_0000, 0x0002_143a, 0x03e0_0008, 0x3042_0001]).unwrap();
-        assert_eq!(got, "#![allow(dead_code)]\n#[no_mangle]\npub unsafe extern \"C\" fn get_bit() -> u64 {\n    let r2: u64 = recomp_rt::dmfc1::<0>();\n    let r2: u64 = r2 >> 16;\n    let r2: u64 = r2 & 0x1;\n    r2\n}\n");
-        // dmtc1 a1,$f5; jr ra
-        let got = replace(unit, &[0x44a5_2800, 0x03e0_0008, 0]).unwrap();
-        assert!(got.contains("fn get_bit(arg0: u64, arg1: u64) {\n    recomp_rt::dmtc1::<5>(arg1);"), "{got}");
+        let bit = [0x4422_0000, 0x0002_143a, 0x03e0_0008, 0x3042_0001];
+        let got = replace(&unit(") -> i64"), &bit).unwrap();
+        assert!(got.ends_with("-> i64 {\n    let r2: u64 = recomp_rt::dmfc1::<0>();\n    let r2: u64 = r2 >> 16;\n    let r2: u64 = r2 & 0x1;\n    r2 as i64\n}\n"), "{got}");
+        // dmtc1 a1,$f5; jr ra: the declared signature stays, whatever its types
+        let store = [0x44a5_2800, 0x03e0_0008, 0];
+        let got = replace(&unit("mut arg0: *mut u8, arg1: i16)"), &store).unwrap();
+        assert!(got.contains("(mut arg0: *mut u8, arg1: i16) {\n    let arg0: u64 = arg0 as u64;\n    let arg1: u64 = arg1 as u64;\n    recomp_rt::dmtc1::<5>(arg1);"), "{got}");
+        assert!(replace(&unit(")"), &store).is_none());
+        assert_eq!(prototype(&store, "set_bsr").unwrap(), "void set_bsr(unsigned long long a0, unsigned long long a1)");
+        assert_eq!(prototype(&bit, "get_bit").unwrap(), "unsigned long long get_bit(void)");
         // a branch, or no move at all, is left to the decompiler
-        assert!(replace(unit, &[0x4422_0000, 0x1080_0003, 0x03e0_0008, 0]).is_none());
-        assert!(replace(unit, &[0x2402_0001, 0x03e0_0008, 0]).is_none());
+        assert!(replace(&unit(")"), &[0x4422_0000, 0x1080_0003, 0x03e0_0008, 0]).is_none());
+        assert!(prototype(&[0x2402_0001, 0x03e0_0008, 0], "f").is_none());
     }
 }
