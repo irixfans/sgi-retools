@@ -245,6 +245,30 @@ fn whole_registers(c: &str) -> String {
     out
 }
 
+/// Ghidra writes one `tlbr` as the four registers it loads. Keep the instruction; the registers are read where used.
+fn whole_tlb_reads(c: &str) -> String {
+    let mut out = String::with_capacity(c.len());
+    for line in c.split_inclusive('\n') {
+        let text = line.trim();
+        let read = ["entryHi", "entryLo0", "entryLo1", "entryPageMask"].iter().find_map(|register| {
+            let (to, index) = text.split_once(&format!("TLB_read_indexed_{register}("))?;
+            let target = to.trim_end().strip_suffix('=').map_or("", str::trim);
+            let own = register.strip_prefix("entry").unwrap_or(register);
+            let own = if own == "PageMask" { own.to_owned() } else { format!("Entry{own}") };
+            (to.is_empty() || target == own).then(|| (*register, index.to_owned()))
+        });
+        match read {
+            Some(("entryHi", index)) => {
+                let indent = &line[..line.len() - line.trim_start().len()];
+                out.push_str(&format!("{indent}TLB_read_indexed_entry({index}\n"));
+            }
+            Some(_) => {}
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
 /// What one unit may refer to.
 pub struct Context<'a> {
     /// Every exported function's name and C signature.
@@ -257,7 +281,7 @@ pub struct Context<'a> {
 
 /// The translation unit for the routine `name` whose Ghidra C is `c`.
 pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &[Access]) -> String {
-    let c = &whole_registers(&respell(c, globals));
+    let c = &whole_tlb_reads(&whole_registers(&respell(c, globals)));
     let used = identifiers(c);
     let mut out = String::from(PRELUDE);
     if let Some(types) = ctx.types {
@@ -449,5 +473,11 @@ mod tests {
         assert!(helper("SUB41").unwrap().starts_with("#define SUB41(x, n) ((uchar)"));
         assert_eq!(helper("CONCAT88"), None);
         assert_eq!(helper("DAT_81000000"), None);
+    }
+
+    #[test]
+    fn a_tlb_read_is_one_instruction() {
+        let c = "  EntryHi = TLB_read_indexed_entryHi(Index);\n  TLB_read_indexed_entryHi(Index);\n  EntryLo0 = TLB_read_indexed_entryLo0(Index);\n  PageMask = TLB_read_indexed_entryPageMask(Index);\n  x = TLB_read_indexed_entryLo1(Index);\n";
+        assert_eq!(whole_tlb_reads(c), "  TLB_read_indexed_entry(Index);\n  TLB_read_indexed_entry(Index);\n  x = TLB_read_indexed_entryLo1(Index);\n");
     }
 }
