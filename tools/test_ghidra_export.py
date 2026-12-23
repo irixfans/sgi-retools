@@ -30,6 +30,20 @@ def pe(machine):
     return b'MZ' + bytes(0x3a) + struct.pack('<I', 0x40) + b'PE\0\0' + struct.pack('<H', machine)
 
 
+class Finish(unittest.TestCase):
+    def test_a_failed_volatile_marking_fails_the_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            job = pathlib.Path(tmp)
+            (job / 'plan.json').write_text(json.dumps({'bsim': False, 'exporting': False, 'xref': None}))
+            (job / 'rc').write_text('0')
+            (job / 'headless.txt').write_text(
+                'ERROR REPORT SCRIPT ERROR:  (HeadlessAnalyzer) java.lang.IllegalStateException: too big\n'
+                '\tat ghidra.program.database.mem.MemoryMapDB.checkBlockSize(MemoryMapDB.java:2137)\n'
+                '\tat MarkVolatileWindows.run(MarkVolatileWindows.java:53)\n')
+            with self.assertRaisesRegex(SystemExit, '--volatile'):
+                ge.finish(['--job', tmp])
+
+
 class PlanLanguage(unittest.TestCase):
     def plan(self, blob):
         with tempfile.TemporaryDirectory() as d:
