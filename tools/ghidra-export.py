@@ -792,13 +792,17 @@ def finish(argv):
             print('ghidra-export: ' + line.split('> ', 1)[-1], file=sys.stderr)
     if rc != 0:
         die('Ghidra exited %d; see %s' % (rc, headless))
-    # a script error leaves the exit status clean, and every access in the range would be optimised like memory
-    if re.search(r'SCRIPT ERROR:.*\n(?:\tat .*\n)*?\tat MarkVolatileWindows\.', text):
-        die('--volatile ranges could not be marked (a block is at most 16 GB); see %s' % headless)
+    # headless carries on past a script that raises, and the export then lacks whatever the script set up
+    failed = re.search(r'SCRIPT ERROR:\s*(.*)', text)
+    if failed:
+        die('a Ghidra script failed: %s; see %s' % (failed.group(1).strip(), headless))
     hand = plan.get('hand_functions', 0)
     if hand and len(re.findall(r'ReHandFunctions: %d functions' % hand, text)) < 2:
         die('--hand-functions: ReHandFunctions did not report all %d functions before and after analysis; see %s'
             % (hand, headless))
+    # the first pass may fail on bodies that analysis then changes; the one after analysis may not
+    if hand and re.findall(r'ReHandFunctions: %d functions.*' % hand, text)[-1].count(' failed'):
+        die('--hand-functions: some functions could not be restored after analysis; see %s' % headless)
     if plan['bsim'] and 're-bsim: ' not in text:
         errors = [l for l in text.splitlines() if 'ERROR' in l and 'DWARF' not in l]
         die('the BSim step failed and nothing was added to the database'

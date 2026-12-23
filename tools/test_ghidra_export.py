@@ -31,17 +31,26 @@ def pe(machine):
 
 
 class Finish(unittest.TestCase):
-    def test_a_failed_volatile_marking_fails_the_export(self):
+    def finish(self, log, **plan):
         with tempfile.TemporaryDirectory() as tmp:
             job = pathlib.Path(tmp)
-            (job / 'plan.json').write_text(json.dumps({'bsim': False, 'exporting': False, 'xref': None}))
+            (job / 'plan.json').write_text(json.dumps(dict({'bsim': False, 'exporting': False, 'xref': None}, **plan)))
             (job / 'rc').write_text('0')
-            (job / 'headless.txt').write_text(
-                'ERROR REPORT SCRIPT ERROR:  (HeadlessAnalyzer) java.lang.IllegalStateException: too big\n'
-                '\tat ghidra.program.database.mem.MemoryMapDB.checkBlockSize(MemoryMapDB.java:2137)\n'
-                '\tat MarkVolatileWindows.run(MarkVolatileWindows.java:53)\n')
-            with self.assertRaisesRegex(SystemExit, '--volatile'):
-                ge.finish(['--job', tmp])
+            (job / 'headless.txt').write_text(log)
+            with contextlib.redirect_stderr(io.StringIO()):
+                return ge.finish(['--job', tmp])
+
+    def test_a_script_that_raises_fails_the_export(self):
+        log = ('ERROR REPORT SCRIPT ERROR:  (HeadlessAnalyzer) java.lang.IllegalStateException: too big\n'
+               '\tat MarkVolatileWindows.run(MarkVolatileWindows.java:53)\n')
+        with self.assertRaisesRegex(SystemExit, 'too big'):
+            self.finish(log)
+
+    def test_a_function_not_restored_after_analysis_fails_the_export(self):
+        report = 'ReHandFunctions.java> ReHandFunctions: 2 functions, 0 restored, 0 dropped%s\n'
+        self.assertEqual(self.finish(report % ', 1 failed' + report % '', hand_functions=2), 0)
+        with self.assertRaisesRegex(SystemExit, 'restored after analysis'):
+            self.finish(report % '' + report % ', 1 failed', hand_functions=2)
 
 
 class PlanLanguage(unittest.TestCase):
