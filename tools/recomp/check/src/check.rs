@@ -83,7 +83,7 @@ fn rustc(abi: Abi) -> Command {
     let (triple, cpu, isa) = target(abi);
     let mut command = Command::new("rustc");
     command
-        .args(["--sysroot", "/opt/sysroot", "--target", triple, "-Zcrate-attr=no_std", "--edition", "2021", "-A", "warnings"])
+        .args(["--sysroot", "/opt/sysroot", "--target", triple, "-Zcrate-attr=no_std", "-Zcrate-attr=no_builtins", "--edition", "2021", "-A", "warnings"])
         .args(["-Copt-level=2", "-Crelocation-model=static"])
         .arg(format!("-Ctarget-cpu={cpu}"))
         .arg(format!("-Ctarget-feature=+soft-float,+noabicalls,{isa}"))
