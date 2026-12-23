@@ -20,6 +20,50 @@ impl Image {
     }
 }
 
+/// A routine switches to uncached execution by jumping to the next instruction through KSEG1. The decompiler
+/// takes that for a call and loses the rest, so make the jump fall through. `code` sits at `base`.
+pub fn fall_through_alias_jumps(code: &mut [u8], base: u64) -> usize {
+    let mut known: HashMap<u32, u64> = HashMap::new();
+    let mut patched = 0;
+    for (i, chunk) in code.chunks_exact_mut(4).enumerate() {
+        let w = u32::from_be_bytes((&*chunk).try_into().unwrap());
+        let (op, rs, rt) = fields(w);
+        let (rd, shift, funct) = ((w >> 11) & 31, (w >> 6) & 31, w & 63);
+        let get = |r: u32| if r == 0 { Some(0) } else { known.get(&r).copied() };
+        let next = base.wrapping_add(4 * i as u64 + 8);
+        if op == 0 && funct == 8 {
+            let alias = get(rs).is_some_and(|to| to != next && to >> 29 == 0xffff_ffff_a000_0000_u64 >> 29 && to & 0x1fff_ffff == next & 0x1fff_ffff);
+            if alias {
+                chunk.fill(0);
+                patched += 1;
+            }
+            continue;
+        }
+        let set = match (op, funct) {
+            (0x0f, _) => Some((rt, Some((signed(w) << 16) as u64))),
+            (0x09, _) => Some((rt, get(rs).map(|v| (v.wrapping_add_signed(signed(w)) as i32) as u64))),
+            (0x19, _) => Some((rt, get(rs).map(|v| v.wrapping_add_signed(signed(w))))),
+            (0x0d, _) => Some((rt, get(rs).map(|v| v | u64::from(w as u16)))),
+            (0, 0x25) => Some((rd, get(rs).zip(get(rt)).map(|(a, b)| a | b))),
+            (0, 0x38) => Some((rd, get(rt).map(|v| v << shift))),
+            (0, 0x3c) => Some((rd, get(rt).map(|v| v << (shift + 32)))),
+            // a nop changes nothing; anything else unmodelled forgets what was built
+            _ if w == 0 => None,
+            _ => {
+                known.clear();
+                None
+            }
+        };
+        if let Some((register, value)) = set {
+            match value {
+                Some(v) => known.insert(register, v),
+                None => known.remove(&register),
+            };
+        }
+    }
+    patched
+}
+
 /// objdump's text for each instruction address: mnemonic and operands.
 pub type Listing = HashMap<u64, (String, String)>;
 
@@ -489,5 +533,17 @@ mod tests {
         let listing = parse_listing("    bfc00000:\t10000011 \tb\t0xbfc00048\n    bfc00004:\t00000000 \tnop\n");
         assert_eq!(listing[&0xbfc00000], ("b".to_owned(), "0xbfc00048".to_owned()));
         assert_eq!(listing[&0xbfc00004].0, "nop");
+    }
+
+    #[test]
+    fn a_jump_to_the_uncached_alias_of_the_next_instruction_falls_through() {
+        // IP27: build 0xc00000001fc05818, or in 0xa0000000, jr there
+        let words: [u32; 11] = [0x3c0d_c000, 0x65ad_0000, 0x000d_6c38, 0x65ad_1fc0, 0x000d_6c38, 0x65ad_5818, 0x3c01_a000, 0x01a1_6825, 0x01a0_0008, 0, 0x2401_8000];
+        let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        assert_eq!(fall_through_alias_jumps(&mut code, 0xc000_0000_1fc0_57f0), 1);
+        assert_eq!(&code[32..36], [0; 4]);
+        // the same jump from anywhere else goes somewhere, and stays
+        let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        assert_eq!(fall_through_alias_jumps(&mut code, 0xc000_0000_1fc0_6000), 0);
     }
 }

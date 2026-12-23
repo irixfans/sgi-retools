@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 use crate::asm::{self, Image};
 use crate::config;
@@ -56,6 +57,42 @@ pub(crate) fn load_image(unpack: &Path, image: &str) -> Result<(Image, Vec<(Stri
         }
     }
     Ok((Image { spans }, files))
+}
+
+/// Copies the unpacked segments to `out` for the decompiler, with jumps to a routine's own uncached alias
+/// falling through. The checker keeps the originals: that code runs uncached while it rewrites the TLB.
+pub(crate) fn fall_through_alias_jumps(unpack: &Path, out: &Path, image: &str) -> Result<usize> {
+    let listing = format!("{image}.prom.json");
+    let listing_in = unpack.join(&listing);
+    let mut raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&listing_in)?)?;
+    let manifest: Manifest = serde_json::from_value(raw.clone())?;
+    let mut patched = 0;
+    for (index, segment) in manifest.segments.into_iter().enumerate() {
+        let path = unpack.join(&segment.file);
+        let mut bytes = std::fs::read(&path)?;
+        let mut regions = Vec::new();
+        for r in &segment.regions {
+            regions.push((parse_hex(&r.address)?, parse_hex(&r.offset)? as usize, parse_hex(&r.length)? as usize));
+        }
+        if regions.is_empty() {
+            regions.push((parse_hex(&segment.load)?, 0, bytes.len()));
+        }
+        let before = patched;
+        for (address, offset, length) in regions {
+            let end = (offset + length).min(bytes.len());
+            let part = bytes.get_mut(offset..end).context("region outside its segment")?;
+            patched += asm::fall_through_alias_jumps(part, address);
+        }
+        if patched > before {
+            // the importer refuses a segment whose hash differs from the manifest's
+            raw["segments"][index]["sha256"] = format!("{:x}", Sha256::digest(&bytes)).into();
+        }
+        let copy = out.join(&segment.file);
+        std::fs::create_dir_all(copy.parent().context("segment file has no directory")?)?;
+        std::fs::write(copy, bytes)?;
+    }
+    std::fs::write(out.join(listing), serde_json::to_string_pretty(&raw)?)?;
+    Ok(patched)
 }
 
 /// m2c's verdict on one routine and the line that says why.

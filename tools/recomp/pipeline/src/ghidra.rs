@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::asm;
 use crate::config::Image;
 use crate::facts::{Facts, Routine, parse_hex};
-use crate::second::load_image;
+use crate::second::{fall_through_alias_jumps, load_image};
 use crate::translate::{header, lost_result};
 
 /// The `--hand-functions` list: each routine's exact body.
@@ -171,6 +171,10 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
             "unpack".into(),
         ],
     )?;
+    let patched = fall_through_alias_jumps(&paths.work.join("unpack"), &paths.work.join("decompile-in"), name)?;
+    if patched > 0 {
+        println!("{patched} jumps to the uncached alias now fall through");
+    }
     let pairs = if image.abi == "o32" {
         let ranges: Vec<(u64, u64)> = facts.routines.iter().map(|r| (r.address, r.size)).collect();
         asm::pair_results(&load_image(&paths.work.join("unpack"), name)?.0, &ranges)
@@ -182,7 +186,7 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
         "--ghidra-export".into(),
         format!("in/{name}"),
         "--sgi-prom".into(),
-        format!("unpack/{name}.prom.json"),
+        format!("decompile-in/{name}.prom.json"),
         "--hand-functions".into(),
         "in/boundaries.json".into(),
         "--types".into(),
