@@ -311,3 +311,41 @@ pub fn parameters(function: &mut syn::ItemFn) {
 pub fn declaration(signature: &mut syn::Signature) {
     syn::visit_mut::VisitMut::visit_signature_mut(&mut renames(signature), signature);
 }
+
+/// Indexes an array found at an address from its first element: the C it came from checks no bounds.
+pub struct Unchecked;
+
+impl VisitMut for Unchecked {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        visit_mut::visit_expr_mut(self, e);
+        let Expr::Index(i) = e else { return };
+        let mut base = &*i.expr;
+        while let Expr::Paren(p) = base {
+            base = &p.expr;
+        }
+        let Expr::Unary(u) = base else { return };
+        let (UnOp::Deref(_), mut cast) = (u.op, &*u.expr) else { return };
+        while let Expr::Paren(p) = cast {
+            cast = &p.expr;
+        }
+        let Expr::Cast(c) = cast else { return };
+        let syn::Type::Ptr(pointer) = &*c.ty else { return };
+        let syn::Type::Array(array) = &*pointer.elem else { return };
+        if let (Some(at), Some(len)) = (literal(&i.index), literal(&array.len)) {
+            if at < len {
+                return;
+            }
+        }
+        let mut element = pointer.clone();
+        element.elem = array.elem.clone();
+        let (from, element, index) = (&c.expr, syn::Type::Ptr(element), &i.index);
+        *e = syn::parse_quote!(*(#from as #element).offset((#index) as isize));
+    }
+}
+
+fn literal(e: &Expr) -> Option<u64> {
+    match e {
+        Expr::Lit(syn::ExprLit { lit: Lit::Int(n), .. }) => n.base10_parse().ok(),
+        _ => None,
+    }
+}

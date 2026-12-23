@@ -131,6 +131,7 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     tidy::parameters(&mut function);
     // the parameters have their new names by now
     let renamed = environment(&file, &function, rules.pointer_bits);
+    tidy::Unchecked.visit_block_mut(&mut function.block);
     volatile::Volatile { env: &renamed, access64: rules.access64.as_ref() }.visit_block_mut(&mut function.block);
     for attributes in rules.attributes.iter().filter(|a| (a.start..a.end).contains(&address)).take(1) {
         for line in &attributes.lines {

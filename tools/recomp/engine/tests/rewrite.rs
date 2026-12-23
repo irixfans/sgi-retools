@@ -320,3 +320,12 @@ fn the_first_variadic_argument_slot_is_the_va_list() {
     has(&t, "g(arg0, ::core::mem::transmute_copy::<_, *mut u32>(&args) as i32);");
     assert!(!t.contains("uStackX"), "{t}");
 }
+
+#[test]
+fn indexing_an_array_at_an_address_is_not_bounds_checked() {
+    // C reads past a Ghidra-sized table without complaint; Rust's indexing would panic
+    let (t, _) = run("", "(*((a1 as usize) as *mut [u32; 4]))[a1 as usize] = (*((a1 as usize) as *const [u32; 4]))[5]; 0");
+    assert!(!t.contains("u32; 4]"), "{t}");
+    has(&t, "as *mut u32).offset((arg1 as usize) as isize)");
+    has(&t, "as *const u32).offset((5) as isize)");
+}
