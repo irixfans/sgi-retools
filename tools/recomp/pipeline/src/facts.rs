@@ -34,16 +34,6 @@ pub struct Facts {
     pub data: Vec<Datum>,
     /// The image's C type header, when chips has one.
     pub types: Option<String>,
-    /// Stretches the image copies elsewhere and runs there.
-    pub linked: Vec<Linked>,
-}
-
-/// `length` bytes at `rom` that run at `link`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Linked {
-    pub rom: u64,
-    pub length: u64,
-    pub link: u64,
 }
 
 #[derive(Deserialize)]
@@ -51,15 +41,6 @@ struct CodeMap {
     functions: Vec<Entry>,
     #[serde(default)]
     data: Vec<Datum>,
-    #[serde(default)]
-    linked: Vec<Block>,
-}
-
-#[derive(Deserialize)]
-struct Block {
-    address: Address,
-    length: String,
-    link_address: String,
 }
 
 #[derive(Deserialize)]
@@ -105,14 +86,6 @@ pub fn symbol_rules(data: &[Datum], routines: &[Routine]) -> Result<String> {
         out += &format!("\"{:#x}\" = \"{}\"\n", r.address, r.name);
     }
     Ok(out)
-}
-
-pub fn parse_linked(text: &str) -> Result<Vec<Linked>> {
-    let map: CodeMap = serde_json::from_str(text)?;
-    map.linked
-        .iter()
-        .map(|b| Ok(Linked { rom: parse_hex(&b.address.address)?, length: parse_hex(&b.length)?, link: parse_hex(&b.link_address)? }))
-        .collect()
 }
 
 /// Parse a chips `*.code.json` into routines sorted by address. Overlapping routines are a facts error.
@@ -168,7 +141,7 @@ fn show(chips: &Path, pin: &str, path: &str) -> Result<Option<String>> {
 pub fn load(chips: &Path, pin: &str, map: &str) -> Result<Facts> {
     let code = show(chips, pin, &format!("{map}.code.json"))?.with_context(|| format!("chips at {pin} has no {map}.code.json"))?;
     let (routines, data) = parse_code_map(&code)?;
-    Ok(Facts { routines, data, types: show(chips, pin, &format!("{map}.types.h"))?, linked: parse_linked(&code)? })
+    Ok(Facts { routines, data, types: show(chips, pin, &format!("{map}.types.h"))? })
 }
 
 /// The same from the directory a `promkit build` wrote, which names its files after the image.
@@ -182,7 +155,7 @@ pub fn load_built(dir: &Path, map: &str) -> Result<Facts> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    Ok(Facts { routines, data, types, linked: parse_linked(&text)? })
+    Ok(Facts { routines, data, types })
 }
 
 #[cfg(test)]
