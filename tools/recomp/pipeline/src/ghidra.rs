@@ -173,8 +173,10 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
         ],
     )?;
     let patched = fall_through_alias_jumps(&paths.work.join("unpack"), &paths.work.join("decompile-in"), name)?;
-    if patched > 0 {
-        println!("{patched} jumps to the uncached alias now fall through");
+    let removed: String = patched.iter().map(|at| format!("{at:#x}\n")).collect();
+    std::fs::write(paths.work.join("uncached.tsv"), removed)?;
+    if !patched.is_empty() {
+        println!("{} jumps to the uncached alias now fall through", patched.len());
     }
     let argument_registers = if image.abi == "o32" { 4 } else { 8 };
     let code = load_image(&paths.work.join("unpack"), name)?.0;

@@ -41,6 +41,8 @@ for marker in "$base"/rust/*.rs.typed; do cp "$marker" "$out/rust/"; done
 
 git -C "$CHIPS" show "$pin:$map.code.json" >"$out/check/code.json"
 cp "$base/in/calls.tsv" "$out/check/calls.tsv"
+# jumps through uncached space that the units lack
+cp "$base/uncached.tsv" "$out/uncached.tsv"
 set -- --work "$out" --code-map "$out/check/code.json" --prom "$(echo "$base"/unpack/*.prom.json)" \
     --runtime "$RUNTIME" --registers "$rules/registers.rs" --jobs "$jobs"
 [ -z "${CALLS:-}" ] || set -- "$@" --calls "$CALLS"

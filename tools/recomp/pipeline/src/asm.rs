@@ -21,10 +21,11 @@ impl Image {
 }
 
 /// A routine switches to uncached execution by jumping to the next instruction through KSEG1. The decompiler
-/// takes that for a call and loses the rest, so make the jump fall through. `code` sits at `base`.
-pub fn fall_through_alias_jumps(code: &mut [u8], base: u64) -> usize {
+/// takes that for a call and loses the rest, so make the jump fall through. `code` sits at `base`; the addresses of
+/// the jumps removed are returned.
+pub fn fall_through_alias_jumps(code: &mut [u8], base: u64) -> Vec<u64> {
     let mut known: HashMap<u32, u64> = HashMap::new();
-    let mut patched = 0;
+    let mut patched = Vec::new();
     for (i, chunk) in code.chunks_exact_mut(4).enumerate() {
         let w = u32::from_be_bytes((&*chunk).try_into().unwrap());
         let (op, rs, rt) = fields(w);
@@ -35,7 +36,7 @@ pub fn fall_through_alias_jumps(code: &mut [u8], base: u64) -> usize {
             let alias = get(rs).is_some_and(|to| to != next && to >> 29 == 0xffff_ffff_a000_0000_u64 >> 29 && to & 0x1fff_ffff == next & 0x1fff_ffff);
             if alias {
                 chunk.fill(0);
-                patched += 1;
+                patched.push(next - 8);
             }
             continue;
         }
@@ -604,16 +605,16 @@ mod tests {
         // IP27: build 0xc00000001fc05818, or in 0xa0000000, jr there
         let words: [u32; 11] = [0x3c0d_c000, 0x65ad_0000, 0x000d_6c38, 0x65ad_1fc0, 0x000d_6c38, 0x65ad_5818, 0x3c01_a000, 0x01a1_6825, 0x01a0_0008, 0, 0x2401_8000];
         let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
-        assert_eq!(fall_through_alias_jumps(&mut code, 0xc000_0000_1fc0_57f0), 1);
+        assert_eq!(fall_through_alias_jumps(&mut code, 0xc000_0000_1fc0_57f0), [0xc000_0000_1fc0_5810]);
         assert_eq!(&code[32..36], [0; 4]);
         // O2 saves registers between building the address and jumping
         let words: [u32; 7] = [0x3c08_8100, 0x2508_5a6c, 0x3c09_a000, 0x0109_4025, 0xffaa_0070, 0x0100_0008, 0xffac_0060];
         let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
-        assert_eq!(fall_through_alias_jumps(&mut code, 0x8100_5a50 - 4), 0);
-        assert_eq!(fall_through_alias_jumps(&mut code, 0x8100_5a50), 1);
+        assert!(fall_through_alias_jumps(&mut code, 0x8100_5a50 - 4).is_empty());
+        assert_eq!(fall_through_alias_jumps(&mut code, 0x8100_5a50), [0x8100_5a64]);
         // the same jump from anywhere else goes somewhere, and stays
         let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
-        assert_eq!(fall_through_alias_jumps(&mut code, 0xc000_0000_1fc0_6000), 0);
+        assert!(fall_through_alias_jumps(&mut code, 0xc000_0000_1fc0_6000).is_empty());
     }
 
     #[test]

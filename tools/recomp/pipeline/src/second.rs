@@ -60,13 +60,14 @@ pub(crate) fn load_image(unpack: &Path, image: &str) -> Result<(Image, Vec<(Stri
 }
 
 /// Copies the unpacked segments to `out` for the decompiler, with jumps to a routine's own uncached alias
-/// falling through. The checker keeps the originals: that code runs uncached while it rewrites the TLB.
-pub(crate) fn fall_through_alias_jumps(unpack: &Path, out: &Path, image: &str) -> Result<usize> {
+/// falling through. The checker keeps the originals: that code runs uncached while it rewrites the TLB, which a
+/// consumer of the rewritten units has to arrange itself.
+pub(crate) fn fall_through_alias_jumps(unpack: &Path, out: &Path, image: &str) -> Result<Vec<u64>> {
     let listing = format!("{image}.prom.json");
     let listing_in = unpack.join(&listing);
     let mut raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&listing_in)?)?;
     let manifest: Manifest = serde_json::from_value(raw.clone())?;
-    let mut patched = 0;
+    let mut patched = Vec::new();
     for (index, segment) in manifest.segments.into_iter().enumerate() {
         let path = unpack.join(&segment.file);
         let mut bytes = std::fs::read(&path)?;
@@ -77,13 +78,13 @@ pub(crate) fn fall_through_alias_jumps(unpack: &Path, out: &Path, image: &str) -
         if regions.is_empty() {
             regions.push((parse_hex(&segment.load)?, 0, bytes.len()));
         }
-        let before = patched;
+        let before = patched.len();
         for (address, offset, length) in regions {
             let end = (offset + length).min(bytes.len());
             let part = bytes.get_mut(offset..end).context("region outside its segment")?;
-            patched += asm::fall_through_alias_jumps(part, address);
+            patched.extend(asm::fall_through_alias_jumps(part, address));
         }
-        if patched > before {
+        if patched.len() > before {
             // the importer refuses a segment whose hash differs from the manifest's
             raw["segments"][index]["sha256"] = format!("{:x}", Sha256::digest(&bytes)).into();
         }
