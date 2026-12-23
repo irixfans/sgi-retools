@@ -47,7 +47,8 @@ pub fn fall_through_alias_jumps(code: &mut [u8], base: u64) -> usize {
             (0, 0x25) => Some((rd, get(rs).zip(get(rt)).map(|(a, b)| a | b))),
             (0, 0x38) => Some((rd, get(rt).map(|v| v << shift))),
             (0, 0x3c) => Some((rd, get(rt).map(|v| v << (shift + 32)))),
-            // a nop changes nothing; anything else unmodelled forgets what was built
+            // nops and stores write no register; anything else unmodelled forgets what was built
+            (0x28..=0x2f | 0x3f, _) => None,
             _ if w == 0 => None,
             _ => {
                 known.clear();
@@ -542,6 +543,11 @@ mod tests {
         let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
         assert_eq!(fall_through_alias_jumps(&mut code, 0xc000_0000_1fc0_57f0), 1);
         assert_eq!(&code[32..36], [0; 4]);
+        // O2 saves registers between building the address and jumping
+        let words: [u32; 7] = [0x3c08_8100, 0x2508_5a6c, 0x3c09_a000, 0x0109_4025, 0xffaa_0070, 0x0100_0008, 0xffac_0060];
+        let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        assert_eq!(fall_through_alias_jumps(&mut code, 0x8100_5a50 - 4), 0);
+        assert_eq!(fall_through_alias_jumps(&mut code, 0x8100_5a50), 1);
         // the same jump from anywhere else goes somewhere, and stays
         let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
         assert_eq!(fall_through_alias_jumps(&mut code, 0xc000_0000_1fc0_6000), 0);
