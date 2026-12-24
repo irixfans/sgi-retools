@@ -293,6 +293,31 @@ fn called_data(c: &str, data: &BTreeSet<&str>) -> String {
     out
 }
 
+/// Ghidra reads a variadic n64 routine's further arguments from registers nothing sets in Rust. Name them as
+/// parameters instead, which the ABI passes the same way.
+fn incoming_registers(c: &str) -> String {
+    let Some((head, rest)) = c.split_once("...)") else { return c.to_owned() };
+    let named = head.rsplit_once('(').map_or(0, |(_, list)| list.matches(',').count());
+    let mut found = BTreeMap::new();
+    let body: String = rest
+        .split_inclusive('\n')
+        .filter(|line| {
+            let Some((ty, name)) = line.trim().strip_suffix(';').and_then(|l| l.split_once(' ')) else { return true };
+            let register = name.strip_prefix("in_").and_then(|r| ["a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3"].iter().position(|x| *x == r));
+            match register {
+                Some(n) if n >= named => {
+                    found.insert(n, format!("{ty} {name}"));
+                    false
+                }
+                _ => true,
+            }
+        })
+        .collect();
+    let Some(&last) = found.keys().next_back() else { return c.to_owned() };
+    let parameters: Vec<String> = (named..=last).map(|n| found.get(&n).cloned().unwrap_or_else(|| format!("undefined8 pad_{n}"))).collect();
+    format!("{head}{}){body}", parameters.join(","))
+}
+
 /// Ghidra names a pointer after its string and prints characters like `<` as they are. It swaps the others one for
 /// one, so the printed name has the length of the symbol's and ends in its address.
 fn respell(c: &str, globals: &[Global]) -> String {
@@ -373,7 +398,10 @@ pub struct Context<'a> {
 
 /// The translation unit for the routine `name` whose Ghidra C is `c`.
 pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &[Access]) -> String {
-    let c = whole_arrays(&whole_tlb_reads(&whole_registers(&respell(c, globals))));
+    let mut c = whole_arrays(&whole_tlb_reads(&whole_registers(&respell(c, globals))));
+    if ctx.pointer_bytes == 8 {
+        c = incoming_registers(&c);
+    }
     let code_pointer = |g: &&Global| {
         let ty = c_type(&g.ty, g.size);
         ty.starts_with("undefined *") || ty.starts_with("void *")
@@ -637,6 +665,16 @@ mod tests {
         assert_eq!(made_up("DAT_81060bf0_1"), Some((0x8106_0bf1, false)));
         assert_eq!(made_up("_DAT_81060bf0_12"), Some((0x8106_0bfc, false)));
         assert_eq!(made_up("iRam81060bf0"), Some((0x8106_0bf0, true)));
+    }
+
+    #[test]
+    fn a_variadic_routine_takes_the_registers_it_reads_as_parameters() {
+        let c = "long me(long a0,...)\n\n{\n  undefined8 in_a1;\n  ulong in_t0;\n  long x;\n  x = in_a1 + in_t0;\n  return x;\n}\n";
+        let want = "long me(long a0,undefined8 in_a1,undefined8 pad_2,undefined8 pad_3,ulong in_t0)\n\n{\n  long x;\n  x = in_a1 + in_t0;\n  return x;\n}\n";
+        assert_eq!(incoming_registers(c), want);
+        // one that reads none keeps its ellipsis
+        let c = "void p(char *a0,...)\n\n{\n  return;\n}\n";
+        assert_eq!(incoming_registers(c), c);
     }
 
     #[test]
