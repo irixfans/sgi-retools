@@ -146,6 +146,8 @@ pub struct Trace {
     pub calls: Vec<(String, Vec<Value>)>,
     /// Device accesses, in order.
     pub device: Vec<Access>,
+    /// The routine came back with v0 as it found it, so it returns nothing a caller can use.
+    pub no_result: bool,
     /// Coprocessor writes, TLB and cache operations in order: the instruction without its GPR, and its operand.
     pub privileged: Vec<(u32, u64)>,
     /// Returned or stored words that point at text in the loaded bytes.
@@ -455,7 +457,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let e = |x| anyhow!("unicorn: {x:?}");
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | Mode::BIG_ENDIAN).map_err(e)?;
     uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
-    let trace = Trace { end: End::Limit, calls: Vec::new(), device: Vec::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new() };
+    let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), device: Vec::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new() };
     let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new() }));
     let mut loaded = Vec::new();
     {
@@ -623,6 +625,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         (Ok(()), _) => End::Limit,
         (Err(x), pc) => End::Fault(format!("{x:?} at {pc:#x}")),
     };
+    state.borrow_mut().trace.no_result = matches!(end, End::Returned(v0, _) if v0 == junk(2));
     let mut words: Vec<u64> = state.borrow().trace.ram.keys().filter(|&&k| k % 4 == 0).filter_map(|&k| word(&state.borrow().trace.ram, k)).collect();
     if let End::Returned(v0, v1) = end {
         words.extend([v0, v1].map(|v| v & 0xffff_ffff));
@@ -717,7 +720,7 @@ pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> O
         (End::Returned(a0, a1), End::Returned(b0, b1)) => {
             let pair = abi == Abi::O32 && result == u64::MAX;
             let whole = |v0: u64, v1: u64| if pair { v0 << 32 | v1 & 0xffff_ffff } else { v0 };
-            if whole(*a0, *a1) & result != whole(*b0, *b1) & result && !same_text(original, rewrite, *a0, *b0) {
+            if !original.no_result && whole(*a0, *a1) & result != whole(*b0, *b1) & result && !same_text(original, rewrite, *a0, *b0) {
                 return Some("return value");
             }
         }

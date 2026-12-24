@@ -507,6 +507,12 @@ mod tests {
     }
 
     #[test]
+    fn a_return_register_the_original_never_wrote_is_not_compared() {
+        // jr ra; nop
+        assert_eq!(verdict_on(&[0x03e0_0008, 0], &[], "0", "no-result", &Extra::default()), Verdict::Pass);
+    }
+
+    #[test]
     fn a_faithful_rewrite_passes() {
         assert_eq!(verdict("helper(x.wrapping_add(1)).wrapping_add(2)", "pass"), Verdict::Pass);
     }
