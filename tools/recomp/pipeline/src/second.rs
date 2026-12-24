@@ -22,7 +22,8 @@ struct Manifest {
 
 #[derive(Deserialize)]
 struct Segment {
-    load: String,
+    /// Absent for a flat image, whose regions carry the addresses.
+    load: Option<String>,
     file: String,
     #[serde(default)]
     regions: Vec<Region>,
@@ -43,7 +44,8 @@ pub(crate) fn load_image(unpack: &Path, image: &str) -> Result<(Image, Vec<(Stri
     let (mut spans, mut files) = (Vec::new(), Vec::new());
     for segment in manifest.segments {
         let bytes = std::fs::read(unpack.join(&segment.file))?;
-        let load = parse_hex(&segment.load)?;
+        let first = segment.load.as_deref().or_else(|| segment.regions.first().map(|r| r.address.as_str()));
+        let load = parse_hex(first.context("segment has no address")?)?;
         files.push((segment.file, load));
         if segment.regions.is_empty() {
             spans.push((load, bytes));
@@ -57,6 +59,27 @@ pub(crate) fn load_image(unpack: &Path, image: &str) -> Result<(Image, Vec<(Stri
         }
     }
     Ok((Image { spans }, files))
+}
+
+/// Gives a segment unpacked with no address the regions another manifest of the same image has for it.
+pub(crate) fn place_segments(unpacked: &Path, known: &str) -> Result<()> {
+    let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(unpacked)?)?;
+    let known: serde_json::Value = serde_json::from_str(known)?;
+    let unplaced = |s: &serde_json::Value| s["load"].is_null() && s["regions"].as_array().is_none_or(Vec::is_empty);
+    let segments = manifest["segments"].as_array_mut().context("manifest has no segments")?;
+    if !segments.iter().any(unplaced) {
+        return Ok(());
+    }
+    if manifest["identity"]["sha256"] != known["identity"]["sha256"] {
+        bail!("{} is not the image chips placed", unpacked.display());
+    }
+    for segment in manifest["segments"].as_array_mut().context("manifest has no segments")?.iter_mut().filter(|s| unplaced(s)) {
+        let same = known["segments"].as_array().and_then(|all| all.iter().find(|k| k["file"] == segment["file"]));
+        let regions = same.map(|k| k["regions"].clone()).filter(|r| r.as_array().is_some_and(|r| !r.is_empty()));
+        segment["regions"] = regions.with_context(|| format!("no address is known for segment {}", segment["file"]))?;
+    }
+    std::fs::write(unpacked, serde_json::to_string_pretty(&manifest)?)?;
+    Ok(())
 }
 
 /// Copies the unpacked segments to `out` for the decompiler, with jumps to a routine's own uncached alias
@@ -76,7 +99,7 @@ pub(crate) fn fall_through_alias_jumps(unpack: &Path, out: &Path, image: &str) -
             regions.push((parse_hex(&r.address)?, parse_hex(&r.offset)? as usize, parse_hex(&r.length)? as usize));
         }
         if regions.is_empty() {
-            regions.push((parse_hex(&segment.load)?, 0, bytes.len()));
+            regions.push((parse_hex(segment.load.as_deref().context("segment has no address")?)?, 0, bytes.len()));
         }
         let before = patched.len();
         for (address, offset, length) in regions {
@@ -240,6 +263,27 @@ pub fn run(image: &config::Image, facts: &Facts, options: &Options) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_flat_segment_takes_the_regions_known_for_the_same_image() {
+        let manifest = |sha: &str, regions: &str| {
+            format!(r#"{{"identity":{{"sha256":"{sha}"}},"segments":[{{"file":"segments/image.bin","load":null,"regions":{regions}}}]}}"#)
+        };
+        let path = std::env::temp_dir().join(format!("sgi-place-{}.json", std::process::id()));
+        std::fs::write(&path, manifest("a", "[]")).unwrap();
+        let known = manifest("a", r#"[{"address":"0xbfc00000","offset":"0x0","length":"0x10"}]"#);
+        place_segments(&path, &known).unwrap();
+        let dir = path.with_extension("d");
+        std::fs::create_dir_all(dir.join("segments")).unwrap();
+        std::fs::copy(&path, dir.join("p.prom.json")).unwrap();
+        std::fs::write(dir.join("segments/image.bin"), [0; 16]).unwrap();
+        assert_eq!(load_image(&dir, "p").unwrap().1[0].1, 0xbfc0_0000);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("0xbfc00000"));
+        std::fs::write(&path, manifest("b", "[]")).unwrap();
+        assert!(place_segments(&path, &known).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
     use super::*;
 
     #[test]

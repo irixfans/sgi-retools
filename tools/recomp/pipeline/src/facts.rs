@@ -34,6 +34,8 @@ pub struct Facts {
     pub data: Vec<Datum>,
     /// The image's C type header, when chips has one.
     pub types: Option<String>,
+    /// chips' manifest of the image, which knows where the bytes of a flat image run.
+    pub manifest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -141,7 +143,8 @@ fn show(chips: &Path, pin: &str, path: &str) -> Result<Option<String>> {
 pub fn load(chips: &Path, pin: &str, map: &str) -> Result<Facts> {
     let code = show(chips, pin, &format!("{map}.code.json"))?.with_context(|| format!("chips at {pin} has no {map}.code.json"))?;
     let (routines, data) = parse_code_map(&code)?;
-    Ok(Facts { routines, data, types: show(chips, pin, &format!("{map}.types.h"))? })
+    let manifest = show(chips, pin, &format!("{map}.prom.json"))?;
+    Ok(Facts { routines, data, types: show(chips, pin, &format!("{map}.types.h"))?, manifest })
 }
 
 /// The same from the directory a `promkit build` wrote, which names its files after the image.
@@ -155,7 +158,8 @@ pub fn load_built(dir: &Path, map: &str) -> Result<Facts> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    Ok(Facts { routines, data, types })
+    let manifest = std::fs::read_to_string(dir.join(format!("{stem}.prom.json"))).ok();
+    Ok(Facts { routines, data, types, manifest })
 }
 
 #[cfg(test)]

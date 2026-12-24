@@ -37,10 +37,13 @@ pub fn load(manifest: &Path) -> Result<Vec<(u64, Vec<u8>)>> {
     let dir = manifest.parent().unwrap_or(Path::new("."));
     let mut out = Vec::new();
     for segment in parsed.segments {
-        let Some(load) = &segment.load else { continue };
+        // a flat image has no address of its own; its regions carry them
+        if segment.load.is_none() && segment.regions.is_empty() {
+            continue;
+        }
         let path = dir.join(&segment.file);
         let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-        if segment.regions.is_empty() {
+        if let (Some(load), true) = (&segment.load, segment.regions.is_empty()) {
             out.push((hex(load)?, bytes));
             continue;
         }
@@ -69,9 +72,10 @@ mod tests {
                 {"address":"0x81000000","offset":"0x0","length":"0x4"},
                 {"address":"0x81000004","offset":"0x6","length":"0x2"}]},
             {"file":"flat.bin","load":"0xbfc00000"},
-            {"file":"absent.bin","load":null}]}"#).unwrap();
+            {"file":"absent.bin","load":null},
+            {"file":"flat.bin","load":null,"regions":[{"address":"0x1000","offset":"0x0","length":"0x2"}]}]}"#).unwrap();
         let got = load(&dir.join("p.prom.json")).unwrap();
-        assert_eq!(got, [(0x8100_0000, b"CCCC".to_vec()), (0x8100_0004, b"DD".to_vec()), (0xbfc0_0000, b"FF".to_vec())]);
+        assert_eq!(got, [(0x8100_0000, b"CCCC".to_vec()), (0x8100_0004, b"DD".to_vec()), (0xbfc0_0000, b"FF".to_vec()), (0x1000, b"FF".to_vec())]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

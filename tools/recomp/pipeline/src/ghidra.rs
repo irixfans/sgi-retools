@@ -12,7 +12,7 @@ use crate::accessors;
 use crate::asm;
 use crate::config::Image;
 use crate::facts::{Facts, Routine, parse_hex};
-use crate::second::{fall_through_alias_jumps, load_image};
+use crate::second::{fall_through_alias_jumps, load_image, place_segments};
 use crate::translate::{header, lost_result};
 
 /// The `--hand-functions` list: each routine's exact body.
@@ -172,6 +172,9 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
             "unpack".into(),
         ],
     )?;
+    if let Some(known) = &facts.manifest {
+        place_segments(&paths.work.join("unpack").join(format!("{name}.prom.json")), known)?;
+    }
     let patched = fall_through_alias_jumps(&paths.work.join("unpack"), &paths.work.join("decompile-in"), name)?;
     let removed: String = patched.iter().map(|at| format!("{at:#x}\n")).collect();
     std::fs::write(paths.work.join("uncached.tsv"), removed)?;
