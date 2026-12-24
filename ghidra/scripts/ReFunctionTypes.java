@@ -26,6 +26,10 @@
  * @category RE
  */
 
+import java.util.HashSet;
+import java.util.Set;
+import ghidra.program.model.data.Undefined4DataType;
+import ghidra.program.model.listing.ParameterImpl;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -85,6 +89,14 @@ public class ReFunctionTypes extends GhidraScript {
 			DataTypeParser.AllowedDataTypes.ALL);
 		List<String> failed = new ArrayList<>();
 		int convention = 0, typed = 0, returns = 0, rules = 0;
+		// taken before any rule changes a signature: nobody declared these, so the decompiler may see more
+		Set<Function> inferred = new HashSet<>();
+		for (Function function : currentProgram.getFunctionManager().getFunctions(true)) {
+			SourceType source = function.getSignatureSource();
+			if (source == SourceType.DEFAULT || source == SourceType.ANALYSIS) {
+				inferred.add(function);
+			}
+		}
 		for (String line : Files.readAllLines(Paths.get(args[0]))) {
 			if (line.isBlank() || line.startsWith("#")) {
 				continue;
@@ -148,6 +160,10 @@ public class ReFunctionTypes extends GhidraScript {
 				}
 				int index = Integer.parseInt(f[2]);
 				for (Function function : functions) {
+					while (inferred.contains(function) && function.getParameterCount() <= index) {
+						function.addParameter(new ParameterImpl(null, Undefined4DataType.dataType, currentProgram),
+							SourceType.USER_DEFINED);
+					}
 					Parameter parameter = function.getParameter(index);
 					if (parameter == null) {
 						failed.add(function.getName() + " has no parameter " + index);
