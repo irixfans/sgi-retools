@@ -601,6 +601,16 @@ mod tests {
     }
 
     #[test]
+    fn an_argument_register_a_direct_call_never_set_is_not_compared() {
+        // move s0,ra; jal helper; nop; jal helper; nop; jr s0; nop
+        let code = [0x03e0_8025, 0x0c40_0400, 0, 0x0c40_0400, 0, 0x0200_0008, 0];
+        assert_eq!(verdict_on(&code, &[], "helper(x); helper(7)", "unset-direct", &Extra::default()), Verdict::Pass);
+        // one the site does set still is: li a0,9 in the second call's delay slot
+        let code = [0x03e0_8025, 0x0c40_0400, 0, 0x0c40_0400, 0x2404_0009, 0x0200_0008, 0];
+        assert!(matches!(verdict_on(&code, &[], "helper(x); helper(7)", "set-direct", &Extra::default()), Verdict::Differs(..)));
+    }
+
+    #[test]
     fn a_faithful_rewrite_passes() {
         assert_eq!(verdict("helper(x.wrapping_add(1)).wrapping_add(2)", "pass"), Verdict::Pass);
     }

@@ -642,18 +642,34 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         if !frame && (signatures.contains_key(&name) || !builtin(uc, &mut s, &name)) {
             let sig = signatures.get(&name).cloned().unwrap_or_default();
             let mut args = arguments(uc, &mut s, &loaded, abi, &sig);
+            // what the last call left behind, which a site reached over another path never overwrote
+            let last = (!s.trace.calls.is_empty()).then(|| mix(s.seed, 0x2000 + s.trace.calls.len() as u64));
+            let left = |uc: &Unicorn<()>, register: R| {
+                let junk = CLOBBERED.iter().position(|c| *c == register).zip(last).map(|(i, r)| extend(mix(r, i as u64) as u32));
+                junk.is_some_and(|junk| uc.reg_read(register).is_ok_and(|held| held == junk))
+            };
+            if indirect.is_some() {
+                // only argument registers: a 64-bit o32 value takes two, and is junk only if both are
+                let mut slot = 0;
+                for (arg, &mask) in args.iter_mut().zip(&sig.params) {
+                    let width = if abi == Abi::O32 && mask == u64::MAX { 2 } else { 1 };
+                    slot += slot % width;
+                    let registers = ARGS.get(slot..slot + width).filter(|_| slot + width <= if abi == Abi::O32 { 4 } else { 8 });
+                    if registers.is_some_and(|r| r.iter().all(|&r| left(uc, r))) {
+                        *arg = Value::Unset;
+                    }
+                    slot += width;
+                }
+            }
             drop_unread(&name, &mut args);
             // nothing declares what a pointer is called with
             if !signatures.contains_key(&name) && args.is_empty() {
                 let all = if abi == Abi::O32 { 4 } else { 8 };
                 let count = indirect.as_ref().map_or(all, |sites| sites.get(&back.wrapping_sub(8)).copied().unwrap_or(0));
                 let word = if abi == Abi::O32 { u64::from(u32::MAX) } else { u64::MAX };
-                // what the last call left behind, which a site reached over another path never overwrote
-                let last = (!s.trace.calls.is_empty()).then(|| mix(s.seed, 0x2000 + s.trace.calls.len() as u64));
-                let given: Vec<(R, u64)> = ARGS.iter().take(count as usize).map(|&r| (r, uc.reg_read(r).unwrap_or(0) & word)).collect();
-                for (register, w) in given {
-                    let left = CLOBBERED.iter().position(|c| *c == register).zip(last).map(|(i, r)| extend(mix(r, i as u64) as u32) & word);
-                    args.push(if indirect.is_some() && left == Some(w) { Value::Unset } else { value(uc, &loaded, w) });
+                for &register in ARGS.iter().take(count as usize) {
+                    let w = uc.reg_read(register).unwrap_or(0) & word;
+                    args.push(if indirect.is_some() && left(uc, register) { Value::Unset } else { value(uc, &loaded, w) });
                 }
             }
             s.trace.calls.push((name.clone(), args));
