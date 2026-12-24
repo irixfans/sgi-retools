@@ -199,7 +199,9 @@ fn made_up(name: &str) -> Option<(u64, bool)> {
     if !prefix.chars().all(|c| c.is_ascii_lowercase()) || digits.len() < 8 {
         return None;
     }
-    Some((u64::from_str_radix(digits, 16).ok()?, matches!(prefix, "i" | "l")))
+    // `_1` names the byte that far into a global Ghidra split
+    let (digits, offset) = digits.split_once('_').map_or(Some((digits, 0)), |(d, n)| Some((d, n.parse::<u64>().ok()?)))?;
+    Some((u64::from_str_radix(digits, 16).ok()? + offset, matches!(prefix, "i" | "l")))
 }
 
 fn hex(text: &str) -> u64 {
@@ -628,6 +630,13 @@ mod tests {
         assert!(helper("SUB41").unwrap().starts_with("#define SUB41(x, n) ((uchar)"));
         assert_eq!(helper("CONCAT88"), None);
         assert_eq!(helper("DAT_81000000"), None);
+    }
+
+    #[test]
+    fn a_piece_of_a_global_is_declared_at_its_offset() {
+        assert_eq!(made_up("DAT_81060bf0_1"), Some((0x8106_0bf1, false)));
+        assert_eq!(made_up("_DAT_81060bf0_12"), Some((0x8106_0bfc, false)));
+        assert_eq!(made_up("iRam81060bf0"), Some((0x8106_0bf0, true)));
     }
 
     #[test]
