@@ -13,5 +13,12 @@ A line of `calls.jsonl` is one call: its argument registers, what its instructio
 (tagged with how many callees had returned by then), and what each callee returned. Up to 16 calls with different
 arguments are kept per routine. Instructions are matched by address and bytes, so an OS reusing the addresses is ignored.
 
-It needs QEMU 9.1 or later built with plugins, A watch list with 16-digit addresses is a 64-bit image's:
+An emulator without QEMU's plugins, such as iris, is recorded through its GDB stub instead. It writes the same file.
+The machine must be big-endian, and FPU loads are not recorded.
+
+```sh
+sgi-record-gdb --connect 127.0.0.1:1234 --routines watch.txt --out calls.jsonl
+```
+
+It needs QEMU 9.1 or later built with plugins. A watch list with 16-digit addresses is a 64-bit image's:
 eight argument registers and whole addresses are recorded.

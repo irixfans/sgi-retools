@@ -55,7 +55,7 @@ fn device(wide: bool, address: u64) -> bool {
     address >> 30 & 3 == 0b10 && (0x1000_0000..0x1fc0_0000).contains(&physical)
 }
 
-fn links(word: u32) -> bool {
+pub fn links(word: u32) -> bool {
     let (op, rt, function) = (word >> 26, word >> 16 & 31, word & 63);
     op == 3 || (op == 0 && function == 9) || (op == 1 && rt >= 16)
 }
@@ -120,6 +120,22 @@ impl Recorder {
         if open.call.reads.len() > READS {
             self.open.remove(&routine);
         }
+    }
+
+    // the GDB recorder's use; the plugin records whatever runs
+    #[allow(dead_code)]
+    pub fn full(&self, routine: u64) -> bool {
+        self.kept.get(&routine).is_some_and(|k| k.len() >= CALLS)
+    }
+
+    #[allow(dead_code)]
+    pub fn recording(&self, routine: u64) -> bool {
+        self.open.get(&routine).is_some_and(|o| !o.returned)
+    }
+
+    #[allow(dead_code)]
+    pub fn drop_call(&mut self, routine: u64) {
+        self.open.remove(&routine);
     }
 
     /// Calls that are complete; `all` at exit takes the unfinished ones too.
