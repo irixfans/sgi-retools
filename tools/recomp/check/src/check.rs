@@ -166,7 +166,9 @@ fn build(source: &Path, unit: &Unit, routine: u64, image: &Image, extra: &Extra,
             continue;
         }
         let data = unit.statics.iter().any(|s| s == name).then(|| data_address(name, image.abi, extra)).flatten();
-        let address = match image.routines.get(name).map(|r| r.0).or(data) {
+        // the image's own memset may be beyond a direct jump, and then ours to stand in for like any callee
+        let reachable = |at: &u64| !matches!(name, "memset" | "memcpy" | "memmove") || at >> 28 == routine >> 28;
+        let address = match image.routines.get(name).map(|r| r.0).filter(reachable).or(data) {
             Some(address) => address,
             None => {
                 let address = canonical(image.abi, region(image.abi, routine, 0x0d00_0000)) + 8 * stubs.len() as u64;
@@ -387,7 +389,8 @@ mod tests {
         let image = Image {
             abi: Abi::O32,
             segments: first.into_iter().chain([(AT, code.iter().flat_map(|w| w.to_be_bytes()).chain(data.iter().copied()).collect())]).collect(),
-            routines: HashMap::from([("caller".into(), (AT, 4 * code.len() as u64)), ("helper".into(), (HELPER, 8))]),
+            // an image's own memset may be in another 256 MB region
+            routines: HashMap::from([("caller".into(), (AT, 4 * code.len() as u64)), ("helper".into(), (HELPER, 8)), ("memset".into(), (0xffff_ffff_a000_0100, 8))]),
             names: HashMap::from([(AT, "caller".into()), (HELPER, "helper".into())]),
             recorded: HashMap::new(),
             indirect: HashMap::new(),
@@ -399,6 +402,14 @@ mod tests {
         let v = check(&source, AT, &image, extra, 8, &dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         v
+    }
+
+    #[test]
+    fn a_compiler_helper_is_not_linked_to_a_copy_a_jump_cannot_reach() {
+        // jr ra; li v0,0
+        let code = [0x03e0_0008, 0x2402_0000];
+        let body = "let mut b = [0u8; 4096]; core::hint::black_box(&mut b); x.wrapping_sub(x)";
+        assert_eq!(verdict_among(None, &code, &[], body, "far-memset", &Extra::default()), Verdict::Pass);
     }
 
     #[test]
