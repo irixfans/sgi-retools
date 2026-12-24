@@ -11,11 +11,11 @@ use unicorn_engine::Mips64CpuModel;
 use crate::emu::{Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, mix, plausible, keeps_data_in_fp};
 use crate::unit::{self, Unit};
 
-/// The rustc target, CPU and ISA features of an image's ABI. The targets turn release 2 on by their own
-/// features, which no SGI processor has and a CPU choice alone leaves in place.
+/// The rustc target, CPU and ISA features of an image's ABI. The targets turn MIPS32 and release 2 on by
+/// their own features, which a CPU choice alone leaves in place.
 fn target(abi: Abi) -> (&'static str, &'static str, &'static str) {
     match abi {
-        Abi::O32 => ("mips-unknown-linux-gnu", "mips2", "-mips32r2,+mips2"),
+        Abi::O32 => ("mips-unknown-linux-gnu", "mips2", "-mips32r2,-mips32,-mips4_32r2,-mips4_32,+mips2"),
         Abi::N64 => ("mips64-unknown-linux-gnuabi64", "mips3", "-mips64r2,-mips32r2,+mips3"),
     }
 }
@@ -357,7 +357,7 @@ mod tests {
             names: HashMap::from([(AT, "caller".into()), (HELPER, "helper".into())]),
             recorded: HashMap::new(),
             indirect: HashMap::new(),
-            cpu: Mips64CpuModel::R10000,
+            cpu: Mips64CpuModel::R4000,
             gp: 0,
             trace: false,
         };
@@ -413,6 +413,13 @@ mod tests {
         let code = [0x3c08_a100, 0x2508_0010, 0x0100_0008, 0, 0x2402_0007, 0x03e0_0008, 0];
         assert_eq!(verdict_on(&code, &[], "7", "alias", &Extra::default()), Verdict::Pass);
         assert!(matches!(verdict_on(&code, &[], "helper(x)", "alias-lost", &Extra::default()), Verdict::Differs(..)));
+    }
+
+    #[test]
+    fn a_rewrite_uses_no_instruction_the_processor_lacks() {
+        // bnez a0,1f; move v0,a0; li v0,7; 1: jr ra; nop
+        let code = [0x1480_0002, 0x0080_1025, 0x2402_0007, 0x03e0_0008, 0];
+        assert_eq!(verdict_on(&code, &[], "if x != 0 { x } else { 7 }", "isa", &Extra::default()), Verdict::Pass);
     }
 
     #[test]
