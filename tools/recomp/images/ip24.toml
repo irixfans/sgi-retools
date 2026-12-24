@@ -1,0 +1,6 @@
+# IP24 (Indy) PROM 5.3 rev B10, for R4x00 and R5000.
+abi = "o32"
+image = "ip24prom-5.3revb10.bin"
+code_map = "software/firmware/ip22/generated/ip24prom-5.3revb10.bin"
+# Uncached KSEG1 below the PROM itself: the decompiler must keep every access.
+volatile = [["0xa0000000", "0xbfc00000"]]
