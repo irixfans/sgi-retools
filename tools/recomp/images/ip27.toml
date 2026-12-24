@@ -2,12 +2,12 @@
 abi = "n64"
 image = "ip27prom-6.156.img"
 code_map = "software/firmware/ip27/generated/ip27prom-6.156.img"
-# The first 8 GB of each uncached xkphys space (Hub special, I/O, memory special, uncached) and the KSEG1 alias.
-# Ghidra makes a block of each range and refuses more than 16 GB.
+# The first 2 GB of each uncached xkphys space (Hub special, I/O, memory special, uncached) and the KSEG1 alias.
+# Ghidra makes a block of each range, and refuses a program of more than 16 GB in all.
 volatile = [
-    ["0x9000000000000000", "0x9000000200000000"],
-    ["0x9200000000000000", "0x9200000200000000"],
-    ["0x9400000000000000", "0x9400000200000000"],
-    ["0x9600000000000000", "0x9600000200000000"],
+    ["0x9000000000000000", "0x9000000080000000"],
+    ["0x9200000000000000", "0x9200000080000000"],
+    ["0x9400000000000000", "0x9400000080000000"],
+    ["0x9600000000000000", "0x9600000080000000"],
     ["0xffffffffa0000000", "0xffffffffbfc00000"],
 ]
