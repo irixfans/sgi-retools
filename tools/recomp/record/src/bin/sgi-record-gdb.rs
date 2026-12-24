@@ -13,6 +13,9 @@ use record::Recorder;
 /// Instructions followed per call; a routine polling a device for longer is dropped.
 const STEPS: usize = 20_000;
 const PC: usize = 37;
+/// Stops at one address before its breakpoint is dropped: a stop is slow, and a routine called with the same
+/// arguments never fills its quota.
+const ENTRIES: u32 = 20;
 
 /// What the recorder needs of a stopped machine.
 trait Target {
@@ -37,6 +40,8 @@ struct Session<T> {
     recorder: Recorder,
     out: Box<dyn std::io::Write>,
     entries: HashSet<u64>,
+    /// Stops at each address.
+    hits: HashMap<u64, u32>,
 }
 
 struct Access {
@@ -99,8 +104,23 @@ impl<T: Target> Session<T> {
         Some(())
     }
 
+    /// Counts a stop at `at`, and stops watching `routine` once there have been too many.
+    fn drop_if_hot(&mut self, at: u64, routine: u64) -> Option<()> {
+        let hits = self.hits.entry(at).or_insert(0);
+        *hits += 1;
+        if (*hits >= ENTRIES || self.recorder.full(routine)) && self.entries.remove(&routine) {
+            let entry = self.extend(routine);
+            self.target.breakpoint(entry, false)?;
+        }
+        Some(())
+    }
+
     fn enter(&mut self, at: u64) -> Option<()> {
-        let Some(routine) = self.routines.get(&at) else { return Some(()) };
+        let Some(routine) = self.routines.get(&at) else {
+            // iris stops at the cached alias of an uncached breakpoint too, where nothing is watched
+            let alias = at ^ 0x2000_0000;
+            return if self.entries.contains(&alias) { self.drop_if_hot(at, alias) } else { Some(()) };
+        };
         let (size, first) = (routine.size, routine.first);
         // other code runs at these addresses once an OS has taken the memory back
         if self.target.memory(self.extend(at), 4)? != u64::from(first) {
@@ -111,10 +131,7 @@ impl<T: Target> Session<T> {
         let args: Vec<u64> = r[4..4 + count].iter().map(|&v| self.narrow(v)).collect();
         self.recorder.enter(at, size, &args, self.narrow(r[29]), self.narrow(r[31]));
         self.write(false);
-        if self.recorder.full(at) && self.entries.remove(&at) {
-            let entry = self.extend(at);
-            self.target.breakpoint(entry, false)?;
-        }
+        self.drop_if_hot(at, at)?;
         if self.recorder.recording(at) { self.follow(at) } else { Some(()) }
     }
 
@@ -313,7 +330,7 @@ fn main() -> Result<(), String> {
     let stream = TcpStream::connect(&connect).map_err(|e| format!("{connect}: {e}"))?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
     let entries = routines.keys().copied().collect();
-    let mut session = Session { target: Stub { stream, digits }, routines, wide, recorder: Recorder::new(wide), out: Box::new(out), entries };
+    let mut session = Session { target: Stub { stream, digits }, routines, wide, recorder: Recorder::new(wide), out: Box::new(out), entries, hits: HashMap::new() };
     session.run();
     session.write(true);
     Ok(())
@@ -380,7 +397,7 @@ mod tests {
         let routines = HashMap::from([(AT, Routine { size: 4 * words.len() as u64, first, words })]);
         let sink = Sink::default();
         let target = Fake { states, now: 0, breakpoints: HashSet::new(), first };
-        let mut session = Session { target, routines, wide: false, recorder: Recorder::new(false), out: Box::new(sink.clone()), entries: HashSet::from([AT]) };
+        let mut session = Session { target, routines, wide: false, recorder: Recorder::new(false), out: Box::new(sink.clone()), entries: HashSet::from([AT]), hits: HashMap::new() };
         session.run();
         session.write(true);
         let line = String::from_utf8(sink.0.borrow().clone()).unwrap();
@@ -425,6 +442,20 @@ mod tests {
         let states = vec![state(0, 0), state(AT, 0), state(AT + 4, 0), state(CALLEE, 0), state(AT + 8, 9), state(AT + 12, 9), state(0x8100_2000, 9)];
         let call = recorded(words, states);
         assert_eq!(call["returns"], serde_json::json!([[9, 0]]));
+    }
+
+    #[test]
+    fn a_routine_stopped_at_too_often_is_no_longer_watched() {
+        for at in [AT, AT ^ 0x2000_0000] {
+            let routines = HashMap::from([(AT, Routine { size: 4, first: 0, words: vec![0] })]);
+            let target = Fake { states: Vec::new(), now: 0, breakpoints: HashSet::from([AT]), first: 1 };
+            let mut session = Session { target, routines, wide: false, recorder: Recorder::new(false), out: Box::new(Sink::default()), entries: HashSet::from([AT]), hits: HashMap::new() };
+            for _ in 0..ENTRIES {
+                session.enter(at);
+            }
+            // a first word that does not match means other code holds the address, which is not counted
+            assert_eq!(session.entries.contains(&AT), at == AT, "{at:#x}");
+        }
     }
 
     #[test]
