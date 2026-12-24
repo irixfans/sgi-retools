@@ -43,6 +43,9 @@ pub struct Side<'a> {
     pub callees: &'a HashMap<u64, String>,
     pub signatures: &'a HashMap<String, Signature>,
     pub cpu: Mips64CpuModel,
+    /// Some runs the side little-endian: the segments from this index on are its own, the earlier ones are
+    /// big-endian and each load gets the value the original would at that address and width.
+    pub little: Option<usize>,
     /// The image's $gp, which its code loads addresses through; 0 where it sets none.
     pub gp: u64,
     /// Whether moves to and from FP registers are compared, as `keeps_data_in_fp` of the original says.
@@ -176,6 +179,11 @@ fn physical(address: u64) -> u64 {
     if attribute == 2 && space != 3 { ORIGIN_DEVICE | space << 40 | offset } else { offset }
 }
 
+/// A word in a side's byte order.
+fn order(little: bool, bytes: [u8; 4]) -> u32 {
+    if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) }
+}
+
 fn extend(address: u32) -> u64 {
     address as i32 as i64 as u64
 }
@@ -235,6 +243,9 @@ struct State {
     returning: Option<u64>,
     /// What a recorded call found in device registers, by physical address.
     devices: HashMap<u64, VecDeque<u64>>,
+    little: bool,
+    /// Bytes of a little-endian side that are already in its order.
+    native: HashSet<u64>,
 }
 
 fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
@@ -265,7 +276,12 @@ fn replay(uc: &mut Unicorn<()>, state: &mut State, abi: Abi, recorded: &Recorded
             continue;
         }
         let size = usize::from(read.size);
-        for (i, byte) in read.value.to_be_bytes()[8 - size..].iter().enumerate() {
+        let mut bytes = read.value.to_be_bytes()[8 - size..].to_vec();
+        if state.little {
+            bytes.reverse();
+            state.native.extend(phys..phys + size as u64);
+        }
+        for (i, byte) in bytes.iter().enumerate() {
             // the first read of a byte is the one that was there to be found
             if set.insert(phys + i as u64) && map(uc, state, address + i as u64) {
                 let _ = uc.mem_write(phys + i as u64, &[*byte]);
@@ -319,15 +335,20 @@ fn arguments(uc: &mut Unicorn<()>, state: &mut State, loaded: &[Range<u64>], abi
         match abi {
             Abi::O32 if slot < 4 => uc.reg_read(ARGS[slot]).unwrap_or(0) & 0xffff_ffff,
             Abi::N64 if slot < 8 => uc.reg_read(ARGS[slot]).unwrap_or(0),
-            Abi::O32 => u32::from_be_bytes(read_bytes(uc, state, sp + 4 * slot as u64, 4).try_into().unwrap()).into(),
-            Abi::N64 => u64::from_be_bytes(read_bytes(uc, state, sp + 8 * (slot - 8) as u64, 8).try_into().unwrap()),
+            Abi::O32 => order(state.little, read_bytes(uc, state, sp + 4 * slot as u64, 4).try_into().unwrap()).into(),
+            Abi::N64 => {
+                let bytes = read_bytes(uc, state, sp + 8 * (slot - 8) as u64, 8).try_into().unwrap();
+                if state.little { u64::from_le_bytes(bytes) } else { u64::from_be_bytes(bytes) }
+            }
         }
     };
     for &mask in &sig.params {
         let width = if abi == Abi::O32 && mask == u64::MAX { 2 } else { 1 };
         if width == 2 {
             slot += slot % 2;
-            out.push(Value::Word(word(slot, uc, state) << 32 | word(slot + 1, uc, state)));
+            let (first, second) = (word(slot, uc, state), word(slot + 1, uc, state));
+            let (high, low) = if state.little { (second, first) } else { (first, second) };
+            out.push(Value::Word(high << 32 | low));
         } else {
             let w = word(slot, uc, state) & mask;
             out.push(value(uc, loaded, w));
@@ -335,6 +356,23 @@ fn arguments(uc: &mut Unicorn<()>, state: &mut State, loaded: &[Range<u64>], abi
         slot += width;
     }
     out
+}
+
+/// The same call as a little-endian o32 routine receives it: the halves of each 64-bit argument change places.
+pub fn swap_doublewords(case: &Case, sig: &Signature) -> Case {
+    let mut case = case.clone();
+    let mut slot = 0;
+    for &mask in &sig.params {
+        if mask == u64::MAX {
+            slot += slot % 2;
+            if slot + 1 < case.args.len() {
+                case.args.swap(slot, slot + 1);
+            }
+            slot += 1;
+        }
+        slot += 1;
+    }
+    case
 }
 
 /// General registers by number.
@@ -351,9 +389,10 @@ fn within(body: &Range<u64>, address: u64) -> bool {
 /// Gets memory ready for a jump before it runs: Unicorn runs it again if memory is mapped under it, and
 /// loses the delay slot if a hook moves PC. So a target outside the routine is made to return by itself.
 fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: u64) {
+    let little = state.little;
     let word = |uc: &Unicorn<()>, at: u64| {
         let mut bytes = [0; 4];
-        uc.mem_read(physical(at), &mut bytes).ok().map(|()| u32::from_be_bytes(bytes))
+        uc.mem_read(physical(at), &mut bytes).ok().map(|()| order(little, bytes))
     };
     let Some(jump) = word(uc, pc) else { return };
     let op = jump >> 26;
@@ -373,7 +412,7 @@ fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: 
     }
     if !within(body, target) && target != extend(STOP) && target % 4 == 0 && map(uc, state, target) && state.stubs.insert(target) {
         // jr ra; nop
-        let _ = uc.mem_write(physical(target), &[0x03, 0xe0, 0x00, 0x08, 0, 0, 0, 0]);
+        let _ = uc.mem_write(physical(target), &if state.little { [0x08, 0x00, 0xe0, 0x03, 0, 0, 0, 0] } else { [0x03, 0xe0, 0x00, 0x08, 0, 0, 0, 0] });
     }
     let Some(slot) = word(uc, pc + 4) else { return };
     // loads and stores, leaving out cache and prefetch
@@ -384,10 +423,10 @@ fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: 
 }
 
 /// What the instruction at `pc` does to the processor, which leaves no other trace.
-fn privileged(uc: &mut Unicorn<()>, pc: u64, fp_moves: bool) -> Option<(u32, u64)> {
+fn privileged(uc: &mut Unicorn<()>, pc: u64, fp_moves: bool, little: bool) -> Option<(u32, u64)> {
     let mut bytes = [0; 4];
     uc.mem_read(physical(pc), &mut bytes).ok()?;
-    let w = u32::from_be_bytes(bytes);
+    let w = order(little, bytes);
     let register = |n: u32| uc.reg_read(GPR[(n & 31) as usize]).unwrap_or(0);
     match (w >> 26, w >> 21 & 31) {
         // mtc0, dmtc0
@@ -455,15 +494,18 @@ fn builtin(uc: &mut Unicorn<()>, state: &mut State, name: &str) -> bool {
 
 pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let e = |x| anyhow!("unicorn: {x:?}");
-    let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | Mode::BIG_ENDIAN).map_err(e)?;
+    let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | if side.little.is_some() { Mode::LITTLE_ENDIAN } else { Mode::BIG_ENDIAN }).map_err(e)?;
     uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
     let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), device: Vec::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new() };
-    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new() }));
+    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new() }));
     let mut loaded = Vec::new();
     {
         let mut s = state.borrow_mut();
-        for (base, bytes) in side.segments {
+        for (n, (base, bytes)) in side.segments.iter().enumerate() {
             let start = physical(*base);
+            if side.little.is_some_and(|own| n >= own) {
+                s.native.extend(start..start + bytes.len() as u64);
+            }
             for page in (start & !(PAGE - 1)..start + bytes.len() as u64).step_by(PAGE as usize) {
                 if !s.pages.contains(&page) {
                     uc.mem_map(page, PAGE, Prot::ALL).map_err(e)?;
@@ -498,10 +540,13 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         uc.reg_write(*r, *v).map_err(e)?;
     }
     for (slot, v) in case.args.iter().enumerate().skip(registers) {
-        let (at, bytes) = match side.abi {
+        let (at, mut bytes) = match side.abi {
             Abi::O32 => (extend(STACK_TOP + 4 * slot as u32), (*v as u32).to_be_bytes().to_vec()),
             Abi::N64 => (extend(STACK_TOP + 8 * (slot - 8) as u32), v.to_be_bytes().to_vec()),
         };
+        if side.little.is_some() {
+            bytes.reverse();
+        }
         map(&mut uc, &mut state.borrow_mut(), at);
         uc.mem_write(physical(at), &bytes).map_err(e)?;
     }
@@ -527,6 +572,18 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             return true;
         }
         let mut value = written as u64 & (u64::MAX >> (64 - 8 * size.min(8)));
+        if s.little && !is_device(abi, phys, &s.loaded) {
+            // the first load of big-endian bytes turns them round, so it gets the original's value
+            let range = phys..phys + size as u64;
+            if !write && !range.clone().any(|b| s.native.contains(&b)) {
+                let mut bytes = vec![0; size];
+                if uc.mem_read(phys, &mut bytes).is_ok() {
+                    bytes.reverse();
+                    let _ = uc.mem_write(phys, &bytes);
+                }
+            }
+            s.native.extend(range);
+        }
         if is_device(abi, phys, &s.loaded) {
             if !write {
                 // a device register changes between reads, so a polling loop can end
@@ -536,6 +593,10 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
                     None => mix(s.seed, phys ^ s.reads << 40) & (u64::MAX >> (64 - 8 * size.min(8))),
                 };
                 let _ = uc.mem_write(phys, &value.to_be_bytes()[8 - size.min(8)..]);
+            }
+            // devices stay big-endian at the same addresses, so what reaches one is the bytes, not the register
+            if write && s.little {
+                value = value.swap_bytes() >> (64 - 8 * size.min(8));
             }
             s.trace.device.push(Access { write, address: phys, size, value });
         } else if write {
@@ -562,7 +623,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             let _ = uc.emu_stop();
             return;
         }
-        if let Some(effect) = privileged(uc, pc, fp_moves) {
+        if let Some(effect) = privileged(uc, pc, fp_moves, s.little) {
             s.trace.privileged.push(effect);
         }
         if within(&body, pc) {
@@ -608,6 +669,11 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
                     let _ = uc.reg_write(R::V1, v1);
                 }
                 replay(uc, &mut s, abi, recorded, n);
+            }
+            if s.little && abi == Abi::O32 && sig.result == u64::MAX {
+                let [v0, v1] = [R::V0, R::V1].map(|r| uc.reg_read(r).unwrap_or(0));
+                let _ = uc.reg_write(R::V0, v1);
+                let _ = uc.reg_write(R::V1, v0);
             }
         }
         if s.stubs.contains(&pc) {
@@ -810,7 +876,7 @@ mod tests {
         let segments = [(extend(AT), words.iter().flat_map(|w| w.to_be_bytes()).collect())];
         let (callees, signatures) = (HashMap::new(), HashMap::new());
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
-        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, gp: 0, fp_moves: false, indirect };
+        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect };
         execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap()
     }
 
@@ -820,7 +886,7 @@ mod tests {
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u32::MAX.into()], result: u32::MAX.into() })]);
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
         let fp_moves = keeps_data_in_fp(words);
-        let side = Side { abi, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, gp: 0, fp_moves, indirect: None };
+        let side = Side { abi, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves, indirect: None };
         execute(&side, case).unwrap()
     }
 
@@ -830,7 +896,7 @@ mod tests {
         let segments = [(extend(AT), [0x0080_100a, JR_RA, NOP].iter().flat_map(|w: &u32| w.to_be_bytes()).collect())];
         let (callees, signatures) = (HashMap::new(), HashMap::new());
         let on = |cpu| {
-            let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body: extend(AT)..extend(AT) + 12, callees: &callees, signatures: &signatures, cpu, gp: 0, fp_moves: false, indirect: None };
+            let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body: extend(AT)..extend(AT) + 12, callees: &callees, signatures: &signatures, cpu, little: None, gp: 0, fp_moves: false, indirect: None };
             execute(&side, &Case { args: vec![5], seed: 7, recorded: None }).unwrap().end
         };
         assert!(matches!(on(Mips64CpuModel::R10000), End::Returned(..)));
@@ -1011,7 +1077,7 @@ mod tests {
         let callees = HashMap::from([(extend(AT) + 0x1000, "memset".to_string())]);
         let signatures = HashMap::from([("memset".to_string(), Signature { params: vec![u32::MAX.into(); 3], result: 0 })]);
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
-        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, gp: 0, fp_moves: false, indirect: None };
+        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None };
         assert!(execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap().calls.is_empty());
     }
 
@@ -1037,7 +1103,7 @@ mod tests {
         let callees = HashMap::from([(HIGH + 0x1000, "helper".to_string())]);
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u64::MAX], result: u64::MAX })]);
         let body = HIGH..HIGH + 4 * words.len() as u64;
-        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH, body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, gp: 0, fp_moves: false, indirect: None };
+        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH, body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None };
         execute(&side, &Case { args: vec![a0], seed: 7, recorded: None }).unwrap()
     }
 
@@ -1059,7 +1125,7 @@ mod tests {
         assert_eq!(global_pointer(&built), 0x1fc0_7ff0);
         let segments = [(HIGH, bytes)];
         let (callees, signatures) = (HashMap::new(), HashMap::new());
-        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH + 16, body: HIGH..HIGH + 24, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, gp: HIGH, fp_moves: false, indirect: None };
+        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH + 16, body: HIGH..HIGH + 24, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: HIGH, fp_moves: false, indirect: None };
         let end = execute(&side, &Case { args: Vec::new(), seed: 7, recorded: None }).unwrap().end;
         assert!(matches!(end, End::Returned(1234, _)), "{end:?}");
     }

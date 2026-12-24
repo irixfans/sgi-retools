@@ -13,6 +13,10 @@ For rewritten units, `--runtime` names the `recomp_rt` source and `--registers` 
 
 `DIR` is the pipeline's work directory. Only units that type-checked are run, and verdicts go to `DIR/check/results.json`.
 
+`--byte-order little` checks the rewrite built for and run in little-endian against the same big-endian original, into
+`results-little.json`. A load gets the value the original would at that address and width, so a routine that reads the
+same bytes at two widths differs.
+
 `--calls` replays calls from [the recorder](../record/README.md) before the random ones.
 
 A pass means no difference on the inputs tried. A routine whose original never returns on them is

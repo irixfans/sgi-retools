@@ -15,7 +15,7 @@ use check::{Extra, Image, Verdict, canonical, check};
 use emu::Abi;
 use manifest::hex;
 
-const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --prom FILE.prom.json [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE] [--calls FILE] [--trace 0xADDR] [--cpu r4000|r10000]";
+const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --prom FILE.prom.json [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE] [--calls FILE] [--trace 0xADDR] [--cpu r4000|r10000] [--byte-order big|little]";
 /// Names below this matcher confidence are not used, as in the decompile stage.
 const MIN_CONFIDENCE: u32 = 65;
 
@@ -76,7 +76,7 @@ fn image(code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<Image> {
         names.insert(address, name);
     }
     let gp = if abi == Abi::N64 { emu::global_pointer(&segments) } else { 0 };
-    Ok(Image { abi, segments, routines, names, recorded: HashMap::new(), indirect: HashMap::new(), cpu: Mips64CpuModel::R10000, gp, trace: false })
+    Ok(Image { abi, segments, routines, names, recorded: HashMap::new(), indirect: HashMap::new(), cpu: Mips64CpuModel::R10000, little: false, gp, trace: false })
 }
 
 /// Each loaded routine's address and bytes, a line apiece.
@@ -106,6 +106,7 @@ fn main() -> Result<()> {
     let (mut runtime, mut registers, mut routines, mut calls) = (None, None, None, None);
     let mut only = None;
     let mut cpu = Mips64CpuModel::R10000;
+    let mut little = false;
     let (mut cases, mut jobs) = (16, std::thread::available_parallelism()?.get().min(16));
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -126,6 +127,13 @@ fn main() -> Result<()> {
                     _ => bail!("unknown --cpu {value}"),
                 }
             }
+            "--byte-order" => {
+                little = match value.as_str() {
+                    "big" => false,
+                    "little" => true,
+                    _ => bail!("unknown --byte-order {value}"),
+                }
+            }
             "--cases" => cases = value.parse()?,
             "--jobs" => jobs = value.parse()?,
             _ => bail!("{USAGE}"),
@@ -134,6 +142,7 @@ fn main() -> Result<()> {
     let (work, code_map) = (work.context(USAGE)?, code_map.context(USAGE)?);
     let mut image = image(&std::fs::read_to_string(&code_map).with_context(|| format!("cannot read {code_map}"))?, segments)?;
     image.cpu = cpu;
+    image.little = little;
     // absent for units made without the pipeline; their pointer calls go uncompared
     if let Ok(sites) = std::fs::read_to_string(work.join("check/calls.tsv")) {
         image.indirect = sites.lines().filter_map(|l| l.split_once('\t')).filter_map(|(at, n)| Some((canonical(image.abi, u64::from_str_radix(at, 16).ok()?), n.parse().ok()?))).collect();
@@ -169,7 +178,7 @@ fn main() -> Result<()> {
     }
     let out = work.join("check");
     std::fs::create_dir_all(&out)?;
-    let mut extra = Extra::build(runtime.as_deref(), registers.as_deref(), image.abi, &out)?;
+    let mut extra = Extra::build(runtime.as_deref(), registers.as_deref(), image.abi, image.little, &out)?;
     extra.data = data_names(&std::fs::read_to_string(&code_map)?, image.abi)?;
     let next = AtomicUsize::new(0);
     let verdicts = std::thread::scope(|scope| {
@@ -193,7 +202,7 @@ fn main() -> Result<()> {
     })?;
     let verdicts: BTreeMap<String, Verdict> = verdicts.into_iter().flatten().collect();
     // one routine's trace must not replace the results of a whole run
-    let results = if only.is_some() { "trace.json" } else { "results.json" };
+    let results = if only.is_some() { "trace.json" } else if image.little { "results-little.json" } else { "results.json" };
     std::fs::write(out.join(results), serde_json::to_string_pretty(&verdicts)?)?;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for verdict in verdicts.values() {

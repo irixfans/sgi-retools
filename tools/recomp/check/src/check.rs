@@ -8,8 +8,13 @@ use anyhow::{Context, Result, bail};
 use object::{Object, ObjectSection, ObjectSymbol};
 use unicorn_engine::Mips64CpuModel;
 
-use crate::emu::{Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, mix, plausible, keeps_data_in_fp};
+use crate::emu::{Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, mix, plausible, keeps_data_in_fp, Trace, swap_doublewords};
 use crate::unit::{self, Unit};
+
+/// The little-endian name of a big-endian target.
+fn triple(big: &str, little: bool) -> String {
+    if little { big.replacen("mips", "mipsel", 1).replacen("mipsel64", "mips64el", 1) } else { big.into() }
+}
 
 /// The rustc target, CPU and ISA features of an image's ABI. The targets turn MIPS32 and release 2 on by
 /// their own features, which a CPU choice alone leaves in place.
@@ -44,6 +49,8 @@ pub struct Image {
     pub indirect: HashMap<u64, u32>,
     /// The processor the image runs on.
     pub cpu: Mips64CpuModel,
+    /// Check the rewrite built for, and run in, little-endian.
+    pub little: bool,
     /// The $gp the image's code expects.
     pub gp: u64,
     /// Print both traces of a case that differs.
@@ -76,21 +83,22 @@ pub struct Extra {
 }
 
 impl Extra {
-    pub fn build(runtime: Option<&Path>, registers: Option<&Path>, abi: Abi, dir: &Path) -> Result<Extra> {
+    pub fn build(runtime: Option<&Path>, registers: Option<&Path>, abi: Abi, little: bool, dir: &Path) -> Result<Extra> {
         let registers = registers.map(|r| r.canonicalize().with_context(|| format!("cannot read {}", r.display()))).transpose()?;
         let Some(source) = runtime else { return Ok(Extra { runtime: None, registers, data: HashMap::new() }) };
         let rlib = dir.join("librecomp_rt.rlib");
-        tool(rustc(abi, false).args(["--crate-type", "rlib", "--crate-name", "recomp_rt", "-o"]).arg(&rlib).arg(source))?;
+        tool(rustc(abi, little, false).args(["--crate-type", "rlib", "--crate-name", "recomp_rt", "-o"]).arg(&rlib).arg(source))?;
         Ok(Extra { runtime: Some(rlib), registers, data: HashMap::new() })
     }
 }
 
 /// rustc for the image's ISA, without the standard library.
-fn rustc(abi: Abi, fp: bool) -> Command {
-    let (triple, cpu, isa) = target(abi);
+fn rustc(abi: Abi, little: bool, fp: bool) -> Command {
+    let (big, cpu, isa) = target(abi);
+    let triple = triple(big, little);
     let mut command = Command::new("rustc");
     command
-        .args(["--sysroot", "/opt/sysroot", "--target", triple, "-Zcrate-attr=no_std", "-Zcrate-attr=no_builtins", "--edition", "2021", "-A", "warnings"])
+        .args(["--sysroot", "/opt/sysroot", "--target", &triple, "-Zcrate-attr=no_std", "-Zcrate-attr=no_builtins", "--edition", "2021", "-A", "warnings"])
         .args(["-Copt-level=2", "-Crelocation-model=static"])
         .arg(format!("-Ctarget-cpu={cpu}"))
         .arg(format!("-Ctarget-feature={},+noabicalls,{isa}", if fp { "-soft-float" } else { "+soft-float" }))
@@ -129,11 +137,11 @@ fn data_address(name: &str, abi: Abi, extra: &Extra) -> Option<u64> {
 
 fn build(source: &Path, unit: &Unit, routine: u64, image: &Image, extra: &Extra, dir: &Path) -> Result<Rewrite> {
     let (object_file, elf_file) = (dir.join("r.o"), dir.join("r.elf"));
-    let triple = target(image.abi).0;
+    let triple = triple(target(image.abi).0, image.little);
     let text = std::fs::read_to_string(source)?;
     // the runtime's FP register moves need the FPU; other units stay off it so the compiler cannot use it
     let fp = text.contains("mtc1") || text.contains("mfc1");
-    let mut compile = rustc(image.abi, fp);
+    let mut compile = rustc(image.abi, image.little, fp);
     compile.args(["--extern"]).arg(format!("libc=/opt/sysroot/liblibc-{triple}.rlib"));
     if let Some(rlib) = &extra.runtime {
         compile.arg("--extern").arg(format!("recomp_rt={}", rlib.display()));
@@ -220,6 +228,21 @@ fn case(unit: &Unit, abi: Abi, n: u64) -> Case {
     Case { args, seed, recorded: None }
 }
 
+/// Runs the rewrite on the original's case. Little-endian o32 keeps a 64-bit value's halves the other way round,
+/// going in and coming out.
+fn run_rewrite(side: &Side, case: &Case, unit: &Unit) -> Result<Trace> {
+    if side.little.is_none() || side.abi != Abi::O32 {
+        return execute(side, case);
+    }
+    let mut trace = execute(side, &swap_doublewords(case, &unit.signature))?;
+    if let End::Returned(v0, v1) = trace.end {
+        if unit.signature.result == u64::MAX {
+            trace.end = End::Returned(v1, v0);
+        }
+    }
+    Ok(trace)
+}
+
 pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u64, dir: &Path) -> Result<Verdict> {
     let unit = unit::parse(&std::fs::read_to_string(source)?, image.abi)?;
     let Some(name) = image.names.get(&address) else { return Ok(Verdict::Unchecked("not in the code map".into())) };
@@ -247,6 +270,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         .unwrap_or_default();
     let fp_moves = keeps_data_in_fp(&body);
     let original = Side {
+        little: None,
         abi: image.abi,
         cpu: image.cpu,
         segments: &image.segments,
@@ -259,6 +283,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         indirect: Some(&image.indirect),
     };
     let translated = Side {
+        little: image.little.then_some(image.segments.len()),
         abi: image.abi,
         cpu: image.cpu,
         segments: &[image.segments.clone(), rewrite.segments].concat(),
@@ -279,7 +304,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
     for case in real.chain((0..cases).map(|n| case(&unit, image.abi, n))) {
         let a = execute(&original, &case)?;
         if a.end == End::Limit && a.events() > 0 {
-            let b = execute(&translated, &case)?;
+            let b = run_rewrite(&translated, &case, &unit)?;
             // a rewrite that gets out may only have spent fewer instructions on the same long loop
             if matches!(b.end, End::Returned(..)) {
                 continue;
@@ -294,7 +319,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
             faults += matches!(a.end, End::Fault(_)) as u64;
             continue;
         }
-        let b = execute(&translated, &case)?;
+        let b = run_rewrite(&translated, &case, &unit)?;
         if let Some(cause) = difference(&a, &b, image.abi, unit.signature.result) {
             if image.trace {
                 eprintln!("args {:x?}\nrewrite entry {:#x} text {:x?}\noriginal {a:#x?}\nrewrite {b:#x?}", case.args, translated.entry, translated.body);
@@ -334,6 +359,15 @@ mod tests {
         verdict_on(&code, &[], body, tag, extra)
     }
 
+    fn little(code: &[u32], data: &[u8], unit: &str, tag: &str) -> Verdict {
+        LITTLE.set(true);
+        let v = verdict_of(None, code, data, unit, tag, &Extra::default());
+        LITTLE.set(false);
+        v
+    }
+
+    thread_local!(static LITTLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
     /// `data` follows the routine in the image.
     fn verdict_on(code: &[u32], data: &[u8], body: &str, tag: &str, extra: &Extra) -> Verdict {
         verdict_among(None, code, data, body, tag, extra)
@@ -358,6 +392,7 @@ mod tests {
             recorded: HashMap::new(),
             indirect: HashMap::new(),
             cpu: Mips64CpuModel::R4000,
+            little: LITTLE.get(),
             gp: 0,
             trace: false,
         };
@@ -461,6 +496,7 @@ mod tests {
                 recorded: HashMap::new(),
                 indirect: HashMap::new(),
                 cpu: Mips64CpuModel::R10000,
+                little: false,
                 gp: 0,
                 trace: false,
             };
@@ -491,7 +527,7 @@ mod tests {
             let body = format!("((x >> 5) & 0x3f) ^ (x & !0xff00 | 0x1200) ^ x.swap_bytes() ^ (x as i8 as {ty}) ^ x.rotate_right(9)");
             std::fs::write(&source, format!("#[no_mangle]\npub unsafe extern \"C\" fn f(x: {ty}) -> {ty} {{ {body} }}\n")).unwrap();
             let unit = unit::parse(&std::fs::read_to_string(&source).unwrap(), abi).unwrap();
-            let image = Image { abi, segments: Vec::new(), routines: HashMap::new(), names: HashMap::new(), recorded: HashMap::new(), indirect: HashMap::new(), cpu: Mips64CpuModel::R10000, gp: 0, trace: false };
+            let image = Image { abi, segments: Vec::new(), routines: HashMap::new(), names: HashMap::new(), recorded: HashMap::new(), indirect: HashMap::new(), cpu: Mips64CpuModel::R10000, little: false, gp: 0, trace: false };
             let rewrite = build(&source, &unit, AT, &image, &Extra::default(), &dir).unwrap();
             for (at, bytes) in rewrite.segments.iter().filter(|s| rewrite.text.contains(&s.0)) {
                 for (i, w) in bytes.chunks_exact(4).enumerate() {
@@ -513,6 +549,58 @@ mod tests {
     }
 
     #[test]
+    fn a_little_endian_rewrite_sees_the_values_the_original_sees() {
+        // lui t0,0x8100; lbu v0,24(t0); lw t1,28(t0); sw t1,0(a0); jr ra; addu v0,v0,t1; "abcdefgh"
+        let code = [0x3c08_8100, 0x9102_0018, 0x8d09_001c, 0xac89_0000, 0x03e0_0008, 0x0049_1021];
+        let unit = "#[no_mangle]\npub unsafe extern \"C\" fn caller(to: *mut u32) -> u32 { let b = core::ptr::read_volatile(0x8100_0018u32 as *const u8) as u32; let w = core::ptr::read_volatile(0x8100_001cu32 as *const u32); core::ptr::write_volatile(to, w); b + w }\n";
+        assert_eq!(little(&code, b"abcdefgh", unit, "le-values"), Verdict::Pass);
+        assert!(matches!(little(&code, b"abcdefgh", &unit.replace("b + w", "w"), "le-wrong"), Verdict::Differs(..)));
+    }
+
+    #[test]
+    fn a_word_read_of_bytes_already_read_is_a_little_endian_difference() {
+        // lui t0,0x8100; lbu t1,24(t0); lw v0,24(t0); jr ra; addu v0,v0,t1; nop; "abcd"
+        let code = [0x3c08_8100, 0x9109_0018, 0x8d02_0018, 0x03e0_0008, 0x0049_1021, 0];
+        let unit = "#[no_mangle]\npub unsafe extern \"C\" fn caller() -> u32 { let b = core::ptr::read_volatile(0x8100_0018u32 as *const u8) as u32; b + core::ptr::read_volatile(0x8100_0018u32 as *const u32) }\n";
+        assert_eq!(verdict_of(None, &code, b"abcd", unit, "pun-big", &Extra::default()), Verdict::Pass);
+        assert!(matches!(little(&code, b"abcd", unit, "pun-little"), Verdict::Differs(..)));
+    }
+
+    #[test]
+    fn little_endian_keeps_the_halves_of_a_64_bit_value() {
+        // a result from a callee: move s0,ra; jal helper; nop; andi v0,v1,2; jr s0; nop
+        let code = [0x03e0_8025, 0x0c40_0400, 0, 0x3062_0002, 0x0200_0008, 0];
+        let unit = "extern \"C\" { fn helper() -> u64; }\n#[no_mangle]\npub unsafe extern \"C\" fn caller() -> u32 { helper() as u32 & 2 }\n";
+        assert_eq!(little(&code, &[], unit, "le-callee"), Verdict::Pass);
+        // its own result: li v0,0; jr ra; li v1,5
+        let code = [0x2402_0000, 0x03e0_0008, 0x2403_0005];
+        let unit = "#[no_mangle]\npub unsafe extern \"C\" fn caller() -> u64 { 5 }\n";
+        assert_eq!(little(&code, &[], unit, "le-result"), Verdict::Pass);
+        // its own parameter: jr ra; move v0,a1
+        let code = [0x03e0_0008, 0x00a0_1025];
+        let unit = "#[no_mangle]\npub unsafe extern \"C\" fn caller(x: u64) -> u32 { x as u32 }\n";
+        assert_eq!(little(&code, &[], unit, "le-param"), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_little_endian_doubleword_store_is_compared_as_bytes() {
+        // lui t1,0xbf00; li t0,1; sd t0,0(t1); jr ra; nop
+        let code = [0x3c09_bf00, 0x2408_0001, 0xfd28_0000, 0x03e0_0008, 0];
+        let unit = |shift: &str| format!("#![feature(asm_experimental_arch)]\n#[no_mangle]\npub unsafe extern \"C\" fn caller() {{ core::arch::asm!(\".set push\", \".set mips3\", \"li {{t}}, 1\", {shift} \"sd {{t}}, 0({{p}})\", \".set pop\", p = in(reg) 0xbf000000u32, t = out(reg) _); }}\n");
+        assert_eq!(little(&code, &[], &unit("\"dsll32 {t}, {t}, 24\","), "sd-swapped"), Verdict::Pass);
+        assert!(matches!(little(&code, &[], &unit(""), "sd-raw"), Verdict::Differs(..)));
+    }
+
+    #[test]
+    fn a_device_keeps_its_byte_order_under_a_little_endian_processor() {
+        // lui t0,0xbf00; lw v0,0(t0); jr ra; sw v0,4(t0)
+        let code = [0x3c08_bf00, 0x8d02_0000, 0x03e0_0008, 0xad02_0004];
+        let unit = |read: &str, write: &str| format!("#[no_mangle]\npub unsafe extern \"C\" fn caller() -> u32 {{ let v = {read}(core::ptr::read_volatile(0xbf000000u32 as *const u32)); core::ptr::write_volatile(0xbf000004u32 as *mut u32, {write}(v)); v }}\n");
+        assert_eq!(little(&code, &[], &unit("u32::from_be", "u32::to_be"), "le-device"), Verdict::Pass);
+        assert!(matches!(little(&code, &[], &unit("u32::from", "u32::from"), "le-device-raw"), Verdict::Differs(..)));
+    }
+
+    #[test]
     fn a_faithful_rewrite_passes() {
         assert_eq!(verdict("helper(x.wrapping_add(1)).wrapping_add(2)", "pass"), Verdict::Pass);
     }
@@ -523,7 +611,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("rt.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
         std::fs::write(dir.join("regs.rs"), "pub const ONE: i32 = 1;\n").unwrap();
-        let extra = Extra::build(Some(&dir.join("rt.rs")), Some(&dir.join("regs.rs")), Abi::O32, &dir).unwrap();
+        let extra = Extra::build(Some(&dir.join("rt.rs")), Some(&dir.join("regs.rs")), Abi::O32, false, &dir).unwrap();
         let body = "helper(x.wrapping_add(crate::registers::ONE)).wrapping_add(recomp_rt::two())";
         assert_eq!(verdict_with(body, "runtime", &extra), Verdict::Pass);
         std::fs::remove_dir_all(dir).unwrap();

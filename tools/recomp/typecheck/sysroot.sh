@@ -3,7 +3,7 @@
 set -eu
 export RUSTC_BOOTSTRAP=1
 printf '#![no_std]\n#![allow(non_camel_case_types)]\npub type intptr_t = isize;\npub type uintptr_t = usize;\n' > /tmp/libc.rs
-for t in mips-unknown-linux-gnu mips64-unknown-linux-gnuabi64; do
+for t in mips-unknown-linux-gnu mips64-unknown-linux-gnuabi64 mipsel-unknown-linux-gnu mips64el-unknown-linux-gnuabi64; do
     cargo new -q --lib "/tmp/$t"
     cd "/tmp/$t"
     echo '#![no_std]' > src/lib.rs
