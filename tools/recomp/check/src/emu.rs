@@ -42,6 +42,7 @@ pub struct Side<'a> {
     pub body: Range<u64>,
     pub callees: &'a HashMap<u64, String>,
     pub signatures: &'a HashMap<String, Signature>,
+    pub cpu: Mips64CpuModel,
     /// The image's $gp, which its code loads addresses through; 0 where it sets none.
     pub gp: u64,
     /// Whether moves to and from FP registers are compared, as `keeps_data_in_fp` of the original says.
@@ -453,7 +454,7 @@ fn builtin(uc: &mut Unicorn<()>, state: &mut State, name: &str) -> bool {
 pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let e = |x| anyhow!("unicorn: {x:?}");
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | Mode::BIG_ENDIAN).map_err(e)?;
-    uc.ctl_set_cpu_model(Mips64CpuModel::R10000 as i32).map_err(e)?;
+    uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
     let trace = Trace { end: End::Limit, calls: Vec::new(), device: Vec::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new() };
     let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new() }));
     let mut loaded = Vec::new();
@@ -806,7 +807,7 @@ mod tests {
         let segments = [(extend(AT), words.iter().flat_map(|w| w.to_be_bytes()).collect())];
         let (callees, signatures) = (HashMap::new(), HashMap::new());
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
-        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0, fp_moves: false, indirect };
+        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, gp: 0, fp_moves: false, indirect };
         execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap()
     }
 
@@ -816,8 +817,21 @@ mod tests {
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u32::MAX.into()], result: u32::MAX.into() })]);
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
         let fp_moves = keeps_data_in_fp(words);
-        let side = Side { abi, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0, fp_moves, indirect: None };
+        let side = Side { abi, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, gp: 0, fp_moves, indirect: None };
         execute(&side, case).unwrap()
+    }
+
+    #[test]
+    fn the_cpu_model_decides_which_instructions_exist() {
+        // movz v0,a0,zero is MIPS IV, which an R4000 lacks
+        let segments = [(extend(AT), [0x0080_100a, JR_RA, NOP].iter().flat_map(|w: &u32| w.to_be_bytes()).collect())];
+        let (callees, signatures) = (HashMap::new(), HashMap::new());
+        let on = |cpu| {
+            let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body: extend(AT)..extend(AT) + 12, callees: &callees, signatures: &signatures, cpu, gp: 0, fp_moves: false, indirect: None };
+            execute(&side, &Case { args: vec![5], seed: 7, recorded: None }).unwrap().end
+        };
+        assert!(matches!(on(Mips64CpuModel::R10000), End::Returned(..)));
+        assert!(!matches!(on(Mips64CpuModel::R4000), End::Returned(..)));
     }
 
     const JR_RA: u32 = 0x03e0_0008;
@@ -994,7 +1008,7 @@ mod tests {
         let callees = HashMap::from([(extend(AT) + 0x1000, "memset".to_string())]);
         let signatures = HashMap::from([("memset".to_string(), Signature { params: vec![u32::MAX.into(); 3], result: 0 })]);
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
-        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, gp: 0, fp_moves: false, indirect: None };
+        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, gp: 0, fp_moves: false, indirect: None };
         assert!(execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap().calls.is_empty());
     }
 
@@ -1020,7 +1034,7 @@ mod tests {
         let callees = HashMap::from([(HIGH + 0x1000, "helper".to_string())]);
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u64::MAX], result: u64::MAX })]);
         let body = HIGH..HIGH + 4 * words.len() as u64;
-        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH, body, callees: &callees, signatures: &signatures, gp: 0, fp_moves: false, indirect: None };
+        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH, body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, gp: 0, fp_moves: false, indirect: None };
         execute(&side, &Case { args: vec![a0], seed: 7, recorded: None }).unwrap()
     }
 
@@ -1042,7 +1056,7 @@ mod tests {
         assert_eq!(global_pointer(&built), 0x1fc0_7ff0);
         let segments = [(HIGH, bytes)];
         let (callees, signatures) = (HashMap::new(), HashMap::new());
-        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH + 16, body: HIGH..HIGH + 24, callees: &callees, signatures: &signatures, gp: HIGH, fp_moves: false, indirect: None };
+        let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH + 16, body: HIGH..HIGH + 24, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, gp: HIGH, fp_moves: false, indirect: None };
         let end = execute(&side, &Case { args: Vec::new(), seed: 7, recorded: None }).unwrap().end;
         assert!(matches!(end, End::Returned(1234, _)), "{end:?}");
     }

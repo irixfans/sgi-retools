@@ -10,11 +10,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
+use unicorn_engine::Mips64CpuModel;
 use check::{Extra, Image, Verdict, canonical, check};
 use emu::Abi;
 use manifest::hex;
 
-const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --prom FILE.prom.json [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE] [--calls FILE] [--trace 0xADDR]";
+const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --prom FILE.prom.json [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE] [--calls FILE] [--trace 0xADDR] [--cpu r4000|r10000]";
 /// Names below this matcher confidence are not used, as in the decompile stage.
 const MIN_CONFIDENCE: u32 = 65;
 
@@ -75,7 +76,7 @@ fn image(code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<Image> {
         names.insert(address, name);
     }
     let gp = if abi == Abi::N64 { emu::global_pointer(&segments) } else { 0 };
-    Ok(Image { abi, segments, routines, names, recorded: HashMap::new(), indirect: HashMap::new(), gp, trace: false })
+    Ok(Image { abi, segments, routines, names, recorded: HashMap::new(), indirect: HashMap::new(), cpu: Mips64CpuModel::R10000, gp, trace: false })
 }
 
 /// Each loaded routine's address and bytes, a line apiece.
@@ -104,6 +105,7 @@ fn main() -> Result<()> {
     let (mut work, mut code_map, mut segments) = (None, None, Vec::new());
     let (mut runtime, mut registers, mut routines, mut calls) = (None, None, None, None);
     let mut only = None;
+    let mut cpu = Mips64CpuModel::R10000;
     let (mut cases, mut jobs) = (16, std::thread::available_parallelism()?.get().min(16));
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -117,6 +119,13 @@ fn main() -> Result<()> {
             "--routines" => routines = Some(PathBuf::from(value)),
             "--calls" => calls = Some(PathBuf::from(value)),
             "--trace" => only = Some(hex(&value)?),
+            "--cpu" => {
+                cpu = match value.as_str() {
+                    "r4000" => Mips64CpuModel::R4000,
+                    "r10000" => Mips64CpuModel::R10000,
+                    _ => bail!("unknown --cpu {value}"),
+                }
+            }
             "--cases" => cases = value.parse()?,
             "--jobs" => jobs = value.parse()?,
             _ => bail!("{USAGE}"),
@@ -124,6 +133,7 @@ fn main() -> Result<()> {
     }
     let (work, code_map) = (work.context(USAGE)?, code_map.context(USAGE)?);
     let mut image = image(&std::fs::read_to_string(&code_map).with_context(|| format!("cannot read {code_map}"))?, segments)?;
+    image.cpu = cpu;
     // absent for units made without the pipeline; their pointer calls go uncompared
     if let Ok(sites) = std::fs::read_to_string(work.join("check/calls.tsv")) {
         image.indirect = sites.lines().filter_map(|l| l.split_once('\t')).filter_map(|(at, n)| Some((canonical(image.abi, u64::from_str_radix(at, 16).ok()?), n.parse().ok()?))).collect();

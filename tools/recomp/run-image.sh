@@ -45,5 +45,7 @@ cp "$base/in/calls.tsv" "$out/check/calls.tsv"
 cp "$base/uncached.tsv" "$out/uncached.tsv"
 set -- --work "$out" --code-map "$out/check/code.json" --prom "$(echo "$base"/unpack/*.prom.json)" \
     --runtime "$RUNTIME" --registers "$rules/registers.rs" --jobs "$jobs"
+cpu=$(sed -n 's/^cpu = "\(.*\)"/\1/p' "$config")
+[ -z "$cpu" ] || set -- "$@" --cpu "$cpu"
 [ -z "${CALLS:-}" ] || set -- "$@" --calls "$CALLS"
 "$here/check/run.sh" run -q --release -- "$@"

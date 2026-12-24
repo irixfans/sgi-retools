@@ -10,6 +10,9 @@ use serde::Deserialize;
 pub struct Image {
     /// `o32` or `n64`.
     pub abi: String,
+    /// The checker's processor model, which run-image.sh passes on; R10000 when absent.
+    #[allow(dead_code)]
+    pub cpu: Option<String>,
     /// File name of the PROM image.
     pub image: String,
     /// Path of its chips files, without `.code.json` or `.types.h`.
