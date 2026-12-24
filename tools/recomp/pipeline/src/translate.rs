@@ -112,8 +112,8 @@ struct Row {
 fn clang_flags(abi: &str) -> Result<&'static str> {
     // c2rust parses for the host otherwise, which changes `long` and pointer sizes.
     Ok(match abi {
-        "o32" => "--target=mips-unknown-linux-gnu -march=mips3 -mabi=32 -ffreestanding -w -Wno-int-conversion -Wno-incompatible-function-pointer-types",
-        "n64" => "--target=mips64-unknown-linux-gnuabi64 -march=mips4 -ffreestanding -w -Wno-int-conversion -Wno-incompatible-function-pointer-types",
+        "o32" => "--target=mips-unknown-linux-gnu -march=mips3 -mabi=32 -ffreestanding -funsigned-char -w -Wno-int-conversion -Wno-incompatible-function-pointer-types",
+        "n64" => "--target=mips64-unknown-linux-gnuabi64 -march=mips4 -ffreestanding -funsigned-char -w -Wno-int-conversion -Wno-incompatible-function-pointer-types",
         other => bail!("unknown abi {other}"),
     })
 }
@@ -282,6 +282,13 @@ fn defines(rs: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_char_is_unsigned_as_irix_compilers_have_it() {
+        for abi in ["o32", "n64"] {
+            assert!(clang_flags(abi).unwrap().split(' ').any(|f| f == "-funsigned-char"), "{abi}");
+        }
+    }
 
     #[test]
     fn callers_declare_what_the_routine_defines() {
