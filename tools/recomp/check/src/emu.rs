@@ -443,6 +443,16 @@ fn privileged(uc: &mut Unicorn<()>, pc: u64, fp_moves: bool, little: bool) -> Op
     }
 }
 
+/// What a stubbed callee leaves in a buffer of the caller's frame: a short string or a number, so a caller
+/// that reads it back does more than see its own zeroes.
+fn left_behind(r: u64) -> [u8; 4] {
+    if r & 1 == 0 {
+        return plausible(r >> 1).to_be_bytes();
+    }
+    let letter = |n: u32| b"ab\n "[(r >> n) as usize % 4];
+    [b'a', letter(8), letter(16), 0]
+}
+
 /// What a printf-like callee is handed past what its format reads is whatever the registers held.
 fn drop_unread(name: &str, args: &mut Vec<Value>) {
     if !name.ends_with("printf") {
@@ -662,6 +672,24 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
                 }
             }
             drop_unread(&name, &mut args);
+            let mut slot = 0;
+            for (n, (arg, &mask)) in args.iter().zip(&sig.params).enumerate() {
+                let width = if abi == Abi::O32 && mask == u64::MAX { 2 } else { 1 };
+                slot += slot % width;
+                if *arg == Value::Stack && slot < if abi == Abi::O32 { 4 } else { 8 } {
+                    let at = uc.reg_read(ARGS[slot]).unwrap_or(0);
+                    let at = if abi == Abi::O32 { extend(at as u32) } else { at };
+                    let seen = 0x3000 + ((s.trace.calls.len() as u64) << 8) + n as u64;
+                    // no further than the word: the pointer may be to one byte, with something live beside it
+                    for (i, byte) in (0..4 - at % 4).zip(left_behind(mix(s.seed, seen))) {
+                        if map(uc, &mut s, at + i) {
+                            let _ = uc.mem_write(physical(at + i), &[byte]);
+                            s.native.remove(&physical(at + i));
+                        }
+                    }
+                }
+                slot += width;
+            }
             // nothing declares what a pointer is called with
             if !signatures.contains_key(&name) && args.is_empty() {
                 let all = if abi == Abi::O32 { 4 } else { 8 };
@@ -987,6 +1015,22 @@ mod tests {
         assert!(detail(&original, &wrong, "call arguments").ends_with("(0x7, 0x8)"));
         assert_eq!(prefix_difference(&original, &run_counting(&words(9), None)), None);
         assert_eq!(prefix_difference(&original, &wrong), Some("calls"));
+    }
+
+    #[test]
+    fn a_callee_leaves_something_in_a_frame_buffer_it_is_handed() {
+        // move s0,ra; addiu a0,sp,-8; li t9,0x81001000; jalr t9; nop; lw v0,-8(sp); jr s0
+        let words = [0x03e0_8025, 0x27a4_fff8, 0x3c19_8100, 0x3739_1000, 0x0320_f809, NOP, 0x8fa2_fff8, 0x0200_0008, NOP];
+        let End::Returned(v0, _) = run(&words, 0).end else { panic!() };
+        assert_eq!(v0, extend(u32::from_be_bytes(left_behind(mix(7, 0x3000)))));
+        assert!(left_behind(1).starts_with(b"a") && left_behind(1)[3] == 0);
+    }
+
+    #[test]
+    fn a_callee_handed_the_last_byte_of_a_word_leaves_the_next_word_alone() {
+        // move s0,ra; sw zero,0(sp); addiu a0,sp,-1; li t9,0x81001000; jalr t9; nop; lw v0,0(sp); jr s0
+        let words = [0x03e0_8025, 0xafa0_0000, 0x27a4_ffff, 0x3c19_8100, 0x3739_1000, 0x0320_f809, NOP, 0x8fa2_0000, 0x0200_0008, NOP];
+        assert!(matches!(run(&words, 0).end, End::Returned(0, _)));
     }
 
     #[test]
