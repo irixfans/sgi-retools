@@ -157,6 +157,18 @@ class Programs(unittest.TestCase):
         d = self.doc('raw', self.seg('a', '0x81000000'), self.seg('b', '0x81000080'))
         self.assertNotIn('all', ghidra_plan.programs(d))
 
+    def test_a_program_packed_inside_another_is_loaded_beside_it(self):
+        inner = self.seg('a-elf', '0xc000000011c00000')
+        inner['parent'] = 'a'
+        d = self.doc('promgen64', self.seg('a', '0xc00000001fc00000'), inner)
+        progs = ghidra_plan.programs(d)
+        self.assertEqual([s['name'] for s in progs[ghidra_plan.default_program(progs)]], ['a', 'a-elf'])
+
+    def test_a_packed_segment_that_overlaps_is_left_out_of_the_whole_program(self):
+        inner = self.seg('copy', '0x81000080')
+        inner['parent'] = 'a'
+        d = self.doc('raw', self.seg('a', '0x81000000'), self.seg('b', '0xbfc00000'), inner)
+        self.assertEqual([s['name'] for s in ghidra_plan.programs(d)['all']], ['a', 'b'])
 
 class Translator(unittest.TestCase):
     def test_an_alias_or_sign_extended_form_of_a_block_address_lands_in_the_block(self):

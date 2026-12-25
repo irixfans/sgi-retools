@@ -40,11 +40,18 @@ def load_manifest(path):
 
 
 def programs(doc):
-    """{name: [segments]}: every top-level segment alone, and 'all' when the container is one program."""
-    segs = [s for s in doc['segments'] if s['parent'] is None and s.get('file')]
+    """{name: [segments]}: every segment alone, and 'all' when the container is one program."""
+    segs = [s for s in doc['segments'] if s.get('file')]
     out = {s['name']: [s] for s in segs}
-    if len(segs) > 1 and doc['identity'].get('container') not in PER_SEGMENT and not _overlap(_blocks(segs)):
-        out['all'] = segs
+    top = [s for s in segs if s['parent'] is None]
+    if doc['identity'].get('container') in PER_SEGMENT or _overlap(_blocks(top)):
+        return out
+    # A program packed inside another joins it unless they claim the same addresses.
+    for s in segs:
+        if s['parent'] is not None and not _overlap(_blocks(top + [s])):
+            top.append(s)
+    if len(top) > 1:
+        out['all'] = top
     return out
 
 
