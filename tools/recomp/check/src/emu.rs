@@ -1,7 +1,7 @@
 //! Runs one routine in Unicorn and records what it did that a caller or a device could see.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -149,6 +149,8 @@ pub struct Trace {
     pub calls: Vec<(String, Vec<Value>)>,
     /// Device accesses, in order.
     pub device: Vec<Access>,
+    /// Address and size of each RAM load through o32's uncached segment.
+    pub uncached: BTreeSet<(u64, usize)>,
     /// The routine came back with v0 as it found it, so it returns nothing a caller can use.
     pub no_result: bool,
     /// Coprocessor writes, TLB and cache operations in order: the instruction without its GPR, and its operand.
@@ -247,7 +249,7 @@ struct State {
     /// Bytes of a little-endian side that are already in its order.
     native: HashSet<u64>,
     /// The uncached load the current instruction makes, if it runs: a branch-likely can skip it.
-    uncached: Option<Access>,
+    uncached: Option<(u64, usize)>,
 }
 
 fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
@@ -426,7 +428,7 @@ fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: 
 
 /// A load from RAM through o32's uncached segment, which the program sees even when it drops the value: it
 /// is how a PROM probes its caches.
-fn uncached_load(uc: &Unicorn<()>, pc: u64, little: bool, loaded: &[Range<u64>]) -> Option<Access> {
+fn uncached_load(uc: &Unicorn<()>, pc: u64, little: bool, loaded: &[Range<u64>]) -> Option<(u64, usize)> {
     let mut bytes = [0; 4];
     uc.mem_read(physical(pc), &mut bytes).ok()?;
     let w = order(little, bytes);
@@ -442,7 +444,7 @@ fn uncached_load(uc: &Unicorn<()>, pc: u64, little: bool, loaded: &[Range<u64>])
     let address = u64::from(at & 0x1fff_ffff);
     // device registers are recorded where they are read
     let ram = (0xa000_0000..0xc000_0000).contains(&at) && address < DEVICES && !loaded.iter().any(|r| r.contains(&address));
-    ram.then_some(Access { write: false, address, size, value: 0 })
+    ram.then_some((address, size))
 }
 
 /// What the instruction at `pc` does to the processor, which leaves no other trace.
@@ -537,7 +539,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let e = |x| anyhow!("unicorn: {x:?}");
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | if side.little.is_some() { Mode::LITTLE_ENDIAN } else { Mode::BIG_ENDIAN }).map_err(e)?;
     uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
-    let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), device: Vec::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new() };
+    let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), device: Vec::new(), uncached: BTreeSet::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new() };
     let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new(), uncached: None }));
     let mut loaded = Vec::new();
     {
@@ -609,9 +611,9 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         let mut s = s.borrow_mut();
         let write = matches!(kind, unicorn_engine::MemType::WRITE);
         let phys = physical(address);
-        if !write && s.uncached.as_ref().is_some_and(|a| (a.address, a.size) == (phys, size)) {
-            let load = s.uncached.take();
-            s.trace.device.extend(load);
+        if !write && s.uncached == Some((phys, size)) {
+            s.uncached = None;
+            s.trace.uncached.insert((phys, size));
         }
         if STACK.contains(&phys) || !map(uc, &mut s, address) {
             return true;
@@ -888,6 +890,9 @@ pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> O
         Some("call arguments")
     } else if !same_accesses(&original.device, &rewrite.device) {
         Some("device accesses")
+    } else if !original.uncached.is_subset(&rewrite.uncached) {
+        // order and extra reads are the compiler's business
+        Some("uncached reads")
     } else if original.privileged != rewrite.privileged {
         Some("coprocessor effects")
     } else if first_write_apart(original, rewrite).is_some() {
@@ -931,6 +936,10 @@ pub fn detail(original: &Trace, rewrite: &Trace, cause: &str) -> String {
         "device accesses" => {
             let n = (0..).find(|&n| original.device.get(n) != rewrite.device.get(n)).unwrap_or(0);
             format!("access {n}: {:x?} | {:x?}", original.device.get(n), rewrite.device.get(n))
+        }
+        "uncached reads" => {
+            let missing = original.uncached.difference(&rewrite.uncached).map(|(a, n)| format!("{n} bytes at {a:x}"));
+            format!("not read: {}", missing.collect::<Vec<_>>().join(", "))
         }
         "coprocessor effects" => {
             let n = (0..).find(|&n| original.privileged.get(n) != rewrite.privileged.get(n)).unwrap_or(0);
@@ -1092,16 +1101,27 @@ mod tests {
     fn a_load_through_uncached_space_is_an_access_even_if_nothing_uses_it() {
         // lui at,0xa070; lw zero,4(at); jr ra; nop
         let t = run(&[0x3c01_a070, 0x8c20_0004, JR_RA, NOP], 0);
-        assert_eq!(t.device, [Access { write: false, address: 0x0070_0004, size: 4, value: 0 }]);
+        assert_eq!(t.uncached, BTreeSet::from([(0x0070_0004, 4)]));
         // the same through cached space is nobody's business
-        assert!(run(&[0x3c01_8070, 0x8c20_0004, JR_RA, NOP], 0).device.is_empty());
+        assert!(run(&[0x3c01_8070, 0x8c20_0004, JR_RA, NOP], 0).uncached.is_empty());
     }
 
     #[test]
     fn a_load_a_branch_likely_skips_is_no_access() {
         // lui at,0xa070; bnel zero,zero,+1; lbu v0,4(at); jr ra; nop
         let t = run(&[0x3c01_a070, 0x5400_0001, 0x9022_0004, JR_RA, NOP], 0);
-        assert!(t.device.is_empty(), "{:?}", t.device);
+        assert!(t.uncached.is_empty(), "{:?}", t.uncached);
+    }
+
+    #[test]
+    fn a_rewrite_may_read_uncached_in_another_order_or_more_but_not_less() {
+        // lui at,0xa070; lw zero,4(at); lw zero,8(at); jr ra; nop
+        let original = run(&[0x3c01_a070, 0x8c20_0004, 0x8c20_0008, JR_RA, NOP], 0);
+        let reordered = run(&[0x3c01_a070, 0x8c20_0008, 0x8c20_000c, 0x8c20_0004, JR_RA, NOP], 0);
+        assert_eq!(difference(&original, &reordered, Abi::O32, 0), None);
+        let fewer = run(&[0x3c01_a070, 0x8c20_0004, JR_RA, NOP], 0);
+        assert_eq!(difference(&original, &fewer, Abi::O32, 0), Some("uncached reads"));
+        assert_eq!(detail(&original, &fewer, "uncached reads"), "not read: 4 bytes at 700008");
     }
 
     #[test]
