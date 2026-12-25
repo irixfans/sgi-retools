@@ -465,6 +465,11 @@ impl VisitMut for Symbols<'_, '_> {
             let name = syn::Ident::new(&format!("g_{start:x}"), Span::call_site());
             match address.wrapping_sub(start) {
                 0 => parse_quote!(::core::ptr::addr_of_mut!(#name) as usize),
+                // a cached view of an uncached datum is below it, which a 32-bit build takes only as a subtraction
+                offset if (offset as i64) < 0 => {
+                    let number = LitInt::new(&format!("{:#x}", offset.wrapping_neg()), Span::call_site());
+                    parse_quote!(::core::ptr::addr_of_mut!(#name) as usize - #number)
+                }
                 offset => {
                     let number = LitInt::new(&format!("{offset:#x}"), Span::call_site());
                     parse_quote!(::core::ptr::addr_of_mut!(#name) as usize + #number)

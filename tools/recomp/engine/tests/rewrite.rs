@@ -337,3 +337,12 @@ fn indexing_a_string_literal_is_not_bounds_checked() {
     assert!(!t.contains("transmute"), "{t}");
     has(&t, ".offset((arg1 as usize) as isize)");
 }
+
+#[test]
+fn a_view_below_its_datum_is_reached_by_subtracting() {
+    let mut rules = Rules::parse(RULES).unwrap();
+    rules.merge("format = 1\n[[symbol]]\nstart = \"0xa1060000\"\nsize = \"0x8\"\n").unwrap();
+    let unit = format!("{HEAD}#[no_mangle]\npub unsafe extern \"C\" fn f(a0: uint) {{ *(0x81060004 as ::core::ffi::c_uint as *mut uint) = a0; }}\n");
+    let t = rewrite(&unit, &rules, 0x8100_0000).unwrap().text.split_whitespace().collect::<Vec<_>>().join(" ");
+    has(&t, "addr_of_mut!(g_a1060000) as usize - 0x1ffffffc");
+}
