@@ -318,6 +318,57 @@ fn incoming_registers(c: &str) -> String {
     format!("{head}{}){body}", parameters.join(","))
 }
 
+/// A stack local as Ghidra declares it: its type, name, whether it is an array, and its offset from the stack
+/// pointer at entry, which its name ends in.
+fn stack_local(line: &str) -> Option<(&str, &str, bool, i64)> {
+    let decl = line.strip_prefix("  ")?.trim_end().strip_suffix(';').filter(|d| !d.contains(['=', '(']))?;
+    let (decl, array) = match decl.strip_suffix(']') {
+        Some(d) => (d.split_once('[')?.0.trim_end(), true),
+        None => (decl, false),
+    };
+    let at = decl.rfind([' ', '*'])?;
+    let (ty, name) = (decl[..=at].trim_end(), &decl[at + 1..]);
+    let (kind, offset) = name.rsplit_once('_')?;
+    let offset = i64::from_str_radix(offset, 16).ok()?;
+    // n64 Ghidra calls some of them local_
+    let offset = if kind.ends_with("Stack") || kind == "local" { -offset } else if kind.ends_with("StackX") { offset } else { return None };
+    Some((ty, name, array, offset))
+}
+
+/// Code that runs past one stack local into the next needs them where the original had them, so a routine with a
+/// stack array, or with argument slots it may walk, gets one block laid out as Ghidra names it.
+fn one_frame(c: &str) -> String {
+    // the declarations are what comes before the first blank line
+    let Some((declarations, statements)) = c.split_once("\n  \n") else { return c.to_owned() };
+    // a variadic routine's argument slots stay as they are: the engine finds its va_list by them
+    let variadic = declarations.contains("...)");
+    let local = |line| stack_local(line).filter(|l| !(variadic && l.3 > 0));
+    let locals: Vec<_> = declarations.lines().filter_map(local).collect();
+    if locals.len() < 2 || !locals.iter().any(|(_, _, array, offset)| *array || *offset > 0) {
+        return c.to_owned();
+    }
+    let low = locals.iter().map(|l| l.3).min().unwrap_or(0).min(0).div_euclid(8) * 8;
+    let high = locals.iter().map(|l| l.3).max().unwrap_or(0).max(0) + 32;
+    let mut out = String::new();
+    let mut declared = false;
+    for line in declarations.split_inclusive('\n') {
+        let Some((ty, name, array, offset)) = local(line) else {
+            out.push_str(line);
+            continue;
+        };
+        if !declared {
+            out.push_str(&format!("  undefined8 stack_block [{}];\n", (high - low + 7) / 8));
+            declared = true;
+        }
+        let at = format!("({ty} *)((char *)stack_block + {})", offset - low);
+        let value = if array { format!("({at})") } else { format!("(*{at})") };
+        out.push_str(&format!("#define {name} {value}\n"));
+    }
+    // the last declaration lost its newline to the split
+    let gap = if out.ends_with('\n') { "  \n" } else { "\n  \n" };
+    out + gap + statements
+}
+
 /// Ghidra names a pointer after its string and prints characters like `<` as they are. It swaps the others one for
 /// one, so the printed name has the length of the symbol's and ends in its address.
 fn respell(c: &str, globals: &[Global]) -> String {
@@ -402,6 +453,7 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     if ctx.pointer_bytes == 8 {
         c = incoming_registers(&c);
     }
+    c = one_frame(&c);
     let code_pointer = |g: &&Global| {
         let ty = c_type(&g.ty, g.size);
         ty.starts_with("undefined *") || ty.starts_with("void *")
@@ -675,6 +727,19 @@ mod tests {
         // one that reads none keeps its ellipsis
         let c = "void p(char *a0,...)\n\n{\n  return;\n}\n";
         assert_eq!(incoming_registers(c), c);
+    }
+
+    #[test]
+    fn stack_pieces_keep_the_places_they_had() {
+        let c = "void f(void)\n\n{\n  int i;\n  char acStack_5e [10];\n  undefined1 uStack_54;\n  char *pcStack_10;\n  int local_8;\n  \n  acStack_5e[i] = uStack_54;\n  return uStack_54;\n}\n";
+        let want = "void f(void)\n\n{\n  int i;\n  undefined8 stack_block [16];\n#define acStack_5e ((char *)((char *)stack_block + 2))\n#define uStack_54 (*(undefined1 *)((char *)stack_block + 12))\n#define pcStack_10 (*(char * *)((char *)stack_block + 80))\n#define local_8 (*(int *)((char *)stack_block + 88))\n  \n  acStack_5e[i] = uStack_54;\n  return uStack_54;\n}\n";
+        assert_eq!(one_frame(c), want);
+        // the engine turns a variadic routine's first argument slot into its va_list
+        let c = "void p(char *a0,...)\n\n{\n  undefined4 uStackX_4;\n  \n  uStackX_4 = 0;\n  q(&uStackX_4);\n}\n";
+        assert_eq!(one_frame(c), c);
+        // scalars alone stay ordinary locals
+        let c = "void g(void)\n\n{\n  int iStack_8;\n  int iStack_c;\n  \n  iStack_8 = iStack_c;\n}\n";
+        assert_eq!(one_frame(c), c);
     }
 
     #[test]
