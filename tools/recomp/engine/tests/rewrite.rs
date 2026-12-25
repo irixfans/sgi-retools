@@ -329,3 +329,11 @@ fn indexing_an_array_at_an_address_is_not_bounds_checked() {
     has(&t, "as *mut u32).offset((arg1 as usize) as isize)");
     has(&t, "as *const u32).offset((5) as isize)");
 }
+
+#[test]
+fn indexing_a_string_literal_is_not_bounds_checked() {
+    // the original reads past the literal when the index does
+    let (t, _) = run("", "::core::mem::transmute::<[u8; 4], [::core::ffi::c_char; 4]>(*b\"abc\\0\")[a1 as usize] as ::core::ffi::c_int");
+    assert!(!t.contains("transmute"), "{t}");
+    has(&t, ".offset((arg1 as usize) as isize)");
+}

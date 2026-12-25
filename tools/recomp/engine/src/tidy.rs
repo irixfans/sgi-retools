@@ -323,6 +323,11 @@ impl VisitMut for Unchecked {
         while let Expr::Paren(p) = base {
             base = &p.expr;
         }
+        if let Some((bytes, element)) = literal_array(base) {
+            let index = &i.index;
+            *e = parse_quote!(*(#bytes.as_ptr() as *const #element).offset((#index) as isize));
+            return;
+        }
         let Expr::Unary(u) = base else { return };
         let (UnOp::Deref(_), mut cast) = (u.op, &*u.expr) else { return };
         while let Expr::Paren(p) = cast {
@@ -340,6 +345,20 @@ impl VisitMut for Unchecked {
         element.elem = array.elem.clone();
         let (from, element, index) = (&c.expr, syn::Type::Ptr(element), &i.index);
         *e = syn::parse_quote!(*(#from as #element).offset((#index) as isize));
+    }
+}
+
+/// The bytes and element type of `transmute::<[u8; N], [T; N]>(*b"..")`, how c2rust writes a string's characters.
+fn literal_array(e: &Expr) -> Option<(&syn::LitByteStr, &syn::Type)> {
+    let Expr::Call(call) = e else { return None };
+    let Expr::Path(function) = &*call.func else { return None };
+    let last = function.path.segments.last().filter(|s| s.ident == "transmute")?;
+    let syn::PathArguments::AngleBracketed(generics) = &last.arguments else { return None };
+    let Some(syn::GenericArgument::Type(syn::Type::Array(array))) = generics.args.iter().nth(1) else { return None };
+    let Some(Expr::Unary(deref)) = call.args.first() else { return None };
+    match (deref.op, &*deref.expr) {
+        (UnOp::Deref(_), Expr::Lit(syn::ExprLit { lit: Lit::ByteStr(bytes), .. })) => Some((bytes, &array.elem)),
+        _ => None,
     }
 }
 
