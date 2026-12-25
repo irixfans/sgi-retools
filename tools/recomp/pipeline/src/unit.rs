@@ -293,17 +293,21 @@ fn called_data(c: &str, data: &BTreeSet<&str>) -> String {
     out
 }
 
-/// Ghidra reads a variadic n64 routine's further arguments from registers nothing sets in Rust. Name them as
+/// Ghidra reads a variadic routine's further arguments from registers nothing sets in Rust. Name them as
 /// parameters instead, which the ABI passes the same way.
-fn incoming_registers(c: &str) -> String {
+fn incoming_registers(c: &str, registers: usize) -> String {
     let Some((head, rest)) = c.split_once("...)") else { return c.to_owned() };
+    if rest.contains("StackX_") {
+        return c.to_owned();
+    }
     let named = head.rsplit_once('(').map_or(0, |(_, list)| list.matches(',').count());
     let mut found = BTreeMap::new();
     let body: String = rest
         .split_inclusive('\n')
         .filter(|line| {
             let Some((ty, name)) = line.trim().strip_suffix(';').and_then(|l| l.split_once(' ')) else { return true };
-            let register = name.strip_prefix("in_").and_then(|r| ["a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3"].iter().position(|x| *x == r));
+            let register = name.strip_prefix("in_").map(|r| r.strip_suffix("_lo").unwrap_or(r));
+            let register = register.and_then(|r| ["a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3"][..registers].iter().position(|x| *x == r));
             match register {
                 Some(n) if n >= named => {
                     found.insert(n, format!("{ty} {name}"));
@@ -470,9 +474,7 @@ pub struct Context<'a> {
 /// The translation unit for the routine `name` whose Ghidra C is `c`.
 pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &[Access]) -> String {
     let mut c = whole_arrays(&whole_tlb_reads(&whole_registers(&respell(c, globals))));
-    if ctx.pointer_bytes == 8 {
-        c = incoming_registers(&c);
-    }
+    c = incoming_registers(&c, if ctx.pointer_bytes == 8 { 8 } else { 4 });
     c = aliased_cases(&one_frame(&c));
     let code_pointer = |g: &&Global| {
         let ty = c_type(&g.ty, g.size);
@@ -743,10 +745,16 @@ mod tests {
     fn a_variadic_routine_takes_the_registers_it_reads_as_parameters() {
         let c = "long me(long a0,...)\n\n{\n  undefined8 in_a1;\n  ulong in_t0;\n  long x;\n  x = in_a1 + in_t0;\n  return x;\n}\n";
         let want = "long me(long a0,undefined8 in_a1,undefined8 pad_2,undefined8 pad_3,ulong in_t0)\n\n{\n  long x;\n  x = in_a1 + in_t0;\n  return x;\n}\n";
-        assert_eq!(incoming_registers(c), want);
+        assert_eq!(incoming_registers(c, 8), want);
+        // o32 spells the register after its low half
+        let c = "void p(int a0,...)\n\n{\n  undefined4 in_a1_lo;\n  \n  q(a0,in_a1_lo);\n}\n";
+        assert_eq!(incoming_registers(c, 4), "void p(int a0,undefined4 in_a1_lo)\n\n{\n  \n  q(a0,in_a1_lo);\n}\n");
+        // unless it also walks the argument slots, which needs the ellipsis
+        let c = "void p(int a0,...)\n\n{\n  undefined4 in_a1_lo;\n  undefined4 uStackX_8;\n  \n  q(&uStackX_8,in_a1_lo);\n}\n";
+        assert_eq!(incoming_registers(c, 4), c);
         // one that reads none keeps its ellipsis
         let c = "void p(char *a0,...)\n\n{\n  return;\n}\n";
-        assert_eq!(incoming_registers(c), c);
+        assert_eq!(incoming_registers(c, 4), c);
     }
 
     #[test]
