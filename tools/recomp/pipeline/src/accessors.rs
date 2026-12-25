@@ -1,5 +1,5 @@
-//! Routines that only move values through FP registers. A decompiler drops the writes as dead, so they are
-//! translated from the instructions.
+//! Routines that only move values through FP and system-coprocessor registers. A decompiler drops FP writes as
+//! dead and reads a system register after the write that follows it, so they are translated from the instructions.
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result};
 
 use crate::asm::Image;
 
-/// The parameters and body of an n64 routine that is straight-line register moves, or None.
+/// The parameters and body of a routine that is straight-line register moves, or None.
 fn translate(words: &[u32]) -> Option<(usize, bool, Vec<String>)> {
     let end = words.iter().position(|&w| w == 0x03e0_0008)?;
     // the delay slot runs before the return
@@ -29,6 +29,13 @@ fn translate(words: &[u32]) -> Option<(usize, bool, Vec<String>)> {
         let signed = immediate as u16 as i16;
         let (to, value) = match (op, rs, funct) {
             _ if w == 0 => continue,
+            // mfc0 and mtc0 of a register's first selection
+            (16, 0, 0) if shift == 0 => (rt, format!("recomp_rt::mfc0::<{rd}>() as i32 as u64")),
+            (16, 4, 0) if shift == 0 => {
+                body.push(format!("recomp_rt::mtc0::<{rd}>({} as u32);", read(rt)?));
+                moved = true;
+                continue;
+            }
             (17, 0, _) => (rt, format!("recomp_rt::mfc1::<{rd}>() as i32 as u64")),
             (17, 1, _) => (rt, format!("recomp_rt::dmfc1::<{rd}>()")),
             (17, 4, _) => {
@@ -56,7 +63,7 @@ fn translate(words: &[u32]) -> Option<(usize, bool, Vec<String>)> {
             (0, _, 0x3e) => (rd, format!("{} >> {}", read(rt)?, shift + 32)),
             _ => return None,
         };
-        moved |= op == 17;
+        moved |= matches!(op, 16 | 17);
         if to != 0 {
             body.push(format!("let r{to}: u64 = {value};"));
             written[to] = true;
@@ -67,6 +74,8 @@ fn translate(words: &[u32]) -> Option<(usize, bool, Vec<String>)> {
 
 /// The C prototype the instructions support, so callers and the routine agree on what is passed.
 pub fn prototype(words: &[u32], name: &str) -> Option<String> {
+    // only the 64-bit FP accessors lack prototypes of their own
+    words.iter().take_while(|&&w| w != 0x03e0_0008).any(|w| w >> 26 == 17).then_some(())?;
     let (params, returns, _) = translate(words)?;
     let params: Vec<String> = (0..params).map(|n| format!("unsigned long long a{n}")).collect();
     let params = if params.is_empty() { "void".to_owned() } else { params.join(", ") };
@@ -117,6 +126,16 @@ pub fn run(image: &Image, routines: &[(u64, u64)], out: &Path) -> Result<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_status_register_is_read_before_the_new_one_is_written() {
+        let unit = "#[no_mangle]\npub unsafe extern \"C\" fn set_SR(arg0: i32) -> u32 {\n    0\n}\n";
+        // mfc0 v0,$12; nop; mtc0 a0,$12; jr ra; nop
+        let words = [0x4002_6000, 0, 0x4084_6000, 0x03e0_0008, 0];
+        let got = replace(unit, &words).unwrap();
+        assert!(got.ends_with("let r2: u64 = recomp_rt::mfc0::<12>() as i32 as u64;\n    recomp_rt::mtc0::<12>(arg0 as u32);\n    r2 as u32\n}\n"), "{got}");
+        assert!(prototype(&words, "set_SR").is_none());
+    }
 
     #[test]
     fn a_routine_of_register_moves_is_translated_from_its_instructions() {
