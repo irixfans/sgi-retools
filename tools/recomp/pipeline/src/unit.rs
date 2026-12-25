@@ -369,6 +369,26 @@ fn one_frame(c: &str) -> String {
     out + gap + statements
 }
 
+/// A PROM running in KSEG1 has KSEG0 addresses in its switch tables, and Ghidra labels the cases with the
+/// addresses it decompiled. Fold the value read into the labels' view.
+fn aliased_cases(c: &str) -> String {
+    let kseg1 = |line: &str| {
+        let label = line.trim().strip_prefix("case 0x").and_then(|l| l.strip_suffix(':'));
+        label.and_then(|l| u64::from_str_radix(l, 16).ok()).map(|v| (0xa000_0000..0xc000_0000).contains(&(v & 0xffff_ffff)))
+    };
+    let lines: Vec<&str> = c.split_inclusive('\n').collect();
+    let mut out = String::new();
+    for (i, line) in lines.iter().enumerate() {
+        match line.trim_end().strip_suffix(") {").filter(|l| l.trim_start().starts_with("switch(")) {
+            Some(head) if lines[i + 1..].iter().find_map(|l| kseg1(l.trim_end())) == Some(true) => {
+                out.push_str(&format!("{head} | 0x20000000) {{\n"));
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
+}
+
 /// Ghidra names a pointer after its string and prints characters like `<` as they are. It swaps the others one for
 /// one, so the printed name has the length of the symbol's and ends in its address.
 fn respell(c: &str, globals: &[Global]) -> String {
@@ -453,7 +473,7 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     if ctx.pointer_bytes == 8 {
         c = incoming_registers(&c);
     }
-    c = one_frame(&c);
+    c = aliased_cases(&one_frame(&c));
     let code_pointer = |g: &&Global| {
         let ty = c_type(&g.ty, g.size);
         ty.starts_with("undefined *") || ty.starts_with("void *")
@@ -740,6 +760,15 @@ mod tests {
         // scalars alone stay ordinary locals
         let c = "void g(void)\n\n{\n  int iStack_8;\n  int iStack_c;\n  \n  iStack_8 = iStack_c;\n}\n";
         assert_eq!(one_frame(c), c);
+    }
+
+    #[test]
+    fn a_switch_on_cached_addresses_matches_uncached_labels() {
+        let c = "  switch(*(uint *)(i * 4 + -0x603abed4) & 0xfffffffe) {\n  case 0xbfc3d2fc:\n    break;\n  }\n";
+        assert!(aliased_cases(c).starts_with("  switch(*(uint *)(i * 4 + -0x603abed4) & 0xfffffffe | 0x20000000) {\n"));
+        // index labels are left as they are
+        let c = "  switch(n) {\n  case 0x1:\n    break;\n  }\n";
+        assert_eq!(aliased_cases(c), c);
     }
 
     #[test]

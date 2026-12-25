@@ -186,6 +186,7 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     std::fs::write(input.join("calls.tsv"), call_arguments(&code, &facts.routines, argument_registers))?;
     std::fs::write(input.join("variadics.tsv"), variadics(&facts.routines))?;
     std::fs::write(input.join("CallArguments.java"), include_str!("../../ghidra/CallArguments.java"))?;
+    std::fs::copy(paths.retools.join("ghidra/scripts/IrixJumpTables.java"), input.join("IrixJumpTables.java"))?;
     let pairs = if image.abi == "o32" {
         let ranges: Vec<(u64, u64)> = facts.routines.iter().map(|r| (r.address, r.size)).collect();
         asm::pair_results(&load_image(&paths.work.join("unpack"), name)?.0, &ranges)
@@ -208,6 +209,8 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
         "in/types.json".into(),
         "--decompile-all".into(),
         "--param-id".into(),
+        "--post-script".into(),
+        "in/IrixJumpTables.java".into(),
         "--post-script".into(),
         "in/CallArguments.java".into(),
         "--cpus".into(),

@@ -117,6 +117,12 @@ public class IrixJumpTables extends GhidraScript {
         throw new MemoryAccessException("no file bytes at " + a);
     }
 
+    // A PROM running in KSEG1 holds its tables and targets as KSEG0 addresses, the same bytes.
+    private Address resident(long t) {
+        Address a = toAddr(t);
+        return mem.contains(a) || !mem.contains(toAddr(t ^ 0x20000000L)) ? a : toAddr(t ^ 0x20000000L);
+    }
+
     private int recover(Function f, Address jrAddr) throws Exception {
         List<Instruction> win = new ArrayList<>();
         Instruction cur = getInstructionAt(jrAddr);
@@ -228,7 +234,7 @@ public class IrixJumpTables extends GhidraScript {
         int n = bound;
         List<Address> targets = new ArrayList<>();
         for (int i = 0; i < n; i++) {
-            Address a = toAddr(base + i * width);
+            Address a = resident(base + i * width);
             long t;
             try { t = readEntry(a, width); }
             catch (Exception e) { println("IrixJumpTables: " + f.getName() + " table unreadable at " + a); return 0; }
@@ -236,7 +242,7 @@ public class IrixJumpTables extends GhidraScript {
                 if (!haveGp) { println("IrixJumpTables: " + f.getName() + " gp-relative table at " + toAddr(base) + " but gp is unknown; run IrixGp.java first"); return 0; }
                 t = gpValue + (int) t;
             }
-            Address ta = toAddr(t);
+            Address ta = resident(t);
             MemoryBlock b = mem.getBlock(ta);
             if (b == null || !b.isExecute()) {
                 println("IrixJumpTables: " + f.getName() + " entry " + i + " = " + Long.toHexString(t) + " is not code; table at " + toAddr(base) + " rejected");
