@@ -14,7 +14,7 @@ const MIN_CONFIDENCE: u32 = 65;
 pub struct Routine {
     pub address: u64,
     pub size: u64,
-    /// The chips name when it is confident and unique, else `fn_<address>`.
+    /// The chips name when it is confident, with the address added if another routine shares it, else `fn_<address>`.
     pub name: String,
     pub prototype: Option<String>,
 }
@@ -105,11 +105,12 @@ pub fn parse_code_map(text: &str) -> Result<(Vec<Routine>, Vec<Datum>)> {
         if size == 0 || f.kind.as_deref() == Some("tail") {
             continue;
         }
-        let name = f
-            .name
-            .as_deref()
-            .filter(|n| f.confidence.unwrap_or(0) >= MIN_CONFIDENCE && uses[*n] == 1 && is_identifier(n))
-            .map_or_else(|| format!("fn_{address:x}"), str::to_owned);
+        // an image holding two programs has two of each library routine
+        let name = match f.name.as_deref().filter(|n| f.confidence.unwrap_or(0) >= MIN_CONFIDENCE && is_identifier(n)) {
+            Some(n) if uses[n] == 1 => n.to_owned(),
+            Some(n) => format!("{n}_{address:x}"),
+            None => format!("fn_{address:x}"),
+        };
         routines.push(Routine { address, size, name, prototype: f.prototype.clone() });
     }
     routines.sort_by_key(|r| r.address);
@@ -205,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn names_need_confidence_and_must_be_unique() {
+    fn names_need_confidence_and_a_shared_one_takes_its_address() {
         let text = map(&[
             row("0x1000", "0x10", r#","name":"good","confidence":65"#),
             row("0x1010", "0x10", r#","name":"weak","confidence":64"#),
@@ -215,7 +216,7 @@ mod tests {
         .join(","));
         let (routines, _) = parse_code_map(&text).unwrap();
         let names: Vec<_> = routines.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["good", "fn_1010", "fn_1020", "fn_1030"]);
+        assert_eq!(names, ["good", "fn_1010", "twin_1020", "twin_1030"]);
     }
 
     #[test]
