@@ -497,7 +497,11 @@ fn format_reads(name: &str, args: &[Value]) -> Option<(usize, Vec<u64>)> {
             b'*' if open => read.push(u32::MAX.into()),
             b'l' if open => longs += 1,
             _ if open && c.is_ascii_alphabetic() && !b"hqjzt".contains(&c) => {
-                read.push(if longs > 1 { u64::MAX } else { u32::MAX.into() });
+                read.push(match c {
+                    b'c' => 0xff,
+                    _ if longs > 1 => u64::MAX,
+                    _ => u32::MAX.into(),
+                });
                 open = false;
             }
             _ => {}
@@ -1129,6 +1133,8 @@ mod tests {
         let args = [Value::Text(b"%d".to_vec()), Value::Word(1)];
         assert!(format_reads("sprintf_c00000001fc581b4", &args).is_some());
         assert!(format_reads("printf_init", &args).is_none());
+        let mixed = [Value::Text(b"%c %d %llx".to_vec())];
+        assert_eq!(format_reads("printf", &mixed).unwrap().1, [0xff, 0xffff_ffff, u64::MAX]);
     }
 
     #[test]
