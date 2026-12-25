@@ -24,8 +24,12 @@ import ghidra.util.task.TaskMonitor;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.regex.Pattern;
 
 public final class ReAccessWalk {
     public static final class Access {
@@ -40,6 +44,8 @@ public final class ReAccessWalk {
         public final Address loadSite;  // null unless rmw
         public final String value;      // "" on a load
         public final List<String> uses; // empty on a plain store
+        public String window = "";      // flow walk, addressing mapping: the named window address is an offset in
+        public boolean block = true;    // the block walk finds the same record; false needs the flow walk
 
         Access(Address site, Address function, long address, long physical, int width, String op,
                String addressing, Address base, Address loadSite, String value, List<String> uses) {
@@ -50,11 +56,18 @@ public final class ReAccessWalk {
     }
 
     public static final int MAX_USES = 8;
+    /** An unknown index added to a smaller constant than this is a structure offset, not a table base. */
+    private static final long MIN_INDEXED = 0x10000;
 
     private ReAccessWalk() {}
 
     private static String value(ReBlockEval.Val v) {
         if (v.known) return "0x" + Long.toHexString(v.value);
+        if (v.choices != null) {
+            StringBuilder b = new StringBuilder();
+            for (long c : v.choices) b.append(b.length() > 0 ? "|" : "").append("0x").append(Long.toHexString(c));
+            return b.toString();
+        }
         List<Long> sites = new ArrayList<>(v.loads);
         if (sites.isEmpty()) return "?";
         java.util.Collections.sort(sites);
@@ -64,66 +77,229 @@ public final class ReAccessWalk {
     }
 
     public static List<Access> walk(Program program, Function f) {
+        return walk(program, f, null, null);
+    }
+
+    /** The flow walk's records, with mapping and indexed addresses; unplaced[0] counts accesses it cannot address. */
+    public static List<Access> walkFlow(Program program, Function f, ReBlockEval.Seeds seeds, int[] unplaced) {
+        Set<String> block = new HashSet<>();
+        for (Access x : walk(program, f)) block.add(x.site + " " + x.address + " " + x.width + " " + x.value);
+        List<Access> out = walk(program, f, seeds, unplaced);
+        for (Access x : out)
+            x.block = x.window.isEmpty() && block.contains(x.site + " " + x.address + " " + x.width + " " + x.value);
+        return out;
+    }
+
+    private static final int DERIVE_ROUNDS = 4;
+
+    /** Adds to seeds the window pointers that functions pass and return: an argument register every direct call
+     *  site of a callee fills with the same window and offset, and a v0 every return of a function agrees on. */
+    public static void derive(Program program, ReBlockEval.Seeds seeds, TaskMonitor monitor) throws Exception {
+        if (seeds.arguments.isEmpty() && seeds.returns.isEmpty() && seeds.fields.isEmpty() && seeds.globals.isEmpty()
+            && seeds.chains.isEmpty()) return;
+        List<String[]> arguments = new ArrayList<>(seeds.arguments), returns = new ArrayList<>(seeds.returns);
+        Map<Function, Map<String, List<String>>> passed = new HashMap<>();  // caller to "callee reg" to window+offset
+        Map<String, String> returned = new HashMap<>();                     // function to window+offset
+        List<Function> todo = new ArrayList<>();
+        for (Function f : program.getFunctionManager().getFunctions(true))
+            if (!f.isExternal() && !f.isThunk()) todo.add(f);
+        Set<String> derived = new HashSet<>();
+        ReBlockEval eval = new ReBlockEval(program);
+        for (int round = 0; round < DERIVE_ROUNDS && !todo.isEmpty(); round++) {
+            for (Function f : todo) {
+                monitor.checkCancelled();
+                Map<String, List<String>> calls = new HashMap<>();
+                Set<String> back = new HashSet<>();
+                eval.walkFlow(f, seeds, new ReBlockEval.Listener() {
+                    @Override
+                    public void call(Address site, Address direct, ReBlockEval.Val target) {
+                        if (direct == null) return;
+                        Function g = program.getFunctionManager().getFunctionAt(direct);
+                        if (g == null) return;
+                        for (int i = 0; i < 8; i++)
+                            calls.computeIfAbsent(g.getName() + " a" + i, k -> new ArrayList<>()).add(pointer(eval.register("a" + i)));
+                    }
+
+                    @Override
+                    public void returned(ReBlockEval.Val v) {
+                        back.add(pointer(v));
+                    }
+                });
+                passed.put(f, calls);
+                String one = back.size() == 1 ? back.iterator().next() : "";
+                if (one.isEmpty()) returned.remove(f.getName());
+                else returned.put(f.getName(), one);
+            }
+            Map<String, Set<String>> at = new HashMap<>();
+            for (Map<String, List<String>> calls : passed.values())
+                calls.forEach((k, v) -> at.computeIfAbsent(k, x -> new HashSet<>()).addAll(v));
+            Set<String> next = new TreeSet<>();
+            // A caller whose argument is not a window pointer says nothing about the others.
+            at.forEach((k, v) -> {
+                v.remove("");
+                if (v.size() == 1) next.add("a " + k + " " + v.iterator().next());
+            });
+            returned.forEach((k, v) -> next.add("r " + k + " " + v));
+            Set<String> changed = new HashSet<>();
+            for (String s : next) if (!derived.contains(s)) changed.add(s.split(" ")[1]);
+            for (String s : derived) if (!next.contains(s)) changed.add(s.split(" ")[1]);
+            derived = next;
+            seeds.arguments.clear();
+            seeds.arguments.addAll(arguments);
+            seeds.returns.clear();
+            seeds.returns.addAll(returns);
+            for (String s : next) {
+                String[] c = s.split(" ");
+                if (c[0].equals("a")) seeds.arguments.add(new String[] {Pattern.quote(c[1]), c[2], c[3], c[4]});
+                else seeds.returns.add(new String[] {Pattern.quote(c[1]), c[2], c[3]});
+            }
+            // Walk again what the new seeds reach: the seeded callees, and the callers of a changed return.
+            todo = new ArrayList<>();
+            for (Function f : passed.keySet())
+                if (changed.contains(f.getName()) || passed.get(f).keySet().stream().anyMatch(k -> changed.contains(k.split(" ")[0])))
+                    todo.add(f);
+            todo.sort(Comparator.comparing(Function::getEntryPoint));
+        }
+    }
+
+    private static String pointer(ReBlockEval.Val v) {
+        return v.window == null || ReBlockEval.internal(v.window) ? "" : v.window + " " + v.value;
+    }
+
+    private static List<Access> walk(Program program, Function f, ReBlockEval.Seeds seeds, int[] unplaced) {
         List<Access> out = new ArrayList<>();
-        Map<Long, Access> loads = new HashMap<>();
-        Map<Long, Access> byLoad = new HashMap<>();  // a load site to the record that now stands for it
+        Map<Long, List<Access>> loads = new HashMap<>();   // a load site to the records it made
+        Map<Long, List<Access>> byLoad = new HashMap<>();  // a load site to the records that now stand for it
         ReBlockEval eval = new ReBlockEval(program);
         AddressSpace space = program.getAddressFactory().getDefaultAddressSpace();
-        eval.walk(f, new ReBlockEval.Listener() {
-            private String how(ReBlockEval.Val a) {
-                return a.source >= 0 ? "base+offset" : "absolute";
+        boolean flow = seeds != null;
+        ReBlockEval.Listener listener = new ReBlockEval.Listener() {
+            // The device addresses an address value names, each with how it is known.
+            private List<String[]> places(ReBlockEval.Val a) {
+                List<String[]> places = new ArrayList<>();
+                if (a.known) {
+                    if (!eval.inImage(a.value, space))
+                        places.add(new String[] {Long.toString(a.value), a.source >= 0 ? "base+offset" : "absolute", ""});
+                } else if (a.choices != null) {
+                    for (long c : a.choices)
+                        if (!eval.inImage(c, space)) places.add(new String[] {Long.toString(c), "absolute", ""});
+                } else if (flow && a.window != null && !ReBlockEval.internal(a.window)) {
+                    places.add(new String[] {Long.toString(a.value), "mapping", a.window});
+                } else if (flow && a.partial && Long.compareUnsigned(a.value, MIN_INDEXED) >= 0 && !eval.inImage(a.value, space)) {
+                    places.add(new String[] {Long.toString(a.value), "indexed", ""});
+                }
+                return places;
             }
 
-            private Address base(ReBlockEval.Val a) {
-                return a.source >= 0 ? space.getAddress(a.source) : null;
+            private Access record(Address site, ReBlockEval.Val a, String[] place, int size, String op, Address loadSite,
+                                  String value, List<String> uses) {
+                long at = Long.parseLong(place[0]);
+                Access x = new Access(site, f.getEntryPoint(), at,
+                    RePhysical.toPhysical(program.getLanguage().getProcessor(), at), size, op, place[1],
+                    place[1].equals("base+offset") ? space.getAddress(a.source) : null, loadSite, value, uses);
+                x.window = place[2];
+                return x;
+            }
+
+            // A loop may forget the offset it started from: its first iteration's place stands for the access.
+            private List<String[]> placesAt(ReBlockEval.Val first, ReBlockEval.Val a) {
+                ReBlockEval.Val early = flow ? first : null;
+                // A constant plus a lost index is a worse answer than the window pointer the first pass had.
+                boolean lost = !a.known && a.choices == null && (a.window == null || a.window.startsWith(ReBlockEval.STREAM));
+                if (early == null || !(lost && early.window != null)) {
+                    List<String[]> places = places(a);
+                    if (!places.isEmpty() || early == null || !early.known) return places;
+                }
+                List<String[]> places = places(early);
+                for (String[] place : places) if (!place[1].equals("mapping")) place[1] = "loop";
+                return places;
+            }
+
+            private void count(ReBlockEval.Val a) {
+                if (unplaced != null && !a.known && a.choices == null && (a.window == null
+                    || ReBlockEval.internal(a.window) && !a.window.equals(ReBlockEval.STACK))
+                    && !(a.partial && Long.compareUnsigned(a.value, MIN_INDEXED) >= 0)) unplaced[0]++;
             }
 
             @Override
             public void load(Address site, ReBlockEval.Val a, int size) {
-                if (!a.known || eval.inImage(a.value, space)) return;
-                Access x = new Access(site, f.getEntryPoint(), a.value,
-                    RePhysical.toPhysical(program.getLanguage().getProcessor(), a.value), size, "load", how(a), base(a), null,
-                    "", new ArrayList<>());
-                out.add(x);
-                loads.put(site.getOffset(), x);
-                byLoad.put(site.getOffset(), x);
+                List<String[]> places = placesAt(eval.firstAddress(site.getOffset()), a);
+                if (places.isEmpty()) count(a);
+                for (String[] place : places) {
+                    Access x = record(site, a, place, size, "load", null, "", new ArrayList<>());
+                    out.add(x);
+                    loads.computeIfAbsent(site.getOffset(), k -> new ArrayList<>()).add(x);
+                    byLoad.computeIfAbsent(site.getOffset(), k -> new ArrayList<>()).add(x);
+                }
+            }
+
+            // A configured accessor routine reads or writes the register its argument names.
+            @Override
+            public void call(Address site, Address direct, ReBlockEval.Val target) {
+                if (!flow || eval.callee() == null) return;
+                if (seeds.passes && direct != null)
+                    for (int i = 0; i < 8; i++) {
+                        ReBlockEval.Val v = eval.register("a" + i);
+                        String to = pointer(v);
+                        if (!to.isEmpty())
+                            out.add(new Access(site, f.getEntryPoint(), i, 0, 0, "pass", eval.callee() + " " + to,
+                                null, null, "", new ArrayList<>()));
+                    }
+                for (String[] rule : seeds.accessors) {
+                    if (!eval.callee().matches(rule[0])) continue;
+                    String op = rule[3].equals("r") ? "load" : "store";
+                    ReBlockEval.Val at = eval.register("a" + rule[1]);
+                    String stored = rule[2].equals("-") || op.equals("load") ? "" : value(eval.register("a" + rule[2]));
+                    boolean narrow = program.getAddressFactory().getDefaultAddressSpace().getSize() == 32;
+                    for (String[] place : placesAt(eval.firstArgument(site.getOffset(), Integer.parseInt(rule[1])), at)) {
+                        // a register holds a kernel address sign-extended; a load's address does not
+                        if (narrow && !place[1].startsWith("mapping")) place[0] = Long.toString(Long.parseLong(place[0]) & 0xffffffffL);
+                        out.add(record(site, at, place, Integer.parseInt(rule[4]), op, null, stored, new ArrayList<>()));
+                    }
+                }
             }
 
             @Override
             public void use(Address site, String op, long constant, java.util.Set<Long> from) {
                 String u = op + " 0x" + Long.toHexString(constant);
-                for (long l : from) {
-                    Access x = byLoad.get(l);
-                    if (x != null && x.uses.size() < MAX_USES && !x.uses.contains(u)) x.uses.add(u);
-                }
+                for (long l : from)
+                    for (Access x : byLoad.getOrDefault(l, List.of()))
+                        if (x.uses.size() < MAX_USES && !x.uses.contains(u)) x.uses.add(u);
             }
 
             @Override
             public void store(Address site, ReBlockEval.Val a, ReBlockEval.Val v, int size, int block) {
-                if (!a.known || eval.inImage(a.value, space)) return;
-                long phys = RePhysical.toPhysical(program.getLanguage().getProcessor(), a.value);
-                // The nearest earlier load of the same address and width in this block whose value was changed.
-                Access pair = null;
-                if (v.modified) {
-                    for (long l : v.loads) {
-                        Access ld = loads.get(l);
-                        if (ld != null && ld.address == a.value && ld.width == size && eval.blockOfLoad(l) == block
-                            && (pair == null || l > pair.site.getOffset())) pair = ld;
+                if (a.window != null && a.window.startsWith(ReBlockEval.STREAM)) {
+                    long key = Long.parseUnsignedLong(a.window.substring(ReBlockEval.STREAM.length()), 16);
+                    out.add(new Access(site, f.getEntryPoint(), key, 0, size, "cursor",
+                        a.value + " " + eval.streamEnd(a.window) + " " + eval.displacement(site), null, null, v.known ? value(v) : "", new ArrayList<>()));
+                }
+                List<String[]> places = placesAt(eval.firstAddress(site.getOffset()), a);
+                if (places.isEmpty()) count(a);
+                for (String[] place : places) {
+                    long at = Long.parseLong(place[0]);
+                    // The nearest earlier load of the same address and width in this block whose value was changed.
+                    Access pair = null;
+                    if (v.modified) {
+                        for (long l : v.loads)
+                            for (Access ld : loads.getOrDefault(l, List.of()))
+                                if (ld.address == at && ld.window.equals(place[2]) && ld.width == size
+                                    && eval.blockOfLoad(l) == block
+                                    && (pair == null || l > pair.site.getOffset())) pair = ld;
                     }
+                    if (pair != null) {
+                        out.remove(pair);
+                        loads.get(pair.site.getOffset()).remove(pair);
+                        Access m = record(site, a, place, size, "rmw", pair.site, value(v), pair.uses);
+                        byLoad.get(pair.site.getOffset()).replaceAll(x -> x.address == at ? m : x);
+                        out.add(m);
+                        continue;
+                    }
+                    out.add(record(site, a, place, size, "store", null, value(v), new ArrayList<>()));
                 }
-                if (pair != null) {
-                    out.remove(pair);
-                    loads.remove(pair.site.getOffset());
-                    Access m = new Access(site, f.getEntryPoint(), a.value, phys, size, "rmw", how(a), base(a), pair.site,
-                        value(v), pair.uses);
-                    byLoad.put(pair.site.getOffset(), m);
-                    out.add(m);
-                    return;
-                }
-                out.add(new Access(site, f.getEntryPoint(), a.value, phys, size, "store", how(a), base(a), null, value(v),
-                    new ArrayList<>()));
             }
-        });
+        };
+        if (flow) eval.walkFlow(f, seeds, listener); else eval.walk(f, listener);
         return out;
     }
 

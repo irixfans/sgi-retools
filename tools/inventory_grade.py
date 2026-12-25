@@ -32,7 +32,9 @@ from inventory_common import (  # noqa: E402
 
 
 STATUSES = ('undocumented', 'named-only', 'located', 'understood', 'no-software-dependency')
-RANK = {'understood': 4, 'no-software-dependency': 3, 'located': 2, 'named-only': 1, 'undocumented': 0}
+# not-hardware ranks lowest, so a routine with several copies is skipped only when every copy is
+RANK = {'understood': 4, 'no-software-dependency': 3, 'located': 2, 'named-only': 1, 'undocumented': 0,
+        'not-hardware': -1}
 NSD_PHRASE = re.compile(r'no\s+shipped\s+software\s+or\s+published\s+source', re.I)
 NSD_ROUTES = re.compile(r'\b(?:routes?|tried)\b', re.I)
 MAX_ITEMS = 3          # a line naming more items than this documents none of them
@@ -1758,6 +1760,36 @@ def hydrate(cl_rows):
     return imgs, funcs
 
 
+DECODED = 'software/ucode/decoded.tsv'
+FORMATS = 'software/ucode/formats.toml'
+FORMATS_PAGE = 'software/ucode/formats.md'
+
+
+def credit_decoded(repo, rows):
+    """A microcode row whose word or record decodes with no gap under a documented format is Done, as a
+    family's byte check is: the decode reads every bit, so no sentence per row is needed. The labels it
+    points at must be Done themselves. DECODED is written by a decoder, one line per row, after a line
+    with the hash of the FORMATS it applied."""
+    path = os.path.join(repo, DECODED)
+    if not os.path.exists(path):
+        return
+    with open(path, encoding='utf-8') as fh:
+        stamp = fh.readline()
+        lines = [ln.rstrip('\n').split('\t') for ln in fh]
+    with open(os.path.join(repo, FORMATS), 'rb') as fh:
+        if stamp.split()[-1:] != [hashlib.sha256(fh.read()).hexdigest()]:
+            sys.exit('inventory: %s was not decoded from the present %s: run the decoder again' % (DECODED, FORMATS))
+    decoded = {(p, kind, addr, name): (fmt, needs.split()) for p, kind, addr, name, fmt, gaps, needs in lines[1:]
+               if not gaps}
+    done = ('understood', 'no-software-dependency')
+    labels = {'%s:%s' % (r['program'], n) for r in rows if r['kind'] == 'label' and r['status'] in done
+              for n in r.get('_names', [])}
+    for r in rows:
+        hit = decoded.get((r['program'], r['kind'], r['address'], r['name']))
+        if hit and r['status'] not in done and labels.issuperset(hit[1]):
+            put_status(r, ('understood', FORMATS_PAGE, hit[0], '', False))
+
+
 def grade_tables(cfg, docs, cl_rows, meta, fam_check):
     """Give every checklist row its status from the documents. Returns the tables with statuses, the family
     rows and the problems of the family entries."""
@@ -1836,6 +1868,7 @@ def grade_tables(cfg, docs, cl_rows, meta, fam_check):
         if rec is not None and st[0] != 'understood':
             st = best_of(st, record_status(docs, rec, cfg))
         put_status(r, st)
+    credit_decoded(docs.repo, out['ucode'])
 
     name_rows = code_groups(funcs, out['ucode'])
     cited = {}
@@ -2015,6 +2048,60 @@ ROLES_FILE = 'roles.json'
 PAGE_CACHE = '.cache/inventory-pages'
 
 
+def apply_reach(path, functions, binaries, key, problems):
+    """Grade `not-hardware` each function row that reach.jsonl clears, unless its documents already settle it
+    or the checklist saw it reach a register, token or ioctl. A repository with no reach.jsonl is unchanged."""
+    if not os.path.isfile(path):
+        return
+    meta, *rows = inventory_io.read_jsonl(path)
+    if meta.get('checklist_key') != key or meta.get('tool') != inventory_io.tool_digest():
+        problems.append('reach.jsonl is stale: rebuild it with `reach.py` where root/ is available')
+        return
+    sha = {b['binary']: b['sha256'] for b in binaries}
+    clear = {(r['binary'], r['name']) for r in rows
+             if r['verdict'] == 'not-hardware' and r['sha256'] == sha.get(r['binary'])}
+    for r in functions:
+        if (r['binary'], r['name']) in clear and not r.get('_touch') and RANK[r['status']] < RANK['no-software-dependency']:
+            put_status(r, ('not-hardware', 'generated/inventory/reach.jsonl', '', '', False))
+
+
+def apply_access(path, out, problems):
+    """An mmio or spec-register row the documents say nothing about, whose register access.jsonl sees software
+    reach, is located: the widths and stored values are its evidence. A repository with no access.jsonl is
+    unchanged."""
+    if not os.path.isfile(path):
+        return
+    meta, *rows = inventory_io.read_jsonl(path)
+    if meta.get('access_schema') != 1:
+        problems.append('access.jsonl has an unknown schema: rebuild it with `re-run --regaccess`')
+        return
+    seen = collections.defaultdict(list)
+    for r in rows:
+        if 'window' in r:
+            seen[(r['window'], num(r['offset']))].append(r)
+    for table in ('mmio', 'spec-registers'):
+        for row in out[table]:
+            if RANK[row['status']] >= RANK['located']:
+                continue
+            start = num(row['offset'])
+            span = spec_span(row) if table == 'spec-registers' else 1
+            hits = [r for (w, o), rs in seen.items() if w == row['window'] and start <= o < start + span for r in rs]
+            if hits:
+                put_status(row, ('located', 'generated/inventory/access.jsonl', access_summary(hits), '', False))
+
+
+def access_summary(hits):
+    """Widths seen and the constants stored, such as `r4 w4=0x0|0x1, 3 sites`."""
+    kinds, values = set(), collections.defaultdict(set)
+    for r in hits:
+        kind = '%s%d' % (r['access'], r['width'])
+        kinds.add(kind)
+        values[kind].update(v for v in r['value'].split('|') if v.startswith('0x'))
+    text = ' '.join(k + ('=' + '|'.join(sorted(values[k], key=lambda v: int(v, 16))[:8]) if values[k] else '')
+                    for k in sorted(kinds))
+    return '%s, %d sites' % (text, len({(r['binary'], r['site']) for r in hits}))
+
+
 def cmd_rank(a):
     """`status --rank-families`: print the open routine groups from the committed files; write nothing."""
     import inventory_rank
@@ -2065,6 +2152,10 @@ def cmd_status(repo, a):
     out, fam_results, fam_problems = grade_tables(cfg, docs, cl_rows, meta, cl_rows['families-check'])
     if fam_problems:
         sys.exit('inventory: refusing to write status, a family entry is wrong:\n  ' + '\n  '.join(fam_problems))
+    apply_reach(os.path.join(a.out, 'reach.jsonl'), out['functions'], out['binaries'], meta['key'], problems)
+    apply_access(os.path.join(a.out, 'access.jsonl'), out, problems)
+    if problems:
+        sys.exit('inventory: refusing to write status:\n  ' + '\n  '.join(problems))
     srows, bin_rows = summarise(a, out, meta)
     for r in srows:
         print('%-28s %7s  out-of-scope %5s  done %6s (%5s%%)  partial %6s  to do %6s' %
@@ -2137,7 +2228,7 @@ def row_json(r):
     keep = ('table', 'rows', 'out_of_scope', 'to_do', 'partial', 'done', 'pct_done', 'pct_partial_or_done',
             'pct_mentioned', 'understood_with_open', 'understood_distinct', 'templated', 'reused', 'unresolved_sites',
             'truncated', 'computes', 'multi_unit', 'shared_address', 'address_unknown', 'audited_real_pct',
-            'audited_sample', 'audited_date', 'copies', 'copies_done', 'pct_done_copies')
+            'audited_sample', 'audited_date', 'copies', 'copies_done', 'pct_done_copies', 'not_hardware')
     d = {k: r[k] for k in keep if k in r and r[k] != ''}
     d['grades'] = {g: r[g.replace('-', '_')] for g in inventory_io.GRADES}
     return d
@@ -2518,6 +2609,14 @@ def summary_row(name, rows, unresolved, out_of_scope=0, by_code=False):
     copies = rows
     if by_code:
         rows = routines(rows)
+    skipped = sum(1 for r in rows if r['status'] == 'not-hardware')
+    rows = [r for r in rows if r['status'] != 'not-hardware']
+    dropped = 0
+    if skipped:
+        keys = {(r['name'], r['code_sha']) for r in rows if by_code}
+        total = len(copies)
+        copies = [r for r in copies if r['status'] != 'not-hardware' or (r.get('name'), r.get('code_sha')) in keys]
+        dropped = total - len(copies)
     c = collections.Counter(r['status'] for r in rows)
     distinct = len({r.get('_skel', '') for r in rows if r['status'] == 'understood'})
     templated = sum(1 for r in copies if r.get('_templated'))
@@ -2541,6 +2640,8 @@ def summary_row(name, rows, unresolved, out_of_scope=0, by_code=False):
            'pct_done': pct(c['understood'] + nsd), 'pct_partial_or_done': pct(c['understood'] + c['located'] + nsd),
            'to_do': c['undocumented'] + c['named-only'], 'partial': c['located'], 'done': c['understood'] + nsd,
            'unresolved_sites': unresolved}
+    if skipped:
+        out['not_hardware'], out['not_hardware_copies'] = skipped, dropped
     if by_code:
         cc = collections.Counter(r['status'] for r in copies)
         out['copies'] = len(copies)
@@ -2579,7 +2680,8 @@ def coverage_text(repo, text, srows, meta, sib, inputs, families=(0, ())):
             r.get('copies_done', '-')))
     if meta['scope_report']:
         total = sum(x['rows'] for x in meta['scope_report'])
-        every = next((r.get('copies', r['rows']) + r['out_of_scope'] for r in srows if r['table'] == 'functions'), 0)
+        every = next((r.get('copies', r['rows']) + r['out_of_scope'] + r.get('not_hardware_copies', 0)
+                      for r in srows if r['table'] == 'functions'), 0)
         lines += ['', '### Scope', '',
                   '%d of the %d function rows (%.1f%%) are out of scope: the rules of the config\'s `scope` list '
                   'name them, one reason each, and `functions.jsonl` marks them `out:<rule>` in `scope`. The rows, '
@@ -2623,6 +2725,10 @@ def coverage_text(repo, text, srows, meta, sib, inputs, families=(0, ())):
                           '([families.jsonl](%s/families.jsonl)).' % (
                               len(done), sum(1 for r in done if r['grade'] == 'understood'),
                               sum(1 for r in done if r['grade'] == 'located'), len(bulk) - len(done), inv_link))
+    skipped = sum(r.get('not_hardware', 0) for r in srows if r['table'] == 'functions')
+    if skipped:
+        checks.append('Not hardware: %d function routines cannot reach a device (grade `not-hardware`, evidence in '
+                      '[reach.jsonl](%s/reach.jsonl)) and are left out of every count above.' % (skipped, inv_link))
     for name, why in sib['skipped']:
         checks.append('Skipped: sibling %s (%s). Rows are graded without it.' % (name, why))
     checks.append('Inputs (also in [summary.json](%s/summary.json)): ' % inv_link + '; '.join(

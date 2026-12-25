@@ -265,6 +265,26 @@ class Io4(unittest.TestCase):
             analyze(fx.jksw([(0x105, fx.mips_text(300))])[:-100])
 
 
+class BootHead(unittest.TestCase):
+    def image(self, slots=120):
+        jump = lambda target: 2 << 26 | ((0xbfc00000 + target) >> 2) & 0x3ffffff
+        words = [jump(8 * slots), 0] + [jump(8 * slots + 8), 0] * (slots - 1)
+        return struct.pack('>%dI' % len(words), *words) + fx.mips_text(30)
+
+    def test_a_vector_table_the_reset_slot_jumps_past_gives_the_rom_load_address_and_two_regions(self):
+        seg, = analyze(self.image()).segments
+        self.assertEqual((seg.load, seg.entry), (0xbfc00000, 0xbfc00000))
+        self.assertEqual([(r['kind'], r['address'], r['offset'], r['length']) for r in seg.default_regions],
+                         [('vectors', 0xbfc00000, 0, 0x3c0), ('code', 0xbfc003c0, 0x3c0, len(seg.data) - 0x3c0)])
+
+    def test_a_slot_that_is_no_jump_or_a_table_too_short_leaves_the_image_unplaced(self):
+        broken = bytearray(self.image())
+        broken[8 * 5:8 * 5 + 4] = struct.pack('>I', 0x24020001)
+        for data in (bytes(broken), self.image(slots=8), fx.mips_text(100)):
+            seg, = analyze(data).segments
+            self.assertEqual((seg.load, seg.default_regions), (None, []))
+
+
 class Promgen64(unittest.TestCase):
     def test_raw_and_gzip_segments(self):
         a, b = fx.mips_text(50), fx.mips_text(70)
@@ -273,6 +293,21 @@ class Promgen64(unittest.TestCase):
         self.assertEqual([(s.name, s.data, s.compression, s.load) for s in an.segments],
                          [('a', a, 'none', 0xc00000001fc00000), ('b', b, 'gzip', 0x80000000)])
         self.assertTrue(an.ok)
+
+    def test_an_elf_file_a_segment_keeps_gzipped_is_a_segment_of_its_own_at_its_load_address(self):
+        import gzip
+        elf = fx.elf64(fx.mips_text(40), 0xc000000013000000)
+        flat = fx.mips_text(30) + gzip.compress(elf, mtime=0) + fx.mips_text(4)
+        an = analyze(fx.promgen64([('a', flat, 0xc00000001fc00000, False)]))
+        a, e = an.segments
+        self.assertEqual((e.name, e.parent, e.format, e.compression, e.load, e.entry, e.data), ('a-elf', 'a', 'elf', 'gzip', 0xc000000013000000, 0xc000000013000100, elf))
+        self.assertEqual((e.offset, e.stored_length), (0x1000 + 30 * 8, len(gzip.compress(elf, mtime=0))))
+        self.assertEqual(a.data, flat)
+
+    def test_a_gzip_stream_that_is_not_an_elf_file_stays_inside_its_segment(self):
+        import gzip
+        flat = fx.mips_text(30) + gzip.compress(b'text ' * 200, mtime=0)
+        self.assertEqual(len(analyze(fx.promgen64([('a', flat, 0xc00000001fc00000, False)])).segments), 1)
 
     def test_a_byte_sum_mismatch_is_reported(self):
         image = bytearray(fx.promgen64([('a', fx.mips_text(50), 0, False)]))

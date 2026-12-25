@@ -232,6 +232,43 @@ jump tables and following compare trees, and writes the code address each select
 routine that code calls. Selectors that share a target are flagged. Selectors that never narrow to a single
 value are not listed. Tests for the walker and the list parsers: `tools/test_syssgi_selectors.py`.
 
+## Hardware reach
+
+    tools/re-run python3 /opt/retools/tools/reach.py FILE... [--range LO-HI] [--ioctl N|LO-HI]
+
+`tools/reach.py` says for each function of a big-endian MIPS ELF file (o32, n32, n64) whether it can touch hardware,
+and why. With no FILE it reads the workspace's inventory config and writes the file `inventory.py status` grades
+from: see [Not hardware](../docs/inventory-status-design.md#not-hardware).
+
+## Register accesses
+
+    tools/re-run --regaccess [OBJECT...] [--only GLOB]... [--out FILE] [-- GHIDRA-EXPORT OPTIONS]
+
+lists every device register access of a binary: routine, site, read or write, width, the constants stored or the
+tests made on a value read, how the address is known, and the register's name from `devices/address-map.toml` and
+the generated register maps. Any ELF works; `-- --flat --load ADDR` or `-- --sgi-prom MANIFEST` reads a PROM.
+With no OBJECT it walks the inventory's ELF files and writes `generated/inventory/access.jsonl`;
+`inventory.py status` then grades an mmio or spec-register row no document mentions as located when the file
+shows software reaching it. The row format is at the top of `tools/regaccess.py`.
+
+It is the `ReXrefExport.java` walk, so `--ghidra-export --xref` gives the same accesses as tables. Values are
+carried across a routine's blocks and its stack frame. Between routines only window pointers travel: an argument
+on which the calls that pass a window pointer agree, in the same object or another member of its archive (the
+row's `callers` names them), and a value every return agrees on. Anything else that arrives in an argument is
+unplaced or `?`. A loop whose offset is forgotten is placed by its first iteration.
+
+Before walking, repo mode gives Ghidra the functions the inventory knows from symbols, `.mdebug` and DWARF, makes
+functions over the executable code left, applies the `lui` relocations Ghidra skips in n32 objects, and loads
+MIPS firmware images flat at the config's address.
+
+The inventory config's `bases`, `gp_literals`, `aliases`, `accessors`, `decoders` and `packets` rules apply, read
+the same way as `inventory.py`'s own replay reads them. A `packets` row has access `packet`: a register named by a
+command header the software stores into a buffer. `global` rules match a symbol or section name; `chain` follows
+one array of records indexed by a word loaded from a fixed gp offset.
+
+Ghidra switches that depend on the file (`--returning cmn_err,...`, the IRIX gp script) come from
+`tools/regaccess-walk.json`, or the workspace inventory config's `walk` list.
+
 ## Where the tools look
 
 Every tool that names a workspace path asks `tools/_layout.py`.
@@ -560,3 +597,7 @@ the run fails, so no one's text is overwritten. An index whose directory has no 
 `--check` writes nothing and exits 1 for a missing or stale index. `tools/defs/ci-check` runs it, so a page added,
 retitled or removed without a rerun fails the workspace's check. The fix is to run the tool and commit the
 result. Tests: `tools/test_docs_index.py`.
+
+## Microcode tables
+
+A repository that describes its microcode records in `software/ucode/formats.toml` decodes them with `tools/kona/ucode_decode.py` (the engine is `tools/ucode_formats.py`). The decoder writes `software/ucode/decoded.tsv`, and `inventory.py status` counts a microcode row Done when its line has no gap and the labels it names are Done.

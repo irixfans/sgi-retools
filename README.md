@@ -15,6 +15,10 @@ here, whichever repository needs them first.
   covers them and sets the evidence order every repository follows.
 - **Hardware definitions.** One TOML file per device becomes headers in C, Rust, Python, JSON and XML,
   plus the checks that keep them honest. See [tools/defs/README.md](tools/defs/README.md).
+- **Register comparison.** `tools/regdiff/regdiff qemu` lists where the repositories' register tables and
+  QEMU's SGI manual pages disagree; `regdiff compare` does the same for any two tables.
+- **A microcode decoder.** `tools/ucode/ucodedis.py` disassembles from a description of an instruction set,
+  so a new format is a data file. See [tools/ucode/README.md](tools/ucode/README.md).
 - **Ghidra support.** Processor modules, firmware loaders and scripts. Start at [ghidra/README.md](ghidra/README.md).
 - **Per-family extractors** under `tools/<family>/`, for formats only one device family uses.
 - **[hostfacts](tools/README-hostfacts.md)**, for reading a routine on a machine with no containers.

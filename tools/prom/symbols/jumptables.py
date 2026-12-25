@@ -2,7 +2,7 @@
 instructions: a value is compared against a limit (sltiu, sltu against a constant, or masked with andi), scaled by the
 width of an entry (sll or dsll by 2 or 3), added to a table address built from constants, loaded at that width and jumped
 through. The compare limit bounds the table, and each entry must land on an instruction of the same routine."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from .abi import CLOBBERED, effect
 from .binary import M64, MASK32, _ALU, _SHIFTS, _sx32
@@ -44,6 +44,8 @@ def _join(a, b, n, r, bounds):
         return a
     if a[0] == b[0] == 'v':
         return ('v', bounds.join(a[1], b[1], n, r, 'v'))
+    if a[0] == b[0] == 'h':
+        return ('h', bounds.join(a[1], b[1], n, r, 'h'))
     if a[0] == b[0] == 's' and a[2] == b[2]:
         return ('s', bounds.join(a[1], b[1], n, r, 's'), a[2])
     if a[0] == b[0] == 'b' and a[1] == b[1] and a[3] == b[3]:
@@ -103,6 +105,8 @@ def dispatches(img, low, high, executed, wide):
     if img.gp is not None:
         entry[28] = ('c', img.gp & mask)
     state = {low: entry}
+    ways = Counter(j for out_ in succ.values() for j, _ in out_)      # a word with one way in takes that way's values, not a join with its older ones
+    seeded = {low}
     bound, out = Bounds(), []
     todo = sorted(x for x in executed if low <= x < high)
     work = [low]
@@ -119,9 +123,10 @@ def dispatches(img, low, high, executed, wide):
                     nxt = dict(reg)
                     for r in CLOBBERED:
                         nxt[r] = ('v', ('k', i, r))
-                if j not in state:
-                    state[j] = nxt
-                    work.append(j)
+                if j not in state or ways[j] == 1 and j not in seeded:
+                    if state.get(j) != nxt:
+                        state[j] = dict(nxt)
+                        work.append(j)
                 else:
                     have = state[j]
                     merged = {r: _join(v, nxt[r], j, r, bound) for r, v in have.items()}
@@ -132,6 +137,7 @@ def dispatches(img, low, high, executed, wide):
         if lone is None:
             break
         state[lone] = {r: ('v', ('s', lone, r)) for r in range(1, 32)} | {0: ('c', 0)} | ({28: entry[28]} if 28 in entry else {})
+        seeded.add(lone)
         work.append(lone)
     for i in jumps:
         if i in state:
@@ -169,6 +175,12 @@ def _step(img, words, i, reg, bound, mask, out):
     elif op == 0xb and 0 < _simm(w) < 0x8000:
         if a[0] == 'v':
             bound[a[1]] = _simm(w)
+    elif op == 0 and f == 0x3c and not (w >> 6) & 31 and b[0] == 'v':       # dsll32 then dsrl32 zero-extends the index
+        res = ('h', b[1])
+    elif op == 0 and b[0] == 'h' and f == 0x3e and not (w >> 6) & 31:
+        res = ('v', b[1])
+    elif op == 0 and b[0] == 'h' and f == 0x3a and (w >> 6) & 31 in (29, 30):    # and dsrl 29 also scales it by 8
+        res = ('s', b[1], 32 - ((w >> 6) & 31))
     elif op == 0 and f in (0x00, 0x38) and (w >> 6) & 31 and rd:
         k = (w >> 6) & 31
         res = ('c', _SHIFTS[f](b[1], k) & mask) if b[0] == 'c' else ('s', b[1], k) if b[0] == 'v' else fresh()

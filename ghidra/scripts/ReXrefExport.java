@@ -7,7 +7,11 @@
 //   xref-strings.jsonl    each reference from code to the first byte of a defined string
 // A placeholder name (a function Ghidra named itself) is written empty. Addresses are Ghidra's own; the converter
 // moves them to the published address space.
-// Args: DIRECTORY
+// Accesses come from the flow walk: grade established when the block walk alone finds the record, else inferred.
+// Args: DIRECTORY [SEEDS]   SEEDS: tab-separated window pointer sources and rules, the fields of each line as
+//                           ReBlockEval.Seeds documents them: argument, return, field, global, chain, accessor,
+//                           "literal BLOCK", "gp DECIMAL", "streams" (add cursor rows for command streams),
+//                           "passes" (add rows for window pointers passed to calls) or RePrepare's lines
 // @category RE
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -20,8 +24,10 @@ import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.SourceType;
 import java.io.PrintWriter;
+import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -45,13 +51,63 @@ public class ReXrefExport extends GhidraScript {
     protected void run() throws Exception {
         long start = System.currentTimeMillis();
         String dir = getScriptArgs()[0];
+        ReBlockEval.Seeds seeds = new ReBlockEval.Seeds();
+        List<String[]> hi16 = new ArrayList<>(), functions = new ArrayList<>();
+        boolean fill = false;
+        if (getScriptArgs().length > 1)
+            for (String line : Files.readAllLines(Paths.get(getScriptArgs()[1]))) {
+                String[] c = line.split("\t");
+                if (c[0].equals("gp")) {
+                    seeds.gp = new java.math.BigInteger(c[1]);
+                    continue;
+                }
+                if (c[0].equals("literal")) {
+                    seeds.literals.add(c[1]);
+                    continue;
+                }
+                if (c[0].equals("passes")) {
+                    seeds.passes = true;
+                    continue;
+                }
+                if (c[0].equals("fill")) {
+                    fill = true;
+                    continue;
+                }
+                if (c[0].equals("hi16") || c[0].equals("function")) {
+                    (c[0].equals("hi16") ? hi16 : functions).add(Arrays.copyOfRange(c, 1, c.length));
+                    continue;
+                }
+                if (c[0].equals("streams")) {
+                    seeds.streams = true;
+                    continue;
+                }
+                List<String[]> to = c[0].equals("argument") ? seeds.arguments : c[0].equals("return") ? seeds.returns
+                    : c[0].equals("field") ? seeds.fields : c[0].equals("global") ? seeds.globals
+                    : c[0].equals("chain") ? seeds.chains : c[0].equals("accessor") ? seeds.accessors : null;
+                if (to == null) throw new IllegalArgumentException("unknown seed: " + line);
+                to.add(Arrays.copyOfRange(c, 1, c.length));
+            }
+        RePrepare.hi16(currentProgram, hi16, monitor);
+        RePrepare.functions(currentProgram, functions, monitor);
+        if (fill) RePrepare.fill(currentProgram, monitor);
         List<ReCallWalk.Call> calls = ReCallWalk.walk(currentProgram, monitor);
-        List<ReAccessWalk.Access> accesses = ReAccessWalk.walk(currentProgram, monitor);
+        ReAccessWalk.derive(currentProgram, seeds, monitor);
+        List<ReAccessWalk.Access> accesses = new ArrayList<>();
+        Map<Long, Integer> unplaced = new HashMap<>();
+        for (Function f : currentProgram.getFunctionManager().getFunctions(true)) {
+            monitor.checkCancelled();
+            if (f.isExternal() || f.isThunk()) continue;
+            int[] missed = {0};
+            accesses.addAll(ReAccessWalk.walkFlow(currentProgram, f, seeds, missed));
+            if (missed[0] > 0) unplaced.put(f.getEntryPoint().getOffset(), missed[0]);
+        }
+        accesses.sort(java.util.Comparator.comparing((ReAccessWalk.Access a) -> a.site));
         long walked = System.currentTimeMillis();
 
         Map<Long, Set<Long>> callers = new HashMap<>(), callees = new HashMap<>();
         Map<Long, String> hardware = new HashMap<>();
-        for (ReAccessWalk.Access x : accesses) hardware.put(x.function.getOffset(), "access");
+        for (ReAccessWalk.Access x : accesses)
+            if (!x.op.equals("cursor") && !x.op.equals("pass")) hardware.put(x.function.getOffset(), "access");
         for (ReCallWalk.Call c : calls) {
             if (c.target == null) continue;
             long from = c.function.getOffset(), to = c.target.getOffset();
@@ -75,6 +131,7 @@ public class ReXrefExport extends GhidraScript {
                 row.put("callers", hexes(callers.get(e)));
                 row.put("callees", hexes(callees.get(e)));
                 row.put("hardware", hardware.getOrDefault(e, ""));
+                row.put("unplaced", unplaced.getOrDefault(e, 0));
                 out.println(gson.toJson(row));
             }
         }
@@ -83,6 +140,19 @@ public class ReXrefExport extends GhidraScript {
         try (PrintWriter out = new PrintWriter(Paths.get(dir, "xref-sites.jsonl").toFile(), "UTF-8")) {
             for (ReAccessWalk.Access x : accesses) {
                 Map<String, Object> row = new LinkedHashMap<>();
+                if (x.op.equals("cursor") || x.op.equals("pass")) {
+                    row.put("function", hex(x.function));
+                    row.put("site", hex(x.site));
+                    row.put("kind", x.op);
+                    row.put("address", hex(x.address));
+                    row.put("width", x.width);
+                    row.put("value", x.value);
+                    row.put("grade", "inferred");
+                    row.put("how", x.addressing);   // cursor: position, end, displacement; pass: callee, window, offset
+                    out.println(gson.toJson(row));
+                    sites++;
+                    continue;
+                }
                 row.put("function", hex(x.function));
                 row.put("site", hex(x.site));
                 row.put("kind", x.op);
@@ -91,7 +161,12 @@ public class ReXrefExport extends GhidraScript {
                 row.put("width", x.width);
                 row.put("value", x.value);
                 row.put("uses", x.uses);
-                row.put("grade", "established");
+                row.put("grade", x.block ? "established" : "inferred");
+                row.put("how", x.window.isEmpty() ? x.addressing : "mapping " + x.window + "+0x" + Long.toHexString(x.address));
+                if (!x.window.isEmpty()) {
+                    row.put("address", "");
+                    row.put("physical", "");
+                }
                 out.println(gson.toJson(row));
                 sites++;
             }

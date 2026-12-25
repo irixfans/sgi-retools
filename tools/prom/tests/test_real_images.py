@@ -348,10 +348,10 @@ def facts_of(data):
 
 
 POINTER_COUNTS = {      # image sha256 prefix -> {(target kind, sure): rows} of the pointers promkit build lists
-    '11230c353cb14fcc': {('routine', True): 203, ('routine', False): 3, ('data', True): 627, ('data', False): 153, ('label', True): 1355},
-    '0dbd5d5f7027e380': {('routine', True): 224, ('routine', False): 8, ('data', True): 1267, ('data', False): 236, ('label', True): 1190},
-    '024d2f28b526933e': {('routine', True): 456, ('routine', False): 42, ('data', True): 1167, ('data', False): 258, ('label', True): 1273},
-    'd74b4b7ef9c11c66': {('routine', True): 378, ('routine', False): 9, ('data', True): 1822, ('data', False): 281, ('label', True): 1225},
+    '11230c353cb14fcc': {('routine', True): 205, ('routine', False): 1, ('data', True): 627, ('data', False): 155, ('label', True): 1365},
+    '0dbd5d5f7027e380': {('routine', True): 653, ('routine', False): 48, ('data', True): 2403, ('data', False): 504, ('label', True): 2711},
+    '024d2f28b526933e': {('routine', True): 454, ('routine', False): 44, ('data', True): 1160, ('data', False): 279, ('label', True): 1523},
+    'd74b4b7ef9c11c66': {('routine', True): 1465, ('routine', False): 66, ('data', True): 3659, ('data', False): 614, ('label', True): 3406},
 }
 
 
@@ -381,6 +381,7 @@ class RealPointers(unittest.TestCase):
             self.assertEqual(counts, want, prefix)
 
 
+IP24_53 = '333a0b2e39bb828a28a758b6f633ae7290030129dc747297a1be68dc317b86ae'
 O2_418 = '11230c353cb14fcc50ede286df228e169e32fc9e5a2206276ae29c259fafb23c'
 IP35_6104 = '044a1205d655d6859f8876e6140ce932c37fd2399ac199ee58d09afd395faaaf'
 IP35_637 = '306f5e0a5a61ec4925f28fc68cfc2df5d264b3a0eb1743eeab390d5af5f41c1c'
@@ -397,7 +398,7 @@ def settled(sha, segment):
 
 
 class RealUnsureRoutines(unittest.TestCase):
-    def test_the_o2_driver_tables_are_sure_and_the_three_words_left_are_a_pair_nothing_refers_to_and_a_flash_base(self):
+    def test_the_o2_driver_tables_are_sure_and_the_one_word_left_is_a_flash_base(self):
         from prom import build
         out, _ = build.build(load(O2_418), 'image', None, [], None)
         rows = {int(r['address'], 16): r for r in json.loads(out['image.pointers.json'])}
@@ -407,7 +408,7 @@ class RealUnsureRoutines(unittest.TestCase):
         for at in (0x810586c4, 0x810586c8, 0x810586dc, 0x810586f8, 0x81058710):
             self.assertTrue(rows[at]['sure'], hex(at))
             self.assertIn('routine pointers in records at most 64 bytes apart', rows[at]['why'])
-        self.assertEqual(sorted(a for a, r in rows.items() if r['target_kind'] == 'routine' and not r['sure']), [0xbfc01e70, 0xbfc08b30, 0xbfc08b34])
+        self.assertEqual(sorted(a for a, r in rows.items() if r['target_kind'] == 'routine' and not r['sure']), [0xbfc01e70])
 
 
 class RealSwitch(unittest.TestCase):
@@ -469,6 +470,60 @@ class RealLinked(unittest.TestCase):
         self.assertEqual([rows[a] for a in ('0xbfc06fd0', '0xbfc07354', '0xbfc077a0', '0xbfc077f0')],
                          ['0xa0004000', '0xa0004384', '0xa00047d0', '0xa0004820'])
         self.assertIsNone(rows['0xbfc04448'])
+
+
+class RealCompressedElf(unittest.TestCase):
+    def test_a_gzipped_elf_file_is_a_segment_whose_entry_and_calls_are_found_inside_it(self):
+        from prom import analyze, build
+        for sha, parent, at, floor in ((IP35_6142, 'ip35prom', 0xc000000013000000, 2000), (IP27_6156, 'ip27prom', 0xc000000011c00000, 1500)):
+            data = load(sha)
+            seg = [s for s in analyze(data).segments if s.parent == parent]
+            self.assertEqual([(s.name, s.format, s.compression, s.load) for s in seg], [(parent + '-elf', 'elf', 'gzip', at)])
+            code = json.loads(build.build(data, 'image', None, [], None)[0]['image.code.json'])
+            funcs = {int(f['address']['address'], 16) for f in code['functions'] if f['address']['segment'] == parent + '-elf'}
+            self.assertGreater(len(funcs), floor)
+            self.assertIn(seg[0].entry, funcs)
+            self.assertFalse([f for f in funcs if not at <= f < at + len(seg[0].data)])
+
+
+class RealBootHead(unittest.TestCase):
+    def test_the_indy_prom_unpacks_to_the_load_address_and_regions_of_the_published_manifest(self):
+        from prom import analyze
+        from prom.model import document
+        an = analyze(load(IP24_53))
+        doc = document(an, 'ip24prom-5.3revb10.bin', {0: 'segments/image.bin'}, None, '')
+        seg, = doc['segments']
+        self.assertEqual(seg['load'], '0xbfc00000')
+        self.assertEqual([(r['name'], r['kind'], r['address'], r['offset'], r['length']) for r in seg['regions']],
+                         [('vectors', 'vectors', '0xbfc00000', '0x0', '0x3c0'), ('code', 'code', '0xbfc003c0', '0x3c0', '0x7fc40')])
+
+
+class RealDerivedPublish(unittest.TestCase):
+    def test_the_indy_prom_published_from_the_image_alone_has_data_apart_from_code_prototypes_and_read_only_rows(self):
+        from prom import publish
+        from prom.symbols import source
+        row = {'name': 'prom/ip24prom-5.3revb10.bin', 'board': 'ip24', 'version': '5.3', 'rev': 'B10'}
+        _, out = publish.process(row, load(IP24_53), source.Index().finish(), '', set(), set(), 'ip22', derived=True)
+        code = json.loads(out['ip24prom-5.3revb10.bin.code.json'])
+        regions = [(r['kind'], int(r['address'], 16), int(r['length'], 16))
+                   for r in json.loads(out['ip24prom-5.3revb10.bin.prom.json'])['segments'][0]['regions']]
+        table = 0xbfc4a8a0      # the head of a run of tables that a map with no data split took for one routine
+        self.assertEqual([k for k, a, n in regions if a <= table < a + n], ['data'])
+        funcs = code['functions']
+        self.assertFalse([f for f in funcs if int(f['address']['address'], 16) <= table < int(f['address']['address'], 16) + int(f['size'], 16)])
+        self.assertGreater(sum('prototype' in f for f in funcs), len(funcs) * 9 // 10)
+        self.assertFalse([f['prototype'] for f in funcs if 'long' in f.get('prototype', '')])       # a 32-bit PROM
+        self.assertGreater(len(code['data']), 2000)
+
+
+class RealLinkedPointers(unittest.TestCase):
+    def test_the_o2_table_a_loop_in_the_copied_block_calls_through_is_two_sure_routine_pointers(self):
+        from prom import build
+        out, _ = build.build(load(O2_418), 'image', None, [], None)
+        rows = {r['address']: r for r in json.loads(out['image.pointers.json'])}
+        got = [(rows[a]['sure'], rows[a]['target'], rows[a]['target_row']) for a in ('0xbfc08b30', '0xbfc08b34')]
+        self.assertEqual(got, [(True, '0xa00042c0', '0xbfc07290'), (True, '0xa0005404', '0xbfc083d4')])
+        self.assertIn('calls through it', rows['0xbfc08b30']['why'])
 
 
 class RealLinkedManifest(unittest.TestCase):
@@ -650,7 +705,7 @@ class RealWidths(unittest.TestCase):
 
     def test_a_64_bit_prom_has_long_arguments_and_results_unless_a_32_bit_value_is_shown_and_a_32_bit_one_has_none(self):
         got = self.counts(IO6_6156)
-        self.assertEqual((got['int'], got['long']), (306, 3608))
+        self.assertEqual((got['int'], got['long']), (309, 3653))
         self.assertNotIn('long', self.counts(O2_418))
 
 

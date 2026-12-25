@@ -19,6 +19,10 @@ jobs:
         uses: https://code.forgejo.org/actions/checkout@v4
       - name: Run the workspace layout tests
         run: python3 tools/test_layout.py
+      - name: Run the microcode decoder tests
+        run: |
+          cd tools
+          python3 -m unittest test_ucode_formats test_ucode_decode test_credit_decoded test_arm1_disasm
       - name: Run the layout tool tests
         run: python3 tools/test_layout_tools.py
       - name: Run the reading round tests
@@ -47,6 +51,10 @@ jobs:
         run: python3 tools/test_family_bulk.py
       - name: Run the family ranking tests
         run: python3 tools/test_inventory_rank.py
+      - name: Register comparison tests
+        run: python3 tools/regdiff/test_regdiff.py
+      - name: Run the hardware reach tests (the verdict tests skip without MIPS binutils)
+        run: python3 tools/test_reach.py && python3 tools/test_regaccess.py
       - name: Run the environment variable scanner tests
         run: python3 tools/test_envscan.py
       - name: Run the Ghidra export planner tests
@@ -57,6 +65,10 @@ jobs:
         run: python3 ghidra/scripts/tests/mips_synthetic.py
       - name: Run the fact check tests
         run: python3 tools/test_fact_check.py
+      - name: Run the description-driven decoder tests
+        run: |
+          python3 tools/ucode/test_ucodedis.py
+          python3 tools/ucode/test_isa.py
       - name: Run the i960 disassembler tests
         run: python3 tools/hdsp/test_i960dis.py
       - name: Run the DSP56300 disassembler tests

@@ -80,6 +80,8 @@ Options (after OBJECT, a path inside the workspace):
                                           is merged or dropped
   --param-id                              run Ghidra's Decompiler Parameter ID analyzer, so that call
                                           sites agree with each routine's recovered parameters
+  --seeds FILE                            with --xref, where pointers into named windows come from (see
+                                          ghidra/scripts/ReXrefExport.java)
   --no-analysis                           skip Ghidra's automatic analysis. Only what the import
                                           lays out (an SN2 PROM's entries, an ELF's symbols) and the
                                           functions asked for as @0xADDR are functions; use it to
@@ -331,6 +333,7 @@ def parser():
     p.add_argument('--timeout', type=int, default=3600)
     p.add_argument('--heap', metavar='SIZE')
     p.add_argument('--xref', metavar='DIR')
+    p.add_argument('--seeds', metavar='FILE')
     p.add_argument('--no-analysis', action='store_true')
     p.add_argument('--volatile', action='append', default=[], metavar='START-END')
     p.add_argument('--param-id', action='store_true')
@@ -670,6 +673,8 @@ def prepare(argv):
         argv += ['-postScript', script.name]
     if xref:
         argv += ['-postScript', 'ReXrefExport.java', str(job)]
+        if args.seeds:
+            argv.append(str(pathlib.Path(args.seeds).resolve()))
     if exporting:
         argv += ['-postScript', 'ReDecompileExport.java', str(job)]
     if args.bsim_db:
@@ -740,6 +745,10 @@ def write_xref(job, out, window):
         path = job / name
         return [json.loads(l) for l in path.read_text(encoding='utf-8').splitlines()] if path.is_file() else []
 
+    # a script that threw wrote nothing: empty tables would read as a binary with no accesses
+    if not (job / 'xref-functions.jsonl').is_file():
+        die('--xref: ReXrefExport.java wrote no records; its error is in the headless log')
+
     def pub(v):
         n = int(v, 16)
         return hex(n - window) if window and n & window == window else v
@@ -752,14 +761,14 @@ def write_xref(job, out, window):
         return int(v, 16) if v else -1
     out.mkdir(parents=True, exist_ok=True)
     tables = {
-        'functions.tsv': (['entry', 'end', 'name', 'name_source', 'callers', 'callees', 'hardware'],
+        'functions.tsv': (['entry', 'end', 'name', 'name_source', 'callers', 'callees', 'hardware', 'unplaced'],
             sorted(([pub(r['entry']), pub(r['end']), r['name'], r['name_source'], ','.join(pub(a) for a in r['callers']),
-                     ','.join(pub(a) for a in r['callees']), r['hardware']] for r in rows('xref-functions.jsonl')),
+                     ','.join(pub(a) for a in r['callees']), r['hardware'], str(r.get('unplaced', 0))] for r in rows('xref-functions.jsonl')),
                    key=lambda r: key(r[0]))),
-        'sites.tsv': (['function', 'site', 'kind', 'address', 'physical', 'width', 'value', 'uses', 'target', 'grade'],
+        'sites.tsv': (['function', 'site', 'kind', 'address', 'physical', 'width', 'value', 'uses', 'target', 'grade', 'how'],
             sorted(([pub(r['function']), pub(r['site']), r['kind'], r.get('address', ''), r.get('physical', ''),
                      str(r.get('width', '')), r.get('value', ''), ';'.join(r.get('uses', [])),
-                     target(r['target']) if 'target' in r else '', r['grade']]
+                     target(r['target']) if 'target' in r else '', r['grade'], r.get('how', '')]
                     for r in rows('xref-sites.jsonl')),
                    key=lambda r: (key(r[0]), key(r[1]), r[2] == 'call'))),
         'strings.tsv': (['string', 'text', 'function', 'site'],
