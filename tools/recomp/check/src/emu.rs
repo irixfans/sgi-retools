@@ -246,6 +246,8 @@ struct State {
     little: bool,
     /// Bytes of a little-endian side that are already in its order.
     native: HashSet<u64>,
+    /// The uncached load the current instruction makes, if it runs: a branch-likely can skip it.
+    uncached: Option<Access>,
 }
 
 fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
@@ -422,6 +424,27 @@ fn prepare_jump(uc: &mut Unicorn<()>, state: &mut State, body: &Range<u64>, pc: 
     }
 }
 
+/// A load from RAM through o32's uncached segment, which the program sees even when it drops the value: it
+/// is how a PROM probes its caches.
+fn uncached_load(uc: &Unicorn<()>, pc: u64, little: bool, loaded: &[Range<u64>]) -> Option<Access> {
+    let mut bytes = [0; 4];
+    uc.mem_read(physical(pc), &mut bytes).ok()?;
+    let w = order(little, bytes);
+    let size = match w >> 26 {
+        32 | 36 => 1,
+        33 | 37 => 2,
+        35 | 39 => 4,
+        55 => 8,
+        _ => return None,
+    };
+    let base = uc.reg_read(GPR[(w >> 21 & 31) as usize]).unwrap_or(0);
+    let at = base.wrapping_add(w as i16 as u64) as u32;
+    let address = u64::from(at & 0x1fff_ffff);
+    // device registers are recorded where they are read
+    let ram = (0xa000_0000..0xc000_0000).contains(&at) && address < DEVICES && !loaded.iter().any(|r| r.contains(&address));
+    ram.then_some(Access { write: false, address, size, value: 0 })
+}
+
 /// What the instruction at `pc` does to the processor, which leaves no other trace.
 fn privileged(uc: &mut Unicorn<()>, pc: u64, fp_moves: bool, little: bool) -> Option<(u32, u64)> {
     let mut bytes = [0; 4];
@@ -453,31 +476,39 @@ fn left_behind(r: u64) -> [u8; 4] {
     [b'a', letter(8), letter(16), 0]
 }
 
-/// What a printf-like callee is handed past what its format reads is whatever the registers held.
-fn drop_unread(name: &str, args: &mut Vec<Value>) {
-    if !name.ends_with("printf") {
-        return;
+/// Where the format is among a printf-like callee's arguments, and the width of each argument it reads.
+fn format_reads(name: &str, args: &[Value]) -> Option<(usize, Vec<u64>)> {
+    // a name two programs of the image share carries its address
+    let shared = name.rsplit_once('_').filter(|(_, at)| at.len() >= 8 && at.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !shared.map_or(name, |(name, _)| name).ends_with("printf") {
+        return None;
     }
     let texts = || args.iter().enumerate().filter_map(|(i, a)| match a {
         Value::Text(t) => Some((i, t)),
         _ => None,
     });
-    let Some((at, format)) = texts().find(|(_, t)| t.contains(&b'%')).or_else(|| texts().next()) else {
-        return;
-    };
-    let (mut read, mut open) = (0, false);
+    let (at, format) = texts().find(|(_, t)| t.contains(&b'%')).or_else(|| texts().next())?;
+    let (mut read, mut open, mut longs) = (Vec::new(), false, 0);
     for &c in format {
         match c {
-            b'%' => open = !open,
-            b'*' if open => read += 1,
-            _ if open && c.is_ascii_alphabetic() && !b"lhqjzt".contains(&c) => {
-                read += 1;
+            b'%' => (open, longs) = (!open, 0),
+            b'*' if open => read.push(u32::MAX.into()),
+            b'l' if open => longs += 1,
+            _ if open && c.is_ascii_alphabetic() && !b"hqjzt".contains(&c) => {
+                read.push(if longs > 1 { u64::MAX } else { u32::MAX.into() });
                 open = false;
             }
             _ => {}
         }
     }
-    args.truncate(at + 1 + read);
+    Some((at, read))
+}
+
+/// What a printf-like callee is handed past what its format reads is whatever the registers held.
+fn drop_unread(name: &str, args: &mut Vec<Value>) {
+    if let Some((at, read)) = format_reads(name, args) {
+        args.truncate(at + 1 + read.len());
+    }
 }
 
 /// The byte-moving helpers a compiler emits calls to; they are not calls the original made.
@@ -507,7 +538,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | if side.little.is_some() { Mode::LITTLE_ENDIAN } else { Mode::BIG_ENDIAN }).map_err(e)?;
     uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
     let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), device: Vec::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new() };
-    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new() }));
+    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new(), uncached: None }));
     let mut loaded = Vec::new();
     {
         let mut s = state.borrow_mut();
@@ -578,6 +609,10 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         let mut s = s.borrow_mut();
         let write = matches!(kind, unicorn_engine::MemType::WRITE);
         let phys = physical(address);
+        if !write && s.uncached.as_ref().is_some_and(|a| (a.address, a.size) == (phys, size)) {
+            let load = s.uncached.take();
+            s.trace.device.extend(load);
+        }
         if STACK.contains(&phys) || !map(uc, &mut s, address) {
             return true;
         }
@@ -637,6 +672,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             s.trace.privileged.push(effect);
         }
         if within(&body, pc) {
+            s.uncached = if abi == Abi::O32 { uncached_load(uc, pc, s.little, &s.loaded) } else { None };
             prepare_jump(uc, &mut s, &body, pc);
             return;
         }
@@ -650,8 +686,15 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         // a compiler clears its own locals with memset, which the original need not
         let frame = name == "memset" && STACK.contains(&physical(uc.reg_read(R::A0).unwrap_or(0))) && builtin(uc, &mut s, &name);
         if !frame && (signatures.contains_key(&name) || !builtin(uc, &mut s, &name)) {
-            let sig = signatures.get(&name).cloned().unwrap_or_default();
+            let mut sig = signatures.get(&name).cloned().unwrap_or_default();
             let mut args = arguments(uc, &mut s, &loaded, abi, &sig);
+            // a variadic callee declares only what comes before what its format reads
+            if let Some((at, read)) = format_reads(&name, &args) {
+                if signatures.contains_key(&name) && at + 1 + read.len() > sig.params.len() {
+                    sig.params.extend_from_slice(&read[sig.params.len().saturating_sub(at + 1)..]);
+                    args = arguments(uc, &mut s, &loaded, abi, &sig);
+                }
+            }
             // what the last call left behind, which a site reached over another path never overwrote
             let last = (!s.trace.calls.is_empty()).then(|| mix(s.seed, 0x2000 + s.trace.calls.len() as u64));
             let left = |uc: &Unicorn<()>, register: R| {
@@ -1031,6 +1074,41 @@ mod tests {
         // move s0,ra; sw zero,0(sp); addiu a0,sp,-1; li t9,0x81001000; jalr t9; nop; lw v0,0(sp); jr s0
         let words = [0x03e0_8025, 0xafa0_0000, 0x27a4_ffff, 0x3c19_8100, 0x3739_1000, 0x0320_f809, NOP, 0x8fa2_0000, 0x0200_0008, NOP];
         assert!(matches!(run(&words, 0).end, End::Returned(0, _)));
+    }
+
+    #[test]
+    fn what_a_format_reads_is_compared_though_nothing_declares_it() {
+        // move s0,ra; a0 = the format at +0x30; li a1,7; li t9,0x81001000; jalr t9; nop; jr s0; nop; "%d"
+        let words = [0x03e0_8025, 0x3c04_8100, 0x3484_0030, 0x2405_0007, 0x3c19_8100, 0x3739_1000, 0x0320_f809, NOP, 0x0200_0008, NOP, NOP, NOP, 0x2564_0000];
+        let segments = [(extend(AT), words.iter().flat_map(|w: &u32| w.to_be_bytes()).collect())];
+        let callees = HashMap::from([(extend(0x8100_1000), "sprintf".to_string())]);
+        let signatures = HashMap::from([("sprintf".to_string(), Signature { params: vec![u32::MAX.into()], result: 0 })]);
+        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body: extend(AT)..extend(AT) + 40, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None };
+        let t = execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap();
+        assert_eq!(t.calls[0].1, [Value::Text(b"%d".to_vec()), Value::Word(7)]);
+    }
+
+    #[test]
+    fn a_load_through_uncached_space_is_an_access_even_if_nothing_uses_it() {
+        // lui at,0xa070; lw zero,4(at); jr ra; nop
+        let t = run(&[0x3c01_a070, 0x8c20_0004, JR_RA, NOP], 0);
+        assert_eq!(t.device, [Access { write: false, address: 0x0070_0004, size: 4, value: 0 }]);
+        // the same through cached space is nobody's business
+        assert!(run(&[0x3c01_8070, 0x8c20_0004, JR_RA, NOP], 0).device.is_empty());
+    }
+
+    #[test]
+    fn a_load_a_branch_likely_skips_is_no_access() {
+        // lui at,0xa070; bnel zero,zero,+1; lbu v0,4(at); jr ra; nop
+        let t = run(&[0x3c01_a070, 0x5400_0001, 0x9022_0004, JR_RA, NOP], 0);
+        assert!(t.device.is_empty(), "{:?}", t.device);
+    }
+
+    #[test]
+    fn a_print_routine_named_with_its_address_still_reads_a_format() {
+        let args = [Value::Text(b"%d".to_vec()), Value::Word(1)];
+        assert!(format_reads("sprintf_c00000001fc581b4", &args).is_some());
+        assert!(format_reads("printf_init", &args).is_none());
     }
 
     #[test]
