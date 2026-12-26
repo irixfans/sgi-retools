@@ -326,6 +326,12 @@ fn value(uc: &mut Unicorn<()>, loaded: &[Range<u64>], word: u64) -> Value {
     Value::Word(word)
 }
 
+/// A relinked rewrite names a routine, whichever segment the original reaches it through.
+fn linked(abi: Abi, callees: &HashMap<u64, String>, word: u64) -> u64 {
+    let cached = abi == Abi::O32 && (0x8000_0000..0xa000_0000).contains(&word);
+    if cached && callees.contains_key(&extend(word as u32 | 0x2000_0000)) { word | 0x2000_0000 } else { word }
+}
+
 /// o32 passes four in registers, n64 eight.
 const ARGS: [R; 8] = [R::A0, R::A1, R::A2, R::A3, R::T0, R::T1, R::T2, R::T3];
 const CLOBBERED: [R; 14] = [R::AT, R::V0, R::V1, R::A0, R::A1, R::A2, R::A3, R::T0, R::T1, R::T2, R::T3, R::T4, R::T8, R::T9];
@@ -707,12 +713,9 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
                 let junk = CLOBBERED.iter().position(|c| *c == register).zip(last).map(|(i, r)| extend(mix(r, i as u64) as u32));
                 junk.is_some_and(|junk| uc.reg_read(register).is_ok_and(|held| held == junk))
             };
-            // a relinked rewrite names the routine, whichever segment the original reached it through
             for arg in &mut args {
-                if let Value::Word(w @ 0x8000_0000..0xa000_0000) = arg {
-                    if abi == Abi::O32 && callees.contains_key(&extend(*w as u32 | 0x2000_0000)) {
-                        *w |= 0x2000_0000;
-                    }
+                if let Value::Word(w) = arg {
+                    *w = linked(abi, &callees, *w);
                 }
             }
             if indirect.is_some() {
@@ -809,6 +812,10 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     drop(uc);
     state.borrow_mut().trace.texts = texts;
     let mut trace = Rc::try_unwrap(state).map_err(|_| anyhow!("hooks outlived the engine"))?.into_inner().trace;
+    let words = trace.ram.keys().filter(|&&k| k % 4 == 0).filter_map(|&k| Some((k, word(&trace.ram, k)?)));
+    for (at, w) in words.map(|(at, w)| (at, linked(side.abi, side.callees, w), w)).filter_map(|(at, new, old)| (new != old).then_some((at, new))).collect::<Vec<_>>() {
+        trace.ram.extend((at..).zip((w as u32).to_be_bytes()));
+    }
     trace.end = end;
     Ok(trace)
 }
@@ -1107,6 +1114,11 @@ mod tests {
         let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body: extend(AT)..extend(AT) + 36, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None };
         let t = execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap();
         assert_eq!(t.calls[0].1, [Value::Word(0xbfc0_2000)]);
+        // and the same word stored: sw a0,0x1000(zero) through KSEG0
+        let words = [0x3c04_9fc0, 0x3484_2000, 0x3c01_8030, 0xac24_0000, JR_RA, NOP];
+        let segments = [(extend(AT), words.iter().flat_map(|w: &u32| w.to_be_bytes()).collect())];
+        let t = execute(&Side { segments: &segments, body: extend(AT)..extend(AT) + 24, ..side }, &Case { args: vec![], seed: 7, recorded: None }).unwrap();
+        assert_eq!(t.ram.into_values().collect::<Vec<_>>(), 0xbfc0_2000_u32.to_be_bytes());
     }
 
     #[test]
