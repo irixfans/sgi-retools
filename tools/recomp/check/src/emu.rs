@@ -707,6 +707,14 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
                 let junk = CLOBBERED.iter().position(|c| *c == register).zip(last).map(|(i, r)| extend(mix(r, i as u64) as u32));
                 junk.is_some_and(|junk| uc.reg_read(register).is_ok_and(|held| held == junk))
             };
+            // a relinked rewrite names the routine, whichever segment the original reached it through
+            for arg in &mut args {
+                if let Value::Word(w @ 0x8000_0000..0xa000_0000) = arg {
+                    if abi == Abi::O32 && callees.contains_key(&extend(*w as u32 | 0x2000_0000)) {
+                        *w |= 0x2000_0000;
+                    }
+                }
+            }
             if indirect.is_some() {
                 // only argument registers: a 64-bit o32 value takes two, and is junk only if both are
                 let mut slot = 0;
@@ -1087,6 +1095,18 @@ mod tests {
         // move s0,ra; sw zero,0(sp); addiu a0,sp,-1; li t9,0x81001000; jalr t9; nop; lw v0,0(sp); jr s0
         let words = [0x03e0_8025, 0xafa0_0000, 0x27a4_ffff, 0x3c19_8100, 0x3739_1000, 0x0320_f809, NOP, 0x8fa2_0000, 0x0200_0008, NOP];
         assert!(matches!(run(&words, 0).end, End::Returned(0, _)));
+    }
+
+    #[test]
+    fn a_routines_cached_address_is_the_pointer_to_it() {
+        // move s0,ra; a0 = 0x9fc02000; li t9,0xbfc01000; jalr t9; nop; jr s0; nop
+        let words = [0x03e0_8025, 0x3c04_9fc0, 0x3484_2000, 0x3c19_bfc0, 0x3739_1000, 0x0320_f809, NOP, 0x0200_0008, NOP];
+        let segments = [(extend(AT), words.iter().flat_map(|w: &u32| w.to_be_bytes()).collect())];
+        let callees = HashMap::from([(extend(0xbfc0_1000), "sink".to_string()), (extend(0xbfc0_2000), "out".to_string())]);
+        let signatures = HashMap::from([("sink".to_string(), Signature { params: vec![u32::MAX.into()], result: 0 })]);
+        let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body: extend(AT)..extend(AT) + 36, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None };
+        let t = execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap();
+        assert_eq!(t.calls[0].1, [Value::Word(0xbfc0_2000)]);
     }
 
     #[test]
