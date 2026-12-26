@@ -112,7 +112,7 @@ public class CallArguments extends GhidraScript {
                     String format = text(call.getInput(fixed));
                     int count = format == null ? 0 : fixed + conversions(format);
                     // pinned even when it has them all here: a later pass can drop one
-                    if (count == 0 || call.getNumInputs() - 1 > count) {
+                    if (count == 0 || call.getNumInputs() - 1 > count && !allNarrow(format)) {
                         continue;
                     }
                     DataType word = currentProgram.getDefaultPointerSize() == 8 ? Undefined8DataType.dataType : Undefined4DataType.dataType;
@@ -132,6 +132,18 @@ public class CallArguments extends GhidraScript {
         return given;
     }
 
+    /**
+     * A later o32 pass merges two argument words into one 8-byte value, which only %ll reads. So a format with no
+     * %ll fixes the arguments, as long as each of its conversions is one this script knows.
+     */
+    private boolean allNarrow(String format) {
+        if (currentProgram.getDefaultPointerSize() != 4 || format.contains("ll")) {
+            return false;
+        }
+        String rest = format.replace("%%", "");
+        return rest.length() - rest.replace("%", "").length() == CONVERSION.matcher(rest).results().count();
+    }
+
     /** The string a constant pointer argument points at. */
     private String text(Varnode value) throws Exception {
         for (int depth = 0; depth < 4 && value != null && !value.isConstant(); depth++) {
@@ -143,6 +155,10 @@ public class CallArguments extends GhidraScript {
             return null;
         }
         Address at = toAddr(value.getOffset());
+        // A PROM loaded at its uncached address passes strings by their cached one.
+        if (!currentProgram.getMemory().contains(at)) {
+            at = toAddr(value.getOffset() ^ 0x20000000L);
+        }
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < 512; i++, at = at.add(1)) {
             if (!currentProgram.getMemory().contains(at)) {
@@ -157,8 +173,10 @@ public class CallArguments extends GhidraScript {
         return null;
     }
 
+    private static final Pattern CONVERSION = Pattern.compile("%%|%[-+ #0]*(\\*|\\d+)?(\\.(\\*|\\d+))?[hlL]*[diouxXcspbrR]");
+
     private static int conversions(String format) {
-        Matcher m = Pattern.compile("%%|%[-+ #0]*(\\*|\\d+)?(\\.(\\*|\\d+))?[hlL]*[diouxXcspbrR]").matcher(format);
+        Matcher m = CONVERSION.matcher(format);
         int count = 0;
         while (m.find()) {
             if (m.group().equals("%%")) {
