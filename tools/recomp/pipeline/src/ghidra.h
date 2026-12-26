@@ -13,5 +13,5 @@ typedef unsigned int in_addr_t;
 typedef struct in_addr { in_addr_t s_addr; } in_addr;
 #define true 1
 #define false 0
-/* Calls through `code *` pass whatever arguments the caller has. */
-typedef int code();
+/* Calls through `code *` pass whatever arguments the caller has. `long` so an n64 pointer comes back whole. */
+typedef long code();
