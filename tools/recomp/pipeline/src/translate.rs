@@ -1,6 +1,6 @@
 //! Stage 4: run c2rust over one translation unit per routine and sort the failures by cause.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::process::Command;
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::config::Image;
 use crate::facts::parse_hex;
+use crate::second::load_image;
 use crate::unit::{self, Access, Global};
 
 /// The recipes of the images the stage runs in (tools/recomp/c2rust and tools/recomp/typecheck).
@@ -185,11 +186,17 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
         "o32" => by_address.iter().map(|(at, f)| (*at as u32 | 0x2000_0000, f.name.as_str())).collect(),
         _ => BTreeMap::new(),
     };
+    let starts: BTreeSet<u64> = by_address.keys().copied().collect();
+    let loaded = load_image(&work.join("unpack"), &image.image)?.0;
     for row in &routines {
-        let f = by_address[&parse_hex(&row.address)?];
+        let at = parse_hex(&row.address)?;
+        let f = by_address[&at];
         let c = f.c.as_deref().context("an ok routine has no C")?;
+        let end = starts.range(at + 1..).next().copied().unwrap_or(at + 0x1000);
+        let words: Vec<u32> = (at..end).step_by(4).map_while(|a| loaded.word(a)).collect();
+        let c = unit::unsigned_chars(c, &words);
         let file = format!("r_{}.c", &row.address[2..]);
-        std::fs::write(out.join(&file), unit::build(&context, &f.name, &unit::name_code_addresses(c, &code), &f.globals, &f.accesses))?;
+        std::fs::write(out.join(&file), unit::build(&context, &f.name, &unit::name_code_addresses(&c, &code), &f.globals, &f.accesses))?;
         let db = out.join("db").join(&file);
         std::fs::create_dir_all(&db)?;
         std::fs::write(db.join("compile_commands.json"), compile_db(&file, &image.abi)?.to_string())?;

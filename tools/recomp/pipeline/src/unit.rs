@@ -490,6 +490,30 @@ pub fn name_code_addresses(c: &str, routines: &BTreeMap<u32, &str>) -> String {
     out
 }
 
+/// Ghidra's `char` does not say which way a byte widens. A routine with no `lb` and no shift that extends a byte
+/// never sign-extends one, so its `char` values are unsigned.
+pub fn unsigned_chars(c: &str, code: &[u32]) -> String {
+    let extends = |w: &u32| w >> 26 == 0x20 || (w >> 26 == 0 && w & 0x3f == 3 && w >> 6 & 0x1f == 24);
+    if code.iter().any(extends) {
+        return c.to_owned();
+    }
+    let mut out = String::new();
+    let mut rest = c;
+    while let Some(at) = rest.find("char ") {
+        let (before, after) = rest.split_at(at);
+        let name = after[5..].find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').unwrap_or(after.len() - 5);
+        // a declaration of a single value, not a pointer, array or part of another type's name
+        let declares = matches!(before.chars().last(), None | Some(' ' | '(' | ',' | '\n'))
+            && name > 0
+            && matches!(after[5 + name..].chars().next(), Some(';' | ',' | ')'));
+        out.push_str(before);
+        out.push_str(if declares { "byte " } else { "char " });
+        rest = &after[5..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// What one unit may refer to.
 pub struct Context<'a> {
     /// Every exported function's name and C signature.
@@ -805,6 +829,17 @@ mod tests {
         let c = "  vprf(-0x603c3258,a1,0x9fc3cda8U,0xbfc3cda8,0x3cda8,-0x603c3254);\n  case 0x9fc3cda8:\n";
         let want = "  vprf((int)out,a1,(int)out,(int)out,0x3cda8,-0x603c3254);\n  case 0x9fc3cda8:\n";
         assert_eq!(name_code_addresses(c, &routines), want);
+    }
+
+    #[test]
+    fn a_routine_that_never_sign_extends_has_unsigned_chars() {
+        let c = "void p(char *a0,char a4)\n\n{\n  char c;\n  char ac [4];\n  c = (char)*a0;\n}\n";
+        let want = "void p(char *a0,byte a4)\n\n{\n  byte c;\n  char ac [4];\n  c = (char)*a0;\n}\n";
+        // lbu a2,0(s2)
+        assert_eq!(unsigned_chars(c, &[0x9246_0000]), want);
+        // lb v0,0(a0), or sll then sra by 24
+        assert_eq!(unsigned_chars(c, &[0x8082_0000]), c);
+        assert_eq!(unsigned_chars(c, &[0x0002_1603]), c);
     }
 
     #[test]
