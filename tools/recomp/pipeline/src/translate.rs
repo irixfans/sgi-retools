@@ -249,7 +249,8 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
 
 /// Whether the routine defined by `header` is void although one of `bodies` reads its result.
 pub(crate) fn lost_result<'a>(header: &str, name: &str, mut bodies: impl Iterator<Item = &'a str>) -> bool {
-    header.starts_with("void ") && bodies.any(|c| reads_result(c, name))
+    // `void *` is a result, not the lack of one.
+    header.starts_with("void ") && !header.starts_with("void *") && bodies.any(|c| reads_result(c, name))
 }
 
 /// Whether any call of `name` in the body is more than a statement of its own.
@@ -311,6 +312,9 @@ mod tests {
 
     #[test]
     fn a_void_result_someone_reads_is_not_void() {
+        let caller = ["void f(void)\n{\n  p = get();\n}\n"];
+        assert!(lost_result("void get(void)", "get", caller.into_iter()));
+        assert!(!lost_result("void * get(void)", "get", caller.into_iter()));
         let c = "int f(void)\n{\n  a();\n  /* note */\n  b(1);\n  x = c();\n  if ((int)d() == 0) {\n    return e();\n  }\n}\n";
         assert_eq!(["a", "b", "c", "d", "e"].map(|n| reads_result(c, n)), [false, false, true, true, true]);
     }
