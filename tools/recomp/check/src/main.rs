@@ -67,11 +67,13 @@ fn image(code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<Image> {
     for f in &map.functions {
         let at = hex(f.link_address.as_ref().unwrap_or(&f.address.address))?;
         let address = canonical(abi, at);
-        let name = f
-            .name
-            .as_deref()
-            .filter(|n| f.confidence.unwrap_or(0) >= MIN_CONFIDENCE && uses[n] == 1)
-            .map_or_else(|| format!("fn_{at:x}"), str::to_owned);
+        // spelled as the pipeline spells them, which is what a rewrite links against
+        let identifier = |n: &&str| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !n.starts_with(|c: char| c.is_ascii_digit());
+        let name = match f.name.as_deref().filter(|n| f.confidence.unwrap_or(0) >= MIN_CONFIDENCE && identifier(n)) {
+            Some(n) if uses[n] == 1 => n.to_owned(),
+            Some(n) => format!("{n}_{at:x}"),
+            None => format!("fn_{at:x}"),
+        };
         routines.insert(name.clone(), (address, hex(&f.size)?));
         names.insert(address, name);
     }
@@ -225,6 +227,14 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_name_takes_its_address() {
+        let row = |at| format!(r#"{{"address":{{"address":"{at}"}},"size":"0x10","name":"twin","confidence":90}}"#);
+        let code = format!(r#"{{"functions":[{},{}]}}"#, row("0xbfc00100"), row("0xbfc00200"));
+        let image = image(&code, Vec::new()).unwrap();
+        assert_eq!(image.routines["twin_bfc00200"].1, 0x10);
+    }
 
     #[test]
     fn a_copied_routine_is_checked_where_it_runs() {
