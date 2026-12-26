@@ -1,9 +1,9 @@
-# c2rust with volatile loads kept: jamesb/c2rust, branch sgi-volatile, at a fixed commit.
+# Our c2rust fork (jamesb/c2rust, branch sgi-origami) at a fixed commit.
 FROM docker.io/library/rust:1.95
 RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev llvm-dev cmake pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 RUN git init -q /src && cd /src \
-    && git fetch -q --depth 1 https://github.com/jamesbraid/c2rust.git a599e9c12771e3d84488cbe0d663da3080f79379 \
+    && git fetch -q --depth 1 https://github.com/jamesbraid/c2rust.git 635e304e1b84eed3c64ddae7e3a780024a33080f \
     && git checkout -q FETCH_HEAD
 # Build on the image's stable toolchain, not the nightly the repository pins for its own tests.
 RUN cd /src && RUSTUP_TOOLCHAIN=1.95.0 cargo install --locked --path c2rust && rm -rf /src
