@@ -461,6 +461,35 @@ fn only_addressed(c: &str, id: &str) -> bool {
         .all(|(at, _)| c[..at].ends_with('&') || c[at + id.len()..].starts_with("._"))
 }
 
+/// A constant that is a routine's address through the cached or uncached segment is a pointer to it, which a
+/// relinked build has elsewhere. `routines` is keyed by the uncached address.
+pub fn name_code_addresses(c: &str, routines: &BTreeMap<u32, &str>) -> String {
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(found) = c[at..].find("0x") {
+        let start = at + found;
+        let digits = c[start + 2..].find(|ch: char| !ch.is_ascii_hexdigit()).map_or(c.len(), |n| start + 2 + n);
+        let end = c[digits..].find(|ch| !matches!(ch, 'U' | 'L')).map_or(c.len(), |n| digits + n);
+        let negative = c[..start].ends_with('-');
+        let value = u32::from_str_radix(&c[start + 2..digits], 16).ok().map(|v| if negative { v.wrapping_neg() } else { v });
+        let line = &c[..start][c[..start].rfind('\n').map_or(0, |n| n + 1)..];
+        let name = value
+            .filter(|v| (0x8000_0000..0xc000_0000).contains(v) && !c[..start].ends_with(word) && !line.trim_start().starts_with("case "))
+            .and_then(|v| routines.get(&(v | 0x2000_0000)));
+        match name {
+            Some(name) => {
+                out.push_str(&c[at..start - usize::from(negative)]);
+                out.push_str(&format!("(int){name}"));
+            }
+            None => out.push_str(&c[at..end]),
+        }
+        at = end;
+    }
+    out.push_str(&c[at..]);
+    out
+}
+
 /// What one unit may refer to.
 pub struct Context<'a> {
     /// Every exported function's name and C signature.
@@ -768,6 +797,14 @@ mod tests {
         // scalars alone stay ordinary locals
         let c = "void g(void)\n\n{\n  int iStack_8;\n  int iStack_c;\n  \n  iStack_8 = iStack_c;\n}\n";
         assert_eq!(one_frame(c), c);
+    }
+
+    #[test]
+    fn a_constant_that_is_a_routines_address_names_it() {
+        let routines = BTreeMap::from([(0xbfc3_cda8, "out")]);
+        let c = "  vprf(-0x603c3258,a1,0x9fc3cda8U,0xbfc3cda8,0x3cda8,-0x603c3254);\n  case 0x9fc3cda8:\n";
+        let want = "  vprf((int)out,a1,(int)out,(int)out,0x3cda8,-0x603c3254);\n  case 0x9fc3cda8:\n";
+        assert_eq!(name_code_addresses(c, &routines), want);
     }
 
     #[test]

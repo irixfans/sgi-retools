@@ -180,11 +180,16 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     }
     std::fs::create_dir_all(&out)?;
     let routines: Vec<&Row> = results.routines.iter().filter(|r| r.status == "ok").collect();
+    // A 32-bit image passes its code addresses around as integers.
+    let code: BTreeMap<u32, &str> = match image.abi.as_str() {
+        "o32" => by_address.iter().map(|(at, f)| (*at as u32 | 0x2000_0000, f.name.as_str())).collect(),
+        _ => BTreeMap::new(),
+    };
     for row in &routines {
         let f = by_address[&parse_hex(&row.address)?];
         let c = f.c.as_deref().context("an ok routine has no C")?;
         let file = format!("r_{}.c", &row.address[2..]);
-        std::fs::write(out.join(&file), unit::build(&context, &f.name, c, &f.globals, &f.accesses))?;
+        std::fs::write(out.join(&file), unit::build(&context, &f.name, &unit::name_code_addresses(c, &code), &f.globals, &f.accesses))?;
         let db = out.join("db").join(&file);
         std::fs::create_dir_all(&db)?;
         std::fs::write(db.join("compile_commands.json"), compile_db(&file, &image.abi)?.to_string())?;
