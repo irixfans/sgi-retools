@@ -40,7 +40,9 @@ impl Tidy<'_> {
 
     fn c_string(&self, cast: &syn::ExprCast) -> Option<Expr> {
         let Ty::Ptr(to) = Ty::of(&cast.ty, self.env.pointer_bits) else { return None };
-        let Ty::Int { bits: 8, signed } = *to else { return None };
+        if !matches!(*to, Ty::Int { bits: 8, signed: true }) {
+            return None;
+        }
         let mut e = unparen(&cast.expr);
         while let Expr::Cast(c) = e {
             e = unparen(&c.expr);
@@ -52,8 +54,7 @@ impl Tidy<'_> {
         let pointer: Expr = parse_quote!(#lit.as_ptr());
         let mutable = matches!(&*cast.ty, syn::Type::Ptr(p) if p.mutability.is_some());
         let ty = &cast.ty;
-        // CStr's pointer is to the host's char
-        Some(if mutable || !signed { parse_quote!(#pointer as #ty) } else { pointer })
+        Some(if mutable { parse_quote!(#pointer as #ty) } else { pointer })
     }
 
     /// `n as T` as a literal of type `T`, when it fits.
