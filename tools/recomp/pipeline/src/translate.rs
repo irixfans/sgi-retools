@@ -160,8 +160,10 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     let ghidra = work.join("ghidra");
     let results: Results = serde_json::from_str(&std::fs::read_to_string(ghidra.join("results.json"))?)?;
     let export: Export = serde_json::from_str(&std::fs::read_to_string(ghidra.join("decompile.json")).context("run the ghidra stage first")?)?;
+    let loaded = load_image(&work.join("unpack"), &image.image)?.0;
+    let sources = sources(&export.functions, |a| loaded.word(a))?;
     // The decompiled header can differ from the recorded prototype, and callers must match it.
-    let headers: Vec<Option<String>> = export.functions.iter().map(|f| f.c.as_deref().and_then(header)).collect();
+    let headers: Vec<Option<String>> = export.functions.iter().map(|f| sources.get(&f.address).and_then(|c| header(c))).collect();
     let signatures: BTreeMap<&str, &str> = export
         .functions
         .iter()
@@ -186,17 +188,12 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
         "o32" => by_address.iter().map(|(at, f)| (*at as u32 | 0x2000_0000, f.name.as_str())).collect(),
         _ => BTreeMap::new(),
     };
-    let starts: BTreeSet<u64> = by_address.keys().copied().collect();
-    let loaded = load_image(&work.join("unpack"), &image.image)?.0;
     for row in &routines {
         let at = parse_hex(&row.address)?;
         let f = by_address[&at];
-        let c = f.c.as_deref().context("an ok routine has no C")?;
-        let end = starts.range(at + 1..).next().copied().unwrap_or(at + 0x1000);
-        let words: Vec<u32> = (at..end).step_by(4).map_while(|a| loaded.word(a)).collect();
-        let c = unit::unsigned_chars(c, &words);
+        let c = sources.get(&f.address).context("an ok routine has no C")?;
         let file = format!("r_{}.c", &row.address[2..]);
-        std::fs::write(out.join(&file), unit::build(&context, &f.name, &unit::name_code_addresses(&c, &code), &f.globals, &f.accesses))?;
+        std::fs::write(out.join(&file), unit::build(&context, &f.name, &unit::name_code_addresses(c, &code), &f.globals, &f.accesses))?;
         let db = out.join("db").join(&file);
         std::fs::create_dir_all(&db)?;
         std::fs::write(db.join("compile_commands.json"), compile_db(&file, &image.abi)?.to_string())?;
@@ -284,6 +281,22 @@ pub(crate) fn header(c: &str) -> Option<String> {
     Some(head.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// Each routine's C by address, `char` made unsigned where the routine never sign-extends one. Its own
+/// definition and the header its callers are declared with both come from this.
+fn sources<'a>(functions: &'a [Function], word: impl Fn(u64) -> Option<u32>) -> Result<HashMap<&'a String, String>> {
+    let starts: BTreeSet<u64> = functions.iter().map(|f| parse_hex(&f.address)).collect::<Result<_>>()?;
+    functions
+        .iter()
+        .filter_map(|f| Some((f, f.c.as_deref()?)))
+        .map(|(f, c)| {
+            let at = parse_hex(&f.address)?;
+            let end = starts.range(at + 1..).next().copied().unwrap_or(at + 0x1000);
+            let words: Vec<u32> = (at..end).step_by(4).map_while(&word).collect();
+            Ok((&f.address, unit::unsigned_chars(c, &words)))
+        })
+        .collect()
+}
+
 /// Whether c2rust's output holds a definition of `name`.
 fn defines(rs: &str, name: &str) -> bool {
     rs.split("fn ").skip(1).any(|s| {
@@ -295,6 +308,13 @@ fn defines(rs: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_has_the_char_its_definition_gets() {
+        let f: Function = serde_json::from_str(r#"{"name":"p","address":"0x10","c":"void p(char c)\n{\n}\n"}"#).unwrap();
+        let sources = sources(std::slice::from_ref(&f), |_| None).unwrap();
+        assert_eq!(header(&sources[&f.address]).unwrap(), "void p(byte c)");
+    }
 
     #[test]
     fn plain_char_is_unsigned_as_irix_compilers_have_it() {
