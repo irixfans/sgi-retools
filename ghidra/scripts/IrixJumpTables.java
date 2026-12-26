@@ -85,6 +85,8 @@ public class IrixJumpTables extends GhidraScript {
                 List<Reference> old = new ArrayList<>();
                 for (Reference r : in.getReferencesFrom())
                     if (r.getReferenceType() == RefType.COMPUTED_JUMP) old.add(r);
+                // Only a shared object's table is corrupted; elsewhere a solved switch is better left.
+                if (relocatable && !old.isEmpty()) continue;
                 for (Reference r : old) in.removeOperandReference(r.getOperandIndex(), r.getToAddress());
                 int n = recover(f, jr);
                 if (n > 0) { fixed++; changed = true; }
