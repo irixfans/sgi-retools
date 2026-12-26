@@ -13,6 +13,10 @@ pub struct Unit {
     /// Which parameters are pointers.
     pub pointers: Vec<bool>,
     pub externs: HashMap<String, Signature>,
+    /// The routine's parameter and result types as Rust compares them, and those it declares callees with.
+    /// Variadic declarations are left out: they link by symbol.
+    pub defined: String,
+    pub declared: HashMap<String, String>,
     /// Globals declared by name, which have no address to link to.
     pub statics: Vec<String>,
 }
@@ -44,6 +48,63 @@ fn signature(sig: &syn::Signature, aliases: &HashMap<String, syn::Type>, abi: Ab
     Signature { params: params.collect(), result }
 }
 
+/// A type with the unit's aliases expanded and C's names for the integers replaced.
+fn spelled(ty: &syn::Type, aliases: &HashMap<String, syn::Type>) -> String {
+    match ty {
+        syn::Type::Ptr(p) => format!("*{}{}", if p.mutability.is_some() { "mut " } else { "const " }, spelled(&p.elem, aliases)),
+        syn::Type::Path(p) => {
+            let Some(last) = p.path.segments.last() else { return String::new() };
+            let name = last.ident.to_string();
+            match name.as_str() {
+                "c_char" | "c_schar" => "i8",
+                "c_uchar" => "u8",
+                "c_short" => "i16",
+                "c_ushort" => "u16",
+                "c_int" => "i32",
+                "c_uint" => "u32",
+                "c_longlong" => "i64",
+                "c_ulonglong" => "u64",
+                _ => match aliases.get(&name) {
+                    Some(t) => return spelled(t, aliases),
+                    None => return last.to_token_stream().to_string(),
+                },
+            }
+            .to_owned()
+        }
+        other => other.to_token_stream().to_string(),
+    }
+}
+
+fn types(sig: &syn::Signature, aliases: &HashMap<String, syn::Type>) -> String {
+    let params: Vec<String> = sig
+        .inputs
+        .iter()
+        .filter_map(|a| match a {
+            syn::FnArg::Typed(t) => Some(spelled(&t.ty, aliases)),
+            syn::FnArg::Receiver(_) => None,
+        })
+        .collect();
+    let result = match &sig.output {
+        syn::ReturnType::Default => String::new(),
+        syn::ReturnType::Type(_, t) => spelled(t, aliases),
+    };
+    format!("({}) {result}", params.join(", "))
+}
+
+/// The callees each unit declares unlike their definitions. Such a unit checks alone but does not link.
+pub fn disagreements<'a>(units: &[&'a Unit]) -> Vec<Option<&'a str>> {
+    let defined: HashMap<&str, &str> = units.iter().map(|u| (u.name.as_str(), u.defined.as_str())).collect();
+    units
+        .iter()
+        .map(|u| {
+            let mut wrong: Vec<&str> =
+                u.declared.iter().filter(|(n, t)| defined.get(n.as_str()).is_some_and(|d| d != t)).map(|(n, _)| n.as_str()).collect();
+            wrong.sort();
+            wrong.first().copied()
+        })
+        .collect()
+}
+
 /// `#![feature]` lines and `let ref mut` are all the Rust in a unit that syn needs no help with.
 pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
     let file = syn::parse_file(text).context("unit does not parse")?;
@@ -57,12 +118,16 @@ pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
         .collect();
     let mut externs = HashMap::new();
     let mut statics = Vec::new();
+    let mut declared = HashMap::new();
     for item in &file.items {
         let syn::Item::ForeignMod(block) = item else { continue };
         for foreign in &block.items {
             match foreign {
                 syn::ForeignItem::Fn(f) => {
                     externs.insert(f.sig.ident.to_string(), signature(&f.sig, &aliases, abi));
+                    if f.sig.variadic.is_none() {
+                        declared.insert(f.sig.ident.to_string(), types(&f.sig, &aliases));
+                    }
                 }
                 syn::ForeignItem::Static(s) => statics.push(s.ident.to_string()),
                 _ => {}
@@ -83,6 +148,8 @@ pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
         signature: signature(&routine.sig, &aliases, abi),
         pointers,
         externs,
+        defined: types(&routine.sig, &aliases),
+        declared,
         statics,
     })
 }
@@ -90,6 +157,18 @@ pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_callee_declared_unlike_its_definition_is_named() {
+        let unit = |text: &str| parse(text, Abi::N64).unwrap();
+        let callee = unit("#[no_mangle]\npub unsafe extern \"C\" fn f(a: u8) {}\n");
+        let caller = |decl: &str| {
+            unit(&format!("type uchar = ::core::ffi::c_uchar;\nextern \"C\" {{ fn f({decl}); }}\n#[no_mangle]\npub unsafe extern \"C\" fn g() {{}}\n"))
+        };
+        for (decl, wrong) in [("a: i8", Some("f")), ("a: uchar", None), ("a: u8", None), ("...", None)] {
+            assert_eq!(disagreements(&[&callee, &caller(decl)])[1], wrong, "{decl}");
+        }
+    }
 
     #[test]
     fn a_routine_exported_by_name_is_the_routine() {

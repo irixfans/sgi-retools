@@ -202,7 +202,20 @@ fn main() -> Result<()> {
             .collect();
         workers.into_iter().map(|w| w.join().expect("a checker thread panicked")).collect::<Result<Vec<_>>>()
     })?;
-    let verdicts: BTreeMap<String, Verdict> = verdicts.into_iter().flatten().collect();
+    let mut verdicts: BTreeMap<String, Verdict> = verdicts.into_iter().flatten().collect();
+    let parsed: Vec<(String, unit::Unit)> = units
+        .iter()
+        .filter_map(|(address, path)| {
+            let shown = if image.abi == Abi::O32 { *address & 0xffff_ffff } else { *address };
+            Some((format!("{shown:#010x}"), unit::parse(&std::fs::read_to_string(path).ok()?, image.abi).ok()?))
+        })
+        .collect();
+    let wrong = unit::disagreements(&parsed.iter().map(|p| &p.1).collect::<Vec<_>>());
+    for ((address, _), callee) in parsed.iter().zip(wrong) {
+        if let (Some(callee), Some(v @ (Verdict::Pass | Verdict::PassRecorded | Verdict::PassPrefix))) = (callee, verdicts.get_mut(address)) {
+            *v = Verdict::Differs("declares a callee unlike its definition".into(), callee.to_owned());
+        }
+    }
     // one routine's trace must not replace the results of a whole run
     let results = if only.is_some() { "trace.json" } else if image.little { "results-little.json" } else { "results.json" };
     std::fs::write(out.join(results), serde_json::to_string_pretty(&verdicts)?)?;
