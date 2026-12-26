@@ -140,12 +140,19 @@ fn show(chips: &Path, pin: &str, path: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Ghidra and the units already have `undefined4` and `undefined8`. Declared again, Ghidra renames every use
+/// to `undefined4_conflict`, which no unit defines.
+fn own_types(header: &str) -> String {
+    let declared = |l: &&str| l.starts_with("typedef ") && (l.ends_with(" undefined4;") || l.ends_with(" undefined8;"));
+    header.split_inclusive('\n').filter(|l| !declared(&l.trim_end())).collect()
+}
+
 /// The facts of one image: `map` is the chips path without its `.code.json` suffix.
 pub fn load(chips: &Path, pin: &str, map: &str) -> Result<Facts> {
     let code = show(chips, pin, &format!("{map}.code.json"))?.with_context(|| format!("chips at {pin} has no {map}.code.json"))?;
     let (routines, data) = parse_code_map(&code)?;
     let manifest = show(chips, pin, &format!("{map}.prom.json"))?;
-    Ok(Facts { routines, data, types: show(chips, pin, &format!("{map}.types.h"))?, manifest })
+    Ok(Facts { routines, data, types: show(chips, pin, &format!("{map}.types.h"))?.map(|t| own_types(&t)), manifest })
 }
 
 /// The same from the directory a `promkit build` wrote, which names its files after the image.
@@ -155,7 +162,7 @@ pub fn load_built(dir: &Path, map: &str) -> Result<Facts> {
     let text = std::fs::read_to_string(&code).with_context(|| format!("cannot read {}", code.display()))?;
     let (routines, data) = parse_code_map(&text)?;
     let types = match std::fs::read_to_string(dir.join(format!("{stem}.types.h"))) {
-        Ok(types) => Some(types),
+        Ok(types) => Some(own_types(&types)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
@@ -166,6 +173,12 @@ pub fn load_built(dir: &Path, map: &str) -> Result<Facts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_loses_the_types_ghidra_already_has() {
+        let header = "typedef unsigned int undefined4;\ntypedef unsigned long long undefined8;\ntypedef int t;\n";
+        assert_eq!(own_types(header), "typedef int t;\n");
+    }
 
     #[test]
     fn data_rows_become_symbol_rules_without_the_nested_ones() {
