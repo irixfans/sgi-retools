@@ -75,9 +75,9 @@ bsp_d = { 0 = "getBits", 1 = "probeBits", 2 = "ShiftStream", 3 = "getBitsR", 4 =
 34 = { name = "VNE", evidence = "order" }
 35 = { name = "VGE", evidence = "used" }
 36 = { name = "VCL", evidence = "order" }
-37 = { name = "VCH", evidence = "used" }
-38 = { name = "VCR", evidence = "order" }
-39 = { name = "VMRG", evidence = "order" }
+37 = { name = "VCR", evidence = "used" }
+38 = { name = "VMRG", evidence = "used" }
+39 = { name = "VCH", evidence = "order" }
 40 = { name = "VAND", evidence = "used" }
 41 = { name = "VNAND", evidence = "order" }
 42 = { name = "VOR", evidence = "order" }
@@ -88,7 +88,7 @@ bsp_d = { 0 = "getBits", 1 = "probeBits", 2 = "ShiftStream", 3 = "getBitsR", 4 =
 51 = { name = "VMULBN", evidence = "order" }
 52 = { name = "VMACB", evidence = "used" }
 53 = { name = "VMSUCB", evidence = "order" }
-# 37 may be VCH, VCR or VCL. Codes 46-49 and 54-63 are unplaced, as are VSUMB, VSACB, VRND and VRNDB.
+# 32-39 follow the specification's listing order; 36 and 39 rest on it alone. 46-49, 54-63, VSUMB, VSACB, VRND, VRNDB are unplaced.
 
 [tables.vector_control]
 0 = { name = "VCC", evidence = "used" }
@@ -137,9 +137,9 @@ low7 = [6, 0]
 # element of a move is a byte offset: halfword index is element/2.
 move_element = [10, 7]
 ctl = { bits = [15, 11], names = "vector_control" }
-# Vector load (op 0x32) and store (op 0x3a). offset is signed and scaled by the type.
+# Vector load (op 0x32) and store (op 0x3a). offset is unsigned and scaled by the type.
 type = { bits = [15, 11], names = "load_store" }
-offset = { bits = [6, 0], signed = true, scale = "type.scale" }
+offset = { bits = [6, 0], scale = "type.scale" }
 
 [[variant.msp.insn]]
 match = { word = 0 }

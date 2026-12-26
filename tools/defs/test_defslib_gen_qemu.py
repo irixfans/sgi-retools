@@ -113,17 +113,21 @@ class QemuTest(RepoTest):
         text = self.render()["gen/qemu/uart.h"]
         self.assertIn("#define TEST_UART0_STATUS_COUNT 4\n#define TEST_UART0_STATUS_STRIDE 1\n", text)
 
-    def test_unchecked_names_are_refused(self):
+    def test_unchecked_names_are_recorded_not_refused(self):
         self.enable()
         self.edit("defs/uart.toml", 'name_source = "ours"\n', "")
-        _files, errors = gen.render(loader.load_repo(self.root))
-        self.assertTrue(any("imported-unchecked" in e and "ctl.divisor" in e and "status" in e for e in errors), errors)
+        text = self.render()["gen/qemu/uart.h"]
+        self.assertIn("name source: imported-unchecked", text)
+        self.assertIn("REG32(TEST_UART0_CTL, 0x10)", text)
 
-    def test_one_unchecked_register_is_refused_by_name(self):
+    def test_offsets_are_relative_to_the_unit_bases(self):
         self.enable()
-        self.edit("defs/uart.toml", "[registers.status]\n", '[registers.status]\nname_source = "imported-unchecked"\n')
-        _files, errors = gen.render(loader.load_repo(self.root))
-        self.assertTrue(any("status, status.rx_ready" in e for e in errors), errors)
+        self.edit("defs/check.toml", 'name = "UART0"', 'name = "UART0"\nbases = { LOW = 0x10, HIGH = 0x700000000 }')
+        self.edit("defs/uart.toml", "offset = 0x14\n", "offset = 0x700000014\n")
+        text = self.render()["gen/qemu/uart.h"]
+        self.assertIn("#define TEST_UART0_HIGH_BASE 0x700000000ull\n", text)
+        self.assertIn("REG32(TEST_UART0_CTL, 0x0)", text)
+        self.assertRegex(text, r"relative to TEST_UART0_HIGH_BASE. \*/\n\nREG32\(TEST_UART0_STATUS, 0x14\)")
 
     def test_a_name_defined_twice_is_refused(self):
         self.enable()

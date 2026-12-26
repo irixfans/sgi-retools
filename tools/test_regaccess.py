@@ -81,7 +81,34 @@ class Rows(unittest.TestCase):
         self.assertEqual([(r.get('window'), r.get('offset'), r['registers']) for r in rows],
                          [('CRIME', '0x8', []), (None, None, ['hub.pi_cpu_num[1]']), (None, None, []), ('ge', '0x40', []),
                       (None, None, [])])
-        self.assertEqual((counts['memory'], counts['unplaced']), (4, 2))
+        self.assertEqual((counts['memory'], counts['unaddressed']), (4, 2))
+
+    def test_a_sent_number_outside_the_ranges_is_not_an_ioctl(self):
+        with tempfile.TemporaryDirectory() as root:
+            xref(root, [])
+            with open(os.path.join(root, 'sites.tsv'), 'a') as f:
+                for value, how in (('0x6d670002', 'sent'), ('0x5', 'sent'), ('0x123', 'handled')):
+                    f.write('0x100\t0x104\tioctl\t\t\t4\t%s\t\testablished\t%s\n' % (value, how))
+            cfg = {'ioctls': {'ranges': [['0x6d670000', '0x6d67ffff']]}}
+            rows, counts = regaccess.rows_of(root, 'gfx', 'ab' * 32, regaccess.Names(root, cfg))
+        self.assertEqual([(r['value'], r['how']) for r in rows], [('0x6d670002', 'sent'), ('0x123', 'handled')])
+        self.assertEqual(counts['ioctl sites'], 2)
+
+    @unittest.skipUnless(grade, 'no pyelftools here')
+    def test_a_token_counts_where_no_store_to_its_port_came_first(self):
+        cfg = {'tokens': {'sources': [{'type': 'stores', 'window': 'FIFO', 'lo': 0, 'hi': 8, 'kind': 'token',
+                                       'value_mask': '0xffff', 'first_store_only': True, 'partial_words': True}]}}
+        site = '0x100\t%s\tstore\t\t\t4\t%s\t\tinferred\tmapping FIFO+0x%x\t%s\t%d\n'
+        with tempfile.TemporaryDirectory() as root:
+            xref(root, [])
+            with open(os.path.join(root, 'sites.tsv'), 'w') as f:
+                f.write('function\tsite\tkind\taddress\tphysical\twidth\tvalue\tuses\tgrade\thow\tbits\tblock\n')
+                f.write('0x100\t0x100\tcfg\t\t\t\t3;0>1,0>2,\t\t\t\t\t\n')
+                f.write(site % ('0x104', '0x10001', 0, '', 0))
+                f.write(site % ('0x108', '0x2', 4, '', 1))                   # follows the first on every path
+                f.write(site % ('0x10c', '?', 4, '0x61:0xff9e', 2))          # so does this one
+            rows, _ = regaccess.rows_of(root, 'gfx', 'ab' * 32, regaccess.Names(root, cfg))
+        self.assertEqual([r['value'] for r in rows if r['access'] == 'token'], ['0x1'])
 
 
 class Rules(unittest.TestCase):
@@ -142,7 +169,7 @@ class Preparing(unittest.TestCase):
             f.write(data)
             f.flush()
             lines = regaccess.elf_seeds(data, None, f.name)
-        self.assertEqual(lines, [('hi16', '.text', '0', 'g', '4'), ('function', '.text', '0', 'f'), ('fill',)])
+        self.assertEqual(lines, [('hi16', '.text', '0', 'g', '4'), ('function', '.text', '0', 'f'), ('fill', '.text')])
 
     def test_a_pointer_passed_between_objects_is_seeded_and_walked_again(self):
         with tempfile.TemporaryDirectory() as root:
@@ -186,6 +213,20 @@ class Seeds(unittest.TestCase):
             with open(os.path.join(seeds, 'a.tsv')) as f, open(os.path.join(seeds, 'b.tsv')) as g:
                 self.assertEqual(f.read(), 'gp\t5\nliteral\t.sdata\nargument\tf\ta0\tHUB\t0\nreturn\tg\tIOC3\t0\npasses\n')
                 self.assertEqual(g.read(), 'return\tg\tIOC3\t0\npasses\n')
+
+    def test_ioctl_rules_are_passed_to_the_walk(self):
+        cfg = {'ioctls': {'send_functions': ['ioctl'],
+                          'constants': {'mask': '0xff00', 'value': '0x6400'},
+                          'dispatchers': [{'type': 'compare', 'functions': 'gfx_ioctl', 'range': ['0x100', '0x1ff']},
+                                          {'type': 'jump-table', 'function': 'x'}]}}
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, 'tools', 'config'))
+            with open(os.path.join(root, 'tools', 'config', 'inventory-config.json'), 'w') as f:
+                json.dump(cfg, f)
+            regaccess.write_seeds(root, 'unix', 'unix', 'a')
+            with open(os.path.join(root, regaccess.WORK, 'seeds', 'a.tsv')) as f:
+                self.assertEqual(f.read(), 'sender\tioctl\nnumber\t65280\t25600\n'
+                                 'dispatcher\tgfx_ioctl\t256\t511\npasses\n')
 
 
 @unittest.skipUnless(grade, 'no pyelftools here')

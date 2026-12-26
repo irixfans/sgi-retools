@@ -38,6 +38,7 @@ import java.util.TreeSet;
 
 public class ReXrefExport extends GhidraScript {
     private final Gson gson = new GsonBuilder().disableHtmlEscaping().create();
+    private static final Set<String> NOTES = Set.of("cursor", "pass", "ioctl", "word", "cfg");   // rows that are no device access
 
     private static String hex(long v) {
         return "0x" + Long.toHexString(v);
@@ -54,6 +55,7 @@ public class ReXrefExport extends GhidraScript {
         ReBlockEval.Seeds seeds = new ReBlockEval.Seeds();
         List<String[]> hi16 = new ArrayList<>(), functions = new ArrayList<>();
         boolean fill = false;
+        List<String> code = new ArrayList<>();
         if (getScriptArgs().length > 1)
             for (String line : Files.readAllLines(Paths.get(getScriptArgs()[1]))) {
                 String[] c = line.split("\t");
@@ -71,6 +73,7 @@ public class ReXrefExport extends GhidraScript {
                 }
                 if (c[0].equals("fill")) {
                     fill = true;
+                    code.addAll(Arrays.asList(c).subList(1, c.length));
                     continue;
                 }
                 if (c[0].equals("hi16") || c[0].equals("function")) {
@@ -81,6 +84,26 @@ public class ReXrefExport extends GhidraScript {
                     seeds.streams = true;
                     continue;
                 }
+                if (c[0].equals("words")) {
+                    seeds.words = true;
+                    continue;
+                }
+                if (c[0].equals("blocks")) {
+                    seeds.blocks = true;
+                    continue;
+                }
+                if (c[0].equals("sender")) {
+                    seeds.senders.add(c[1]);
+                    continue;
+                }
+                if (c[0].equals("number")) {
+                    seeds.numbers.add(new long[] {Long.decode(c[1]), Long.decode(c[2])});
+                    continue;
+                }
+                if (c[0].equals("dispatcher")) {
+                    seeds.dispatchers.add(Arrays.copyOfRange(c, 1, c.length));
+                    continue;
+                }
                 List<String[]> to = c[0].equals("argument") ? seeds.arguments : c[0].equals("return") ? seeds.returns
                     : c[0].equals("field") ? seeds.fields : c[0].equals("global") ? seeds.globals
                     : c[0].equals("chain") ? seeds.chains : c[0].equals("accessor") ? seeds.accessors : null;
@@ -89,7 +112,7 @@ public class ReXrefExport extends GhidraScript {
             }
         RePrepare.hi16(currentProgram, hi16, monitor);
         RePrepare.functions(currentProgram, functions, monitor);
-        if (fill) RePrepare.fill(currentProgram, monitor);
+        if (fill) RePrepare.fill(currentProgram, code, monitor);
         List<ReCallWalk.Call> calls = ReCallWalk.walk(currentProgram, monitor);
         ReAccessWalk.derive(currentProgram, seeds, monitor);
         List<ReAccessWalk.Access> accesses = new ArrayList<>();
@@ -107,7 +130,7 @@ public class ReXrefExport extends GhidraScript {
         Map<Long, Set<Long>> callers = new HashMap<>(), callees = new HashMap<>();
         Map<Long, String> hardware = new HashMap<>();
         for (ReAccessWalk.Access x : accesses)
-            if (!x.op.equals("cursor") && !x.op.equals("pass")) hardware.put(x.function.getOffset(), "access");
+            if (!NOTES.contains(x.op)) hardware.put(x.function.getOffset(), "access");
         for (ReCallWalk.Call c : calls) {
             if (c.target == null) continue;
             long from = c.function.getOffset(), to = c.target.getOffset();
@@ -140,7 +163,7 @@ public class ReXrefExport extends GhidraScript {
         try (PrintWriter out = new PrintWriter(Paths.get(dir, "xref-sites.jsonl").toFile(), "UTF-8")) {
             for (ReAccessWalk.Access x : accesses) {
                 Map<String, Object> row = new LinkedHashMap<>();
-                if (x.op.equals("cursor") || x.op.equals("pass")) {
+                if (NOTES.contains(x.op)) {
                     row.put("function", hex(x.function));
                     row.put("site", hex(x.site));
                     row.put("kind", x.op);
@@ -148,7 +171,7 @@ public class ReXrefExport extends GhidraScript {
                     row.put("width", x.width);
                     row.put("value", x.value);
                     row.put("grade", "inferred");
-                    row.put("how", x.addressing);   // cursor: position, end, displacement; pass: callee, window, offset
+                    row.put("how", x.addressing);   // cursor: position, end, displacement; pass: callee, window, offset; ioctl: role; word, cfg: none
                     out.println(gson.toJson(row));
                     sites++;
                     continue;
@@ -160,6 +183,8 @@ public class ReXrefExport extends GhidraScript {
                 row.put("physical", hex(x.physical));
                 row.put("width", x.width);
                 row.put("value", x.value);
+                if (!x.bits.isEmpty()) row.put("bits", x.bits);
+                if (x.at >= 0) row.put("block", x.at);
                 row.put("uses", x.uses);
                 row.put("grade", x.block ? "established" : "inferred");
                 row.put("how", x.window.isEmpty() ? x.addressing : "mapping " + x.window + "+0x" + Long.toHexString(x.address));

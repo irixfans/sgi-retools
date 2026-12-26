@@ -26,6 +26,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 public final class ReBlockEval {
@@ -40,6 +41,7 @@ public final class ReBlockEval {
         public boolean modified;       // some operation other than a copy or resize was applied to it
         public long[] choices;         // flow walk: the few constants paths disagree on; known is then false
         public String window;          // flow walk: value is an offset in this named window, not an address
+        public long ones, zeros;       // the bits of an unknown value that a shift, mask or or still fixes
 
         Val(boolean known, boolean partial, long value, long source, boolean indexed, Set<Long> loads) {
             this.known = known; this.partial = partial; this.value = value; this.source = source;
@@ -56,11 +58,15 @@ public final class ReBlockEval {
         default void call(Address site, Address direct, Val target) {}
         /** A BRANCH out of the function to the entry of another one. */
         default void tail(Address site, Address target) {}
+        /** A block ends by branching into another function: the registers, pointers included, go with it. */
+        default void jump(Function target) {}
         /** An operation that meets a loaded value with a constant: op is and, or, xor, shl, shr, sar, add, sub, mul, eq, ne,
          *  lt, le, gt, ge, ltu, leu, gtu or geu (value OP constant), loads the sites of the loads the value came from. */
         default void use(Address site, String op, long constant, Set<Long> loads) {}
         /** A constant a register or temporary was given or a read-only word held, for finding addresses of strings. */
         default void constant(Address site, long value) {}
+        /** A register was left holding a constant. */
+        default void written(Address site, long value) {}
         /** A RETURN, with the value register as it stands. */
         default void returned(Val value) {}
     }
@@ -81,6 +87,12 @@ public final class ReBlockEval {
         public final List<String[]> accessors = new ArrayList<>();
         /** Report the window pointers calls pass. */
         public boolean passes;
+        /** Report every constant stored outside the stack, and each function's block graph. */
+        public boolean words, blocks;
+        /** Ioctl numbers: the calls that send one in a1, the constants that are one, and the dispatchers that compare. */
+        public final Set<String> senders = new HashSet<>();
+        public final List<long[]> numbers = new ArrayList<>();       // mask, value
+        public final List<String[]> dispatchers = new ArrayList<>(); // functions regex, lo, hi
         /** Follow each untraced pointer a routine stores through, for command streams. */
         public boolean streams;
         /** Blocks flagged writable that hold the compiler's constants, such as a kernel's .sdata. */
@@ -92,6 +104,7 @@ public final class ReBlockEval {
     public static final String STACK = "$sp";
     /** A window named with $ is the walk's own: the stack, a step of a record chain or a stored-through pointer. */
     public static final String STREAM = "$pk:";
+    private static final int LATEST_STATES = 8;
 
     public static boolean internal(String window) {
         return window != null && window.startsWith("$");
@@ -178,6 +191,8 @@ public final class ReBlockEval {
         }
     }
 
+    public List<List<Integer>> successors = new ArrayList<>();   // of the last walkFlow's blocks
+
     /** Like walk, but values flow across the function's blocks: a join keeps what every path agrees on, or the
      *  few constants they give, and calls keep the registers the calling convention preserves. */
     public void walkFlow(Function f, Seeds seeds, Listener l) {
@@ -193,6 +208,16 @@ public final class ReBlockEval {
         if (code.isEmpty()) return;
         Map<Address, Integer> index = new HashMap<>();
         for (int i = 0; i < code.size(); i++) index.put(code.get(i).getAddress(), i);
+        // A branch may land on another branch's delay slot: that instruction runs alone, then what follows it.
+        int plain = code.size();
+        for (int i = 0; i < plain; i++)
+            for (Address a : code.get(i).getFlows()) {
+                Instruction slot = program.getListing().getInstructionAt(a);
+                if (code.get(i).getFlowType().isCall() || index.containsKey(a) || slot == null
+                    || !slot.isInDelaySlot() || !f.getBody().contains(a)) continue;
+                index.put(a, code.size());
+                code.add(slot);
+            }
         TreeSet<Integer> leaders = new TreeSet<>();
         leaders.add(0);
         for (int i = 0; i < code.size(); i++) {
@@ -200,6 +225,11 @@ public final class ReBlockEval {
             if (ft.isCall() || (!ft.isJump() && !ft.isTerminal())) continue;
             if (i + 1 < code.size()) leaders.add(i + 1);
             for (Address a : code.get(i).getFlows()) if (index.containsKey(a)) leaders.add(index.get(a));
+        }
+        for (int i = plain; i < code.size(); i++) {
+            Integer next = index.get(code.get(i).getMaxAddress().next());
+            leaders.add(i);
+            if (next != null) leaders.add(next);
         }
         List<Integer> starts = new ArrayList<>(leaders);
         int n = starts.size();
@@ -211,30 +241,61 @@ public final class ReBlockEval {
             Instruction last = code.get(end - 1);
             FlowType ft = last.getFlowType();
             List<Integer> out = new ArrayList<>();
+            if (starts.get(k) >= plain) {
+                Integer next = index.get(last.getMaxAddress().next());
+                if (next != null) out.add(blockAt.get(next));
+                succ.add(out);
+                continue;
+            }
             if (!ft.isCall())
                 for (Address a : last.getFlows()) if (index.containsKey(a)) out.add(blockAt.get(index.get(a)));
-            if (ft.hasFallthrough() && k + 1 < n) out.add(k + 1);
+            if (ft.hasFallthrough() && !alwaysTaken(last) && end < plain) out.add(k + 1);
             succ.add(out);
         }
+        successors = succ;
         List<Map<String, Slot>> in = new ArrayList<>(Collections.nCopies(n, (Map<String, Slot>) null));
         List<Map<String, Slot>> early = new ArrayList<>(in);
         in.set(0, entry(f));
         early.set(0, in.get(0));
+        // A block's state is the meet of what each block now leads in with, not of all it ever led in with.
+        List<Map<Integer, Map<String, Slot>>> edges = new ArrayList<>();
+        for (int k = 0; k < n; k++) edges.add(new TreeMap<>());
+        edges.get(0).put(-1, in.get(0));
+        int[] changes = new int[n];
         TreeSet<Integer> work = new TreeSet<>();
         work.add(0);
         Listener quiet = new Listener() {};
-        for (int rounds = 0; !work.isEmpty() && rounds < MAX_ROUNDS_PER_BLOCK * n; rounds++) {
-            int k = work.pollFirst();
-            run(f, code, starts, k, in.get(k), quiet);
-            for (int s : succ.get(k)) {
-                Map<String, Slot> old = in.get(s);
-                Map<String, Slot> from = notTaken != null && s == k + 1 ? notTaken : state;
-                Map<String, Slot> merged = old == null ? new HashMap<>(from) : meet(old, from);
-                if (old == null) early.set(s, merged);
-                if (old == null || !same(old, merged)) {
-                    in.set(s, merged);
-                    work.add(s);
+        boolean[] entered = new boolean[n];     // reached from the entry, which what follows leaves alone
+        for (boolean fromEntry = true; !work.isEmpty(); fromEntry = false) {
+            for (int rounds = 0; !work.isEmpty() && rounds < MAX_ROUNDS_PER_BLOCK * n; rounds++) {
+                int k = work.pollFirst();
+                run(f, code, starts, k, in.get(k), quiet);
+                for (int s : succ.get(k)) {
+                    if (entered[s]) continue;
+                    Map<String, Slot> old = in.get(s);
+                    Map<String, Slot> from = notTaken != null && s == k + 1 ? notTaken : state;
+                    edges.get(s).put(k, new HashMap<>(from));
+                    Map<String, Slot> merged = null;
+                    for (Map<String, Slot> e : edges.get(s).values()) merged = merged == null ? new HashMap<>(e) : meet(merged, e);
+                    // A block still changing only loses values from here on, so the walk ends.
+                    if (old != null && ++changes[s] > LATEST_STATES) merged = meet(old, merged);
+                    if (old == null) early.set(s, merged);
+                    if (old == null || !same(old, merged)) {
+                        in.set(s, merged);
+                        work.add(s);
+                    }
                 }
+            }
+            if (fromEntry) for (int k = 0; k < n; k++) entered[k] = in.get(k) != null;
+            // A block no path enters, such as a case behind an unresolved jump, starts from nothing and feeds
+            // what follows it. A cycle with no way in starts at its first block.
+            work = unentered(code, starts, succ, in, plain);
+            for (int k : work) {
+                state.clear();
+                seedGp(f);
+                in.set(k, new HashMap<>(state));
+                early.set(k, in.get(k));
+                edges.get(k).put(-1, in.get(k));
             }
         }
         // A loop's first iteration has offsets the converged state forgets.
@@ -261,8 +322,40 @@ public final class ReBlockEval {
                     }
                 });
         // A block no path reaches (an unresolved switch case) starts from nothing.
-        for (block = 0; block < n; block++) run(f, code, starts, block, in.get(block), l);
+        for (block = 0; block < n; block++)
+            if (starts.get(block) < plain || in.get(block) != null) {
+                run(f, code, starts, block, in.get(block), l);
+                Instruction last = code.get((block + 1 < n ? starts.get(block + 1) : code.size()) - 1);
+                if (!last.getFlowType().isJump()) continue;
+                for (Address a : last.getFlows()) {
+                    Function g = program.getFunctionManager().getFunctionAt(a);
+                    if (g != null && !g.equals(f) && !f.getBody().contains(a)) l.jump(g);
+                }
+            }
         this.seeds = null;
+    }
+
+    // MIPS `bgezl zero` is how a compiler writes a likely unconditional branch; Ghidra gives it a fall-through.
+    private static boolean alwaysTaken(Instruction in) {
+        String m = in.getMnemonicString().replace("_", "");
+        return (m.equals("bgez") || m.equals("bgezl")) && Arrays.toString(in.getOpObjects(0)).equals("[zero]");
+    }
+
+    // The blocks still without a state that no other such block leads to; in a cycle, the first one. A lone
+    // instruction that is no jump is padding, and would only take values away from the block after it.
+    private static TreeSet<Integer> unentered(List<Instruction> code, List<Integer> starts, List<List<Integer>> succ,
+            List<Map<String, Slot>> in, int plain) {
+        TreeSet<Integer> open = new TreeSet<>(), led = new TreeSet<>();
+        for (int k = 0; k < starts.size(); k++) {
+            int end = k + 1 < starts.size() ? starts.get(k + 1) : code.size();
+            if (in.get(k) == null && starts.get(k) < plain
+                && (end - starts.get(k) > 1 || code.get(starts.get(k)).getFlowType().isJump())) open.add(k);
+        }
+        for (int k : open) for (int s : succ.get(k)) if (s != k) led.add(s);
+        TreeSet<Integer> roots = new TreeSet<>(open);
+        roots.removeAll(led);
+        if (roots.isEmpty() && !open.isEmpty()) roots.add(open.first());
+        return roots;
     }
 
     private void run(Function f, List<Instruction> code, List<Integer> starts, int k, Map<String, Slot> from, Listener l) {
@@ -283,6 +376,7 @@ public final class ReBlockEval {
         state.clear();
         seed("sp", STACK, 0);
         seedGp(f);
+        seedT9(f);
         for (String[] a : seeds.arguments)
             if (f.getName().matches(a[0])) seed(a[1], a[2], Long.decode(a[3]));
         return new HashMap<>(state);
@@ -300,6 +394,14 @@ public final class ReBlockEval {
                 new Val(true, false, mask(value.longValue(), gp.getMinimumByteSize()), -1, false, NONE), false);
     }
 
+    // PIC code computes its gp from t9, which a MIPS caller leaves holding the callee's address.
+    private void seedT9(Function f) {
+        Register t9 = program.getRegister("t9");
+        if (t9 == null) return;
+        write(new Varnode(t9.getAddress(), t9.getMinimumByteSize()),
+            new Val(true, false, mask(f.getEntryPoint().getOffset(), t9.getMinimumByteSize()), -1, false, NONE), false);
+    }
+
     private void seed(String register, String window, long offset) {
         Register r = program.getRegister(register);
         if (r == null) return;
@@ -307,6 +409,18 @@ public final class ReBlockEval {
         Val val = new Val(false, false, offset, -1, false, NONE);
         val.window = window;
         write(v, val, false);
+    }
+
+    /** The registers holding a window pointer at this point of the walk, by name. */
+    public Map<String, Val> pointers() {
+        Map<String, Val> out = new TreeMap<>();
+        for (Slot s : state.values()) {
+            if (s.val.window == null || internal(s.val.window)) continue;
+            Register r = s.space.equals("register") ? program.getRegister(
+                program.getAddressFactory().getAddressSpace("register").getAddress(s.offset), s.size) : null;
+            if (r != null) out.put(r.getName(), s.val);
+        }
+        return out;
     }
 
     /** What is known of a register at this point of the walk. */
@@ -347,7 +461,8 @@ public final class ReBlockEval {
 
     private static boolean equal(Val a, Val b) {
         return a.known == b.known && a.partial == b.partial && a.value == b.value && a.source == b.source
-            && a.indexed == b.indexed && java.util.Objects.equals(a.window, b.window) && Arrays.equals(a.choices, b.choices);
+            && a.indexed == b.indexed && java.util.Objects.equals(a.window, b.window) && Arrays.equals(a.choices, b.choices)
+            && a.ones == b.ones && a.zeros == b.zeros;
     }
 
     private static boolean same(Map<String, Slot> a, Map<String, Slot> b) {
@@ -476,7 +591,10 @@ public final class ReBlockEval {
         Instruction at = memoryAt(in);
         if (at == null || Arrays.stream(at.getPcode()).noneMatch(x -> x.getOpcode() == PcodeOp.STORE)) return;
         Operand o = operand(at);
-        if (o == null || o.base.getName().equals("sp") || o.base.getName().equals("gp") || !untraced(register(o.base.getName()))) return;
+        if (o == null || o.base.getName().equals("sp") || o.base.getName().equals("gp")) return;
+        Val p = register(o.base.getName());
+        // An unknown buffer plus a small constant is still a fresh pointer; only a large constant is a table base.
+        if (!untraced(p) && !(p.partial && p.window == null && Long.compareUnsigned(p.value, ReAccessWalk.MIN_INDEXED) < 0)) return;
         seed(o.base.getName(), STREAM + Long.toHexString(at.getAddress().getOffset()), 0);
     }
 
@@ -532,6 +650,11 @@ public final class ReBlockEval {
                     s.val.source, s.val.indexed, s.val.loads);
             }
             part.modified = s.val.modified;
+            if (!part.known) {
+                long down = shift >= 64 ? 0 : shift;
+                part.ones = mask(s.val.ones >>> down, v.getSize());
+                part.zeros = mask(s.val.zeros >>> down, v.getSize());
+            }
             return part;
         }
         return UNKNOWN;
@@ -599,7 +722,31 @@ public final class ReBlockEval {
         int c = op.getOpcode();
         r.modified = (c == PcodeOp.COPY || c == PcodeOp.INT_ZEXT || c == PcodeOp.INT_SEXT || c == PcodeOp.SUBPIECE)
             ? a.modified : true;
+        if (!r.known && r.choices == null && r.window == null) knownBits(op, size, a, b, r);
         return r;
+    }
+
+    private static void knownBits(PcodeOp op, int size, Val a, Val b, Val r) {
+        int from = op.getInput(0).getSize();
+        long in = mask(-1L, from);
+        long o1 = (a.known ? a.value : a.ones) & in, z1 = (a.known ? ~a.value : a.zeros) & in, ones = 0, zeros = 0;
+        long o2 = b.known ? b.value : b.ones, z2 = b.known ? ~b.value : b.zeros;
+        switch (op.getOpcode()) {
+            case PcodeOp.COPY: case PcodeOp.INT_SEXT: ones = o1; zeros = z1; break;
+            case PcodeOp.INT_ZEXT: ones = o1; zeros = z1 | ~in; break;
+            case PcodeOp.SUBPIECE: if (op.getInput(1).getOffset() == 0) { ones = o1; zeros = z1; } break;
+            case PcodeOp.INT_AND: ones = o1 & o2; zeros = z1 | z2; break;
+            case PcodeOp.INT_OR: ones = o1 | o2; zeros = z1 & z2; break;
+            case PcodeOp.INT_LEFT:
+                if (b.known && b.value >= 0 && b.value < 64) { ones = o1 << b.value; zeros = (z1 << b.value) | ((1L << b.value) - 1); }
+                break;
+            case PcodeOp.INT_RIGHT:
+                if (b.known && b.value >= 0 && b.value < 64) { ones = o1 >>> b.value; zeros = (z1 >>> b.value) | ~(in >>> b.value); }
+                break;
+            default:
+        }
+        r.ones = mask(ones, size);
+        r.zeros = mask(zeros, size);
     }
 
     private Val foldOp(PcodeOp op, int size, Val a, Val b) {
@@ -763,8 +910,10 @@ public final class ReBlockEval {
         PcodeOp[] ops = in.getPcode(true);
         if (seeds != null && seeds.streams) openStream(in);
         for (PcodeOp op : ops) {
-            Address site = op.getSeqnum().getTarget();
             int opc = op.getOpcode();
+            // A branch's p-code carries its delay slot's memory access: report it where the instruction is.
+            Address site = in.getDelaySlotDepth() > 0 && (opc == PcodeOp.LOAD || opc == PcodeOp.STORE)
+                ? in.getAddress().add(in.getLength()) : op.getSeqnum().getTarget();
             Varnode out = op.getOutput();
             // Whatever follows a conditional branch inside one instruction runs only on one path: a predicated
             // IA-64 instruction, a MIPS branch-likely delay slot.
@@ -838,6 +987,7 @@ public final class ReBlockEval {
                 Slot saved = slot == null ? null : state.get(key(slot));
                 if (saved != null) v = saved.val;
                 if (v.known) l.constant(site, v.value);
+                if (v.known && !guarded && out.isRegister()) l.written(site, v.value);
                 write(out, v, guarded);
                 continue;
             }
@@ -850,6 +1000,7 @@ public final class ReBlockEval {
                 || opc == PcodeOp.INT_SEXT || opc == PcodeOp.SUBPIECE))) l.constant(site, r.value);
             if (out.isRegister() && r.window != null && r.window.startsWith(STREAM))
                 streamEnd.merge(r.window, signed(r.value, out.getSize()), Math::max);
+            if (r.known && !guarded && out.isRegister()) l.written(site, r.value);
             write(out, r, guarded);
         }
     }

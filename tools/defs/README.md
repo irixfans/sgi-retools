@@ -9,7 +9,7 @@ sources, check them, write the outputs and prove the outputs build.
 |---|---|
 | `defs-check [--build]` | loads the register maps, runs every check, confirms the generated tree is fresh and that no register is defined in two sibling repositories; `--build` also compiles and runs the outputs |
 | `defs-gen [--check] [--profile NAME]` | writes the generated tree and the register tables; `--check` writes nothing and fails on a stale tree; `--profile` limits either to one export profile |
-| `defs-import` | converts a repo's annotated headers (`*_DECODE.h`, census headers) to register-map sources |
+| `defs-import` | converts a repo's annotated headers (`*_DECODE.h`, census headers) or an hwr2perl register table to register-map sources |
 | `defs-names dups REPO...` | fails when two QEMU headers, in one repository or several, define the same name |
 | `defs-names unchecked [--count]` | lists every register, word, field and constant whose name is still `imported-unchecked`, for the identifier audit before a public release |
 | `defs-overlap REPO...` | report only, for several repositories at once: where units that describe the same hardware (same unit name, or three shared register names) differ in a register's rating, name, width, reset value or access, or in a field's bits, name or rating; `--check` exits 1 on any difference |
@@ -104,6 +104,8 @@ count = 1                           # array of registers; stride defaults to the
 space = "hq"                        # default: the unit's own default space
 grade = "established"
 from = "vendor register guide p.12" # only when it differs from the file's
+# cite = "OS 1.0 drv.o 0x1f0"       # where a shipped binary shows it; only the reference page prints it,
+#                                   # so it may name objects, releases and addresses the exports must not
 doc = "Prose for the reference page and the C comment."
 
 [registers.ctl.fields]
@@ -172,6 +174,9 @@ says otherwise, and it does not inherit the base's old header path or old names.
 [override]                          # top-level keys: unit, prefix, block, title, doc, from, public_from, c
 title = "UART, revision 2"
 [patch."registers.ctl.fields.divisor"]   # change properties of an item
+grade = "inferred"
+[add.registers.ctl.fields.loop]     # a table holding only `fields` adds them to a base register or word
+bits = [31, 31]
 grade = "inferred"
 [add.registers.irq_mask]            # add items (to change an existing one, patch it)
 offset = 0x18
@@ -446,8 +451,17 @@ the C header uses. A register in a register-indexed space has no byte offset: it
 `#define <P>_<REG>_INDEX <n>` in place of the `REG` line, and its `_STRIDE` counts indices. Its `FIELD` lines
 are unchanged, as `FIELD` expands to `R_<reg>_<field>_*` and does not need the `REG` anchor.
 
-The generator will not write a header for a unit while a name in it is still `imported-unchecked`; the error
-lists the names (`defs-names unchecked` lists them all). Give the unit or register a `name_source` first.
+RE repositories generate headers from every source they hold, and downstream projects (QEMU, iris and others)
+consume them. Name provenance is recorded in the header and never stops it being written.
+
+Register offsets become enumerators, so they must fit 31 bits. A unit with registers further out names base
+addresses; each register is emitted relative to the highest base at or below it, under a comment naming the
+base, and the base is its own `#define <P>_<NAME>_BASE`:
+
+```toml
+[gen.qemu.units.hub]
+bases = { MMR = 0x100000000 }   # optional: node offsets
+```
 
 The generator refuses a name defined twice in one header (`FIELD` expands to `R_<reg>_<field>_SHIFT`, so
 register `a` with field `b_c` collides with register `a_b` with field `c`). `defs-names dups REPO...` makes
@@ -522,6 +536,71 @@ so, and a bare numeric expression is never turned into an alias.
 What `defs-compare` does not see: C code in the old header that is not a macro (a
 table or inline function). The build step compiles the helpers that carry it, but
 nothing compares their contents with the old text.
+
+## hwr2perl tables
+
+SGI's support tools carry register tables written by a generator called hwr2perl, one
+Perl file per chip (`<chip>_mmrs.pm`). This turns one into a registers.toml without
+running any Perl:
+
+    defs-import --format hwr2perl chip_mmrs.pm --unit NAME --prefix PFX --macro-prefix MPFX \
+                --base ADDR --only REGEX --output devices/NAME/registers.toml
+
+`--prefix` is stripped from register names that start with it and `--macro-prefix` (default: the
+unit name in capitals) is the unit's prefix for generated macros. `--base` turns table
+addresses into offsets and `--only` picks one block out of a chip. Every register cites
+the file, as its path from `--root` (default: the current directory), and its sha256. Raise `[checks] address_bits` and `max_reg_offset` if offsets
+are large.
+
+The table's register NOTE and field DESCRIPTION text belongs to SGI and must not be carried
+into our repositories, so no `doc` is written. Do not copy it over by hand.
+
+What the data does and does not say:
+
+- Mode: the column's meaning is not defined by the tool that reads the tables, and the
+  tables seen so far hold 0x00 in every field. Every register gets `access = "unknown"`;
+  a mode other than 0x00 is copied into `notes`.
+- F: read as "this field's reset value is stated". Inferred: no field with 0 has a
+  nonzero reset. A register with no stated and no nonzero reset gets no `reset`; bits
+  with 0 in a register that has one are listed in `notes`.
+- A table with no nonzero reset anywhere has an unpopulated reset column, F flags or not:
+  no resets are written or compared, and one line says so.
+- Width is not in the table. It is the widest aligned access that holds the fields and
+  stops short of the next register.
+- Reserved fields become the `rsvd` mask.
+- Impossible fields are left out, as is a field whose position or length disagrees with its
+  mask and that overlaps one where they agree. Other overlapping fields are all kept, and
+  defs-check reports them until the wrong one is removed. All are listed in `notes` and
+  warned about. Two registers at one address are both kept and warned about; defs-check will report
+  the overlap until one is removed or moved to its own space.
+
+For a chip revision, write a [revision overlay](#revision-overlays) instead of a whole unit:
+
+    defs-import --format hwr2perl chip_mmrs.pm --overlay devices/NAME/registers.toml \
+                --base ADDR --only REGEX --output devices/NAME/registers.REV.toml
+
+`--prefix` defaults to the base's, and the macro prefix always comes from the base. Registers are
+matched by name, then by address. New ones are
+added whole; matched ones get only what the table states differently: new or moved fields, reset
+bits, offset, width. The base keeps its names, prose and access. A base field whose bits the
+table gives to another field is removed; other fields and registers the table lacks are kept.
+Each such choice is warned about, and a difference in one element of a register array is left
+for a person.
+
+To check maps a repo already has:
+
+    defs-compare --format hwr2perl chip_mmrs.pm --prefix PFX --only REGEX \
+                 --registers devices/a/registers.toml@ADDR --registers devices/b/registers.toml@ADDR
+
+`@ADDR` is added to that file's offsets, and a
+`registers.<rev>.toml` overlay is applied to the `registers.toml` beside it. Registers are matched by name, with or without
+the prefix, then by address. The report lists registers missing on either side and
+differences in address, field bits and reset value, comparing only reset bits the table
+states. Exit status is 1 when something differs.
+
+Both the overlay and the compare match a repo array (`count`, `stride`) element by element on
+address alone, since tables often number from 1. An element's name counts as agreeing when it is
+the array's name plus a number.
 
 ## Adopting it in CI
 
@@ -625,7 +704,9 @@ already has one. odsy's `BUZZ_DECODE.h` is the example.
    `stdint.h`, mixed-case calls, a vendor release cite, an `IPnn` board token,
    an RE tool name, N32 or kernel virtual addresses, a binary offset (`+0x...`,
    `at 0x...`), a record offset and a source-line cite. A repo adds its own
-   rules under `[[banned.extra]]`.
+   rules under `[[banned.extra]]`. In `defs-check`, a number that
+   `registers.toml` declares as a register offset is not taken for an address in the
+   generated files.
 2. Consistency. Field overlap and ranges, macros against FIELD lines, enum
    values against macros, TESTVEC decodes, register overlap (within one address space) across all REG
    headers, and the REG-offsets-only-in-REG-lines rule (with `[checks]`

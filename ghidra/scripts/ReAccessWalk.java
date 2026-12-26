@@ -19,7 +19,10 @@
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSpace;
 import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.Program;
+import ghidra.program.model.mem.MemoryAccessException;
+import ghidra.program.model.symbol.SourceType;
 import ghidra.util.task.TaskMonitor;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -46,6 +49,8 @@ public final class ReAccessWalk {
         public final List<String> uses; // empty on a plain store
         public String window = "";      // flow walk, addressing mapping: the named window address is an offset in
         public boolean block = true;    // the block walk finds the same record; false needs the flow walk
+        public String bits = "";        // a stored value's known ones:zeros when it is not constant
+        public int at = -1;             // a store's basic block, when the block graph is reported
 
         Access(Address site, Address function, long address, long physical, int width, String op,
                String addressing, Address base, Address loadSite, String value, List<String> uses) {
@@ -57,7 +62,7 @@ public final class ReAccessWalk {
 
     public static final int MAX_USES = 8;
     /** An unknown index added to a smaller constant than this is a structure offset, not a table base. */
-    private static final long MIN_INDEXED = 0x10000;
+    static final long MIN_INDEXED = 0x10000;
 
     private ReAccessWalk() {}
 
@@ -85,6 +90,9 @@ public final class ReAccessWalk {
         Set<String> block = new HashSet<>();
         for (Access x : walk(program, f)) block.add(x.site + " " + x.address + " " + x.width + " " + x.value);
         List<Access> out = walk(program, f, seeds, unplaced);
+        // A delay slot that is also a branch target is walked twice, often to the same record.
+        Set<String> seen = new HashSet<>();
+        out.removeIf(x -> !seen.add(x.site + " " + x.address + " " + x.window + " " + x.width + " " + x.op + " " + x.addressing + " " + x.value));
         for (Access x : out)
             x.block = x.window.isEmpty() && block.contains(x.site + " " + x.address + " " + x.width + " " + x.value);
         return out;
@@ -93,7 +101,8 @@ public final class ReAccessWalk {
     private static final int DERIVE_ROUNDS = 4;
 
     /** Adds to seeds the window pointers that functions pass and return: an argument register every direct call
-     *  site of a callee fills with the same window and offset, and a v0 every return of a function agrees on. */
+     *  site of a callee fills with the same window and offset (or any register, at a branch into it), and a v0
+     *  every return of a function agrees on. */
     public static void derive(Program program, ReBlockEval.Seeds seeds, TaskMonitor monitor) throws Exception {
         if (seeds.arguments.isEmpty() && seeds.returns.isEmpty() && seeds.fields.isEmpty() && seeds.globals.isEmpty()
             && seeds.chains.isEmpty()) return;
@@ -118,6 +127,12 @@ public final class ReAccessWalk {
                         if (g == null) return;
                         for (int i = 0; i < 8; i++)
                             calls.computeIfAbsent(g.getName() + " a" + i, k -> new ArrayList<>()).add(pointer(eval.register("a" + i)));
+                    }
+
+                    @Override
+                    public void jump(Function g) {
+                        eval.pointers().forEach((r, v) ->
+                            calls.computeIfAbsent(g.getName() + " " + r, k -> new ArrayList<>()).add(pointer(v)));
                     }
 
                     @Override
@@ -191,6 +206,13 @@ public final class ReAccessWalk {
                 return places;
             }
 
+            private Access marked(Access x, ReBlockEval.Val v, int block) {
+                if (flow && !v.known && v.choices == null && (v.ones | v.zeros) != 0)
+                    x.bits = "0x" + Long.toHexString(v.ones) + ":0x" + Long.toHexString(v.zeros);
+                if (flow && seeds.blocks) x.at = block;
+                return x;
+            }
+
             private Access record(Address site, ReBlockEval.Val a, String[] place, int size, String op, Address loadSite,
                                   String value, List<String> uses) {
                 long at = Long.parseLong(place[0]);
@@ -233,10 +255,26 @@ public final class ReAccessWalk {
                 }
             }
 
+            private void ioctl(Address site, String role, long number) {
+                out.add(new Access(site, f.getEntryPoint(), 0, 0, 0, "ioctl", role, null, null,
+                    "0x" + Long.toHexString(number), new ArrayList<>()));
+            }
+
+            @Override
+            public void written(Address site, long value) {
+                if (!flow) return;
+                for (long[] n : seeds.numbers)
+                    if ((value & n[0]) == n[1]) ioctl(site, "constant", value & 0xffffffffL);
+            }
+
             // A configured accessor routine reads or writes the register its argument names.
             @Override
             public void call(Address site, Address direct, ReBlockEval.Val target) {
                 if (!flow || eval.callee() == null) return;
+                if (seeds.senders.contains(eval.callee())) {
+                    ReBlockEval.Val number = eval.register("a1");
+                    if (number.known) ioctl(site, "sent", number.value & 0xffffffffL);
+                }
                 if (seeds.passes && direct != null)
                     for (int i = 0; i < 8; i++) {
                         ReBlockEval.Val v = eval.register("a" + i);
@@ -254,7 +292,9 @@ public final class ReAccessWalk {
                     for (String[] place : placesAt(eval.firstArgument(site.getOffset(), Integer.parseInt(rule[1])), at)) {
                         // a register holds a kernel address sign-extended; a load's address does not
                         if (narrow && !place[1].startsWith("mapping")) place[0] = Long.toString(Long.parseLong(place[0]) & 0xffffffffL);
-                        out.add(record(site, at, place, Integer.parseInt(rule[4]), op, null, stored, new ArrayList<>()));
+                        Access x = record(site, at, place, Integer.parseInt(rule[4]), op, null, stored, new ArrayList<>());
+                        if (seeds.blocks && op.equals("store")) x.at = eval.block();
+                        out.add(x);
                     }
                 }
             }
@@ -274,6 +314,8 @@ public final class ReAccessWalk {
                     out.add(new Access(site, f.getEntryPoint(), key, 0, size, "cursor",
                         a.value + " " + eval.streamEnd(a.window) + " " + eval.displacement(site), null, null, v.known ? value(v) : "", new ArrayList<>()));
                 }
+                if (flow && seeds.words && (v.known || v.choices != null) && !ReBlockEval.STACK.equals(a.window))
+                    out.add(new Access(site, f.getEntryPoint(), 0, 0, size, "word", "", null, null, value(v), new ArrayList<>()));
                 List<String[]> places = placesAt(eval.firstAddress(site.getOffset()), a);
                 if (places.isEmpty()) count(a);
                 for (String[] place : places) {
@@ -292,14 +334,62 @@ public final class ReAccessWalk {
                         loads.get(pair.site.getOffset()).remove(pair);
                         Access m = record(site, a, place, size, "rmw", pair.site, value(v), pair.uses);
                         byLoad.get(pair.site.getOffset()).replaceAll(x -> x.address == at ? m : x);
-                        out.add(m);
+                        out.add(marked(m, v, block));
                         continue;
                     }
-                    out.add(record(site, a, place, size, "store", null, value(v), new ArrayList<>()));
+                    out.add(marked(record(site, a, place, size, "store", null, value(v), new ArrayList<>()), v, block));
                 }
             }
         };
         if (flow) eval.walkFlow(f, seeds, listener); else eval.walk(f, listener);
+        if (flow) out.addAll(compares(program, f, seeds));
+        if (flow && seeds.blocks && out.stream().anyMatch(x -> x.at >= 0)) {
+            StringBuilder edges = new StringBuilder().append(eval.successors.size()).append(';');
+            for (int a = 0; a < eval.successors.size(); a++)
+                for (int b : eval.successors.get(a)) edges.append(a).append('>').append(b).append(',');
+            out.add(new Access(f.getEntryPoint(), f.getEntryPoint(), 0, 0, 0, "cfg", "", null, null,
+                edges.toString(), new ArrayList<>()));
+        }
+        // A store's block can be walked before the block that steps its pointer, so the step is read at the end.
+        out.replaceAll(x -> {
+            if (!x.op.equals("cursor")) return x;
+            String[] at = x.addressing.split(" ");
+            at[1] = Long.toString(eval.streamEnd(ReBlockEval.STREAM + Long.toHexString(x.address)));
+            return new Access(x.site, x.function, x.address, 0, x.width, x.op, String.join(" ", at), null, null, x.value, x.uses);
+        });
+        return out;
+    }
+
+    // A dispatcher names its ioctls as `li r,N` (handled) and `slti r,s,N` (a range's end). The words are decoded
+    // here, so that Ghidra's aliases for them do not matter.
+    private static List<Access> compares(Program program, Function f, ReBlockEval.Seeds seeds) {
+        List<Access> out = new ArrayList<>();
+        for (String[] d : seeds.dispatchers) {
+            if (!Pattern.compile(d[0]).matcher(f.getName()).find()) continue;
+            long lo = Long.decode(d[1]), hi = Long.decode(d[2]);
+            // A switch Ghidra cannot follow leaves its cases outside the body: read on to the next named function.
+            Address end = null;
+            for (Function g : program.getFunctionManager().getFunctions(f.getEntryPoint().next(), true))
+                if (g.getSymbol().getSource() != SourceType.DEFAULT) {
+                    end = g.getEntryPoint();
+                    break;
+                }
+            for (Instruction in : program.getListing().getInstructions(f.getEntryPoint(), true)) {
+                if (end == null ? !f.getBody().contains(in.getAddress()) : in.getAddress().compareTo(end) >= 0) break;
+                int w;
+                try {
+                    w = program.getMemory().getInt(in.getAddress(), in.getProgram().getLanguage().isBigEndian());
+                } catch (MemoryAccessException e) {
+                    continue;
+                }
+                int op = w >>> 26, rs = (w >>> 21) & 31;
+                String role = (op == 9 || op == 25 || op == 13) && rs == 0 ? "handled" : op == 10 || op == 11 ? "boundary" : null;
+                long v = w & 0xffff;
+                if (role != null && v >= lo && v <= hi)
+                    out.add(new Access(in.getAddress(), f.getEntryPoint(), 0, 0, 0, "ioctl", role, null, null,
+                        "0x" + Long.toHexString(v), new ArrayList<>()));
+            }
+        }
         return out;
     }
 

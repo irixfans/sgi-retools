@@ -30,8 +30,9 @@ One JSON object per access, after a meta row with the counts:
 A constant address counts as a device access when it is in a config window, a register region of the address map,
 or an uncached segment (KSEG1, XKPHYS uncached) outside the map's RAM, flash and ROM regions for the binary's
 platform. An indexed address counts only when uncached or in a config rule marked `computed`.
-Others are memory and are only counted. `unplaced` in the meta row
-counts loads and stores whose address the walk could not tell at all; stack accesses are not in it.
+Others are memory and are only counted. `unaddressed` in the meta row
+counts loads and stores through any pointer whose address the walk could not tell at all, memory included; stack
+accesses are not in it. It is not the inventory replay's count of window accesses at an unknown offset.
 """
 import argparse
 import collections
@@ -43,6 +44,7 @@ import json
 import os
 import re
 import sys
+import types
 import tomllib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -85,6 +87,11 @@ class Names:
         self.packets = cfg.get('packets', [])
         self.sizes = {w['name']: num(w['size']) for w in cfg.get('windows', []) if 'size' in w}
         self.cfg = cfg
+        self.sent = [(num(a), num(b)) for a, b in cfg.get('ioctls', {}).get('ranges', [])]
+        tokens = cfg.get('tokens', {})
+        self.sinks = [s for s in tokens.get('sources', []) if s.get('type') == 'stores']
+        self.families = tokens.get('families', [])
+        self.stored = []   # the stores into windows that hold command tokens
         for w in cfg.get('windows', []):
             if 'physical' in w and not w.get('memory'):
                 lo = num(w['physical'])
@@ -187,7 +194,9 @@ class Names:
             if d['window'] != window:
                 continue
             if d['type'] == 'stride' and num(d['lo']) <= offset < num(d['hi']):
-                return [(row, d['to_window'], (offset - num(d['lo'])) // num(d['stride']))]
+                index, part = divmod(offset - num(d['lo']), num(d['stride']))
+                note = d.get('label', 'stride window') + (' +%d' % part if part else '')
+                return [(dict(row, decoder=note), d['to_window'], index)]
             if d['type'] == 'port-field' and offset == num(d['offset']) and row['access'] == 'w':
                 import inventory as inv
                 out, f = [(row, window, offset)], d['field']
@@ -203,9 +212,14 @@ class Names:
 
     def place(self, row, window, offset):
         """The row once per register it reaches, with window, offset and registers filled."""
-        offset = self.unalias(window, offset)
-        if window in self.sizes and not 0 <= offset < self.sizes[window]:
+        folded = self.unalias(window, offset)
+        if window in self.sizes and not 0 <= folded < self.sizes[window]:
             return []
+        if folded != offset:
+            row = dict(row, alias=True)
+        offset = folded
+        if row['access'] in ('w', 'rw') and any(s.get('window') == window for s in self.sinks):
+            self.stored.append((window, offset, row))
         out = []
         for r, win, off in self.decode(row, window, offset):
             win, off = self.row_key(win, off)
@@ -234,6 +248,53 @@ class Names:
         if not device and any(lo <= physical_of(address) < hi for lo, hi, plat in self.ram if plat == platform):
             return []
         return [row] if device or uncached else []
+
+    def token_rows(self, label, path, sha, functions, words, graphs):
+        """The command tokens one binary stores, judged by the inventory's own sink rules."""
+        import inventory as inv
+        sinks = [s for s in self.sinks if matches(s.get('binaries'), (label, path))]
+        if not sinks:
+            return []
+
+        class Sink(inv.Unit):
+            def __init__(self, names):
+                self.m = types.SimpleNamespace(sinks=sinks, family=lambda w: next(
+                    (f for f in names.families if all(inv.cond_ok(c, w) for c in f['when'])), None))
+                self.img, self.fname, self.mode, self.recording = {'label': label}, '', 'record', True
+                self.touch = set()
+
+            def applies(self, rule, img):
+                return True
+
+        unit, stored, out = Sink(self), collections.defaultdict(list), []
+        for window, offset, row in self.stored:
+            stored[row['function']].append((window, offset, row))
+        for function in sorted(set(stored) | set(words), key=lambda f: int(f, 16)):
+            unit.tokens, unit.first_stores = {}, collections.defaultdict(list)
+            for window, offset, row in sorted(stored[function], key=lambda x: int(x[2]['site'], 16)):
+                unit.cur_block = int(row.get('block') or 0)
+                values = constants(row['value'])
+                # where only a path's first store counts, a value paths disagree on must not hide a later token
+                if len(values) > 1 and any(x.get('first_store_only') and x.get('window') == window for x in sinks):
+                    values = []
+                for value in values:
+                    unit.sink(window, offset, ('c', value), row['width'], None)
+                ones, zeros = (int(x, 16) for x in (row.get('bits') or '0:0').split(':'))
+                if ones:    # a word with no known one bit is data, not a command
+                    unit.sink(window, offset, ('k', ones, zeros), row['width'], None)
+            for s in words.get(function, []):
+                for sink in (x for x in sinks if x.get('any_store')):
+                    for value in constants(s['value']):
+                        unit.token(value, int(s['width']), sink, None)
+            if unit.first_stores:
+                unit.first_stores_flush(*graphs[function])
+            for (kind, register, value), e in sorted(unit.tokens.items(), key=lambda x: (x[0][0], x[0][1] or 0, x[0][2])):
+                out.append({'binary': label, 'sha256': sha[:16], 'function': function,
+                            'name': functions.get(function, {}).get('name', ''), 'site': function, 'access': 'token',
+                            'how': kind, 'offset': '' if register is None else hex(register), 'value': hex(value),
+                            'sites': e['sites'], 'decoder': ','.join(sorted(e['src'])),
+                            'known_only': e['known_only'], 'address': ''})
+        return out
 
     def packet_rows(self, cursors, label, sha, functions, ids):
         """Register rows from the command-packet headers of the walk's stored-through pointers, judged by the
@@ -284,6 +345,10 @@ class Names:
         return out
 
 
+def constants(value):
+    return [int(v, 16) for v in value.split('|') if v.startswith('0x')]
+
+
 def platform_of(label):
     for part in label.replace('.', '/').split('/'):
         if part[:2].lower() == 'ip' and part[2:4].isdigit():
@@ -300,12 +365,28 @@ def rows_of(directory, label, sha, names, path=None, callers=None):
     """(device access rows, counts) of one binary's xref tables."""
     counts = collections.Counter()
     functions = {f['entry']: f for f in tsv(os.path.join(directory, 'functions.tsv'))}
-    counts['unplaced'] = sum(int(f['unplaced']) for f in functions.values())
+    counts['unaddressed'] = sum(int(f['unplaced']) for f in functions.values())
     out, cursors, ids = [], [], (label, path or label)
+    words, graphs, names.stored = collections.defaultdict(list), {}, []
     for s in tsv(os.path.join(directory, 'sites.tsv')):
+        if s['kind'] == 'word':
+            words[s['function']].append(s)
+            continue
+        if s['kind'] == 'cfg':
+            blocks, edges = s['value'].split(';')
+            graphs[s['function']] = (int(blocks), [tuple(map(int, e.split('>'))) for e in edges.split(',') if e])
+            continue
         if s['kind'] in ('call', 'cursor', 'pass'):
             if s['kind'] == 'cursor':
                 cursors.append(s)
+            continue
+        if s['kind'] == 'ioctl':
+            number = int(s['value'], 16)
+            if s['how'] != 'sent' or any(lo <= number <= hi for lo, hi in names.sent):
+                out.append({'binary': label, 'sha256': sha[:16], 'function': s['function'],
+                            'name': functions.get(s['function'], {}).get('name', ''), 'site': s['site'],
+                            'access': 'ioctl', 'how': s['how'], 'value': s['value'], 'address': ''})
+                counts['ioctl sites'] += 1
             continue
         row = {'binary': label, 'sha256': sha[:16], 'function': s['function'],
                'name': functions.get(s['function'], {}).get('name', ''), 'site': s['site'],
@@ -316,11 +397,18 @@ def rows_of(directory, label, sha, names, path=None, callers=None):
             passed = callers.get((label, row['name'], row['how'].split()[1].rsplit('+', 1)[0]))
             if passed:
                 row['callers'] = sorted(passed)
+        row.update((k, s[k]) for k in ('bits', 'block') if s.get(k))
         found = names.classify(row, platform_of(label), ids)
         out += found
         counts['device' if found else 'memory'] += 1
         if found:
             counts['how ' + found[0]['how']] += 1
+    tokens = names.token_rows(label, ids[1], sha, functions, words, graphs)
+    out += tokens
+    counts['token rows'] += len(tokens)
+    for row in out:
+        row.pop('block', None)
+        row.pop('bits', None)
     if cursors:
         found = names.packet_rows(cursors, label, sha, functions, ids)
         out += found
@@ -405,7 +493,8 @@ def elf_seeds(data, img, path):
             continue
         out.append(('function', section, str(address - sec['sh_addr']), name) if relocatable else
                    ('function', '-', str(address), name))
-    out.append(('fill',))
+    # a linked kernel's one RWE segment makes Ghidra take its data for code, so name the code sections
+    out.append(('fill',) + tuple(sec.name for sec in elf.iter_sections() if sec['sh_flags'] & 4))
     return out
 
 
@@ -478,6 +567,19 @@ def write_seeds(root, label, path, sha, gp=None, extra=()):
     for a in filter(applies, cfg.get('accessors', [])):
         lines.append(('accessor', a['function'], str(int(a['address_reg']) - 4),
                       str(int(a['value_reg']) - 4) if 'value_reg' in a else '-', a['access'], str(a.get('width', 4))))
+    ioctls = cfg.get('ioctls', {})
+    lines.extend(('sender', f) for f in ioctls.get('send_functions', []))
+    number = ioctls.get('constants')
+    if number and applies(number):
+        lines.append(('number', str(num(number['mask'])), str(num(number['value']))))
+    for d in ioctls.get('dispatchers', []):
+        if d['type'] == 'compare' and applies(d):
+            lines.append(('dispatcher', d['functions'], str(num(d['range'][0])), str(num(d['range'][1]))))
+    stores = [s for s in cfg.get('tokens', {}).get('sources', []) if s.get('type') == 'stores' and applies(s)]
+    if any(s.get('any_store') for s in stores):
+        lines.append(('words',))
+    if any(s.get('first_store_only') for s in stores):
+        lines.append(('blocks',))
     if any(map(applies, cfg.get('packets', []))):
         lines.append(('streams',))
     lines.append(('passes',))
@@ -574,8 +676,8 @@ def merge(a, root):
             f.write(text)
     else:
         sys.stdout.write(text)
-    print('regaccess: %d binaries, %d failed, %d device accesses, %d to memory, %d unplaced'
-          % (meta['binaries'], len(failed), counts['device'], counts['memory'], counts['unplaced']), file=sys.stderr)
+    print('regaccess: %d binaries, %d failed, %d device accesses, %d to memory, %d unaddressed'
+          % (meta['binaries'], len(failed), counts['device'], counts['memory'], counts['unaddressed']), file=sys.stderr)
     return 1 if failed else 0
 
 

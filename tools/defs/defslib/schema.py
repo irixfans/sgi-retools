@@ -142,10 +142,10 @@ TEXT = Str()
 SOURCE = Str(minlen=1)
 NAME_SOURCE = Choice(*NAME_SOURCES)
 
-ENUM_VALUE = Obj({"value": UINT, "grade": GRADE, "from": SOURCE, "doc": TEXT}, required=("value", "grade"))
+ENUM_VALUE = Obj({"value": UINT, "grade": GRADE, "from": SOURCE, "cite": SOURCE, "doc": TEXT}, required=("value", "grade"))
 ENUM_VALUES = Map(RE_LABEL.pattern, ENUM_VALUE, "enum label")
 FIELD = Obj({
-    "bits": Arr(UINT, 2, 2), "grade": GRADE, "from": SOURCE, "doc": TEXT, "notes": TEXT,
+    "bits": Arr(UINT, 2, 2), "grade": GRADE, "from": SOURCE, "cite": SOURCE, "doc": TEXT, "notes": TEXT,
     "enum": Str(RE_LABEL.pattern), "enums": ENUM_VALUES,
 }, required=("bits", "grade"))
 FIELDS = Map(RE_REG.pattern, FIELD, "field name")
@@ -159,15 +159,15 @@ REGISTER = Obj({
     "count": Int(1), "stride": Int(1), "space": Str(RE_REG.pattern),
     "reset": Any(UINT, Choice("unknown")), "reset_grade": GRADE, "reset_from": SOURCE, "read_effect": Choice(*READ_EFFECTS),
     "ro": UINT, "w1c": UINT, "cor": UINT, "rsvd": UINT,
-    "grade": GRADE, "from": SOURCE, "doc": TEXT, "notes": TEXT, "fields": FIELDS, "tests": TESTS,
+    "grade": GRADE, "from": SOURCE, "cite": SOURCE, "doc": TEXT, "notes": TEXT, "fields": FIELDS, "tests": TESTS,
     "name_source": NAME_SOURCE, "name_cite": SOURCE,
 }, required=("offset", "access", "width", "grade"))
 WORD = Obj({
-    "width": Int(0, (8, 16, 32, 64)), "grade": GRADE, "from": SOURCE, "doc": TEXT, "notes": TEXT,
+    "width": Int(0, (8, 16, 32, 64)), "grade": GRADE, "from": SOURCE, "cite": SOURCE, "doc": TEXT, "notes": TEXT,
     "type_name": TEXT, "fields": FIELDS, "tests": TESTS, "name_source": NAME_SOURCE, "name_cite": SOURCE,
 }, required=("width", "grade"))
 CONSTANT = Obj({
-    "value": UINT, "grade": GRADE, "from": SOURCE, "doc": TEXT, "count": Int(2), "stride": Int(1),
+    "value": UINT, "grade": GRADE, "from": SOURCE, "cite": SOURCE, "doc": TEXT, "count": Int(2), "stride": Int(1),
     "macro": Str(r"^[A-Za-z_][A-Za-z0-9_]*$"),
 }, required=("value", "grade"))
 C_OPTIONS = Obj({
@@ -189,9 +189,19 @@ UNIT = Obj({
     "constants": Map(RE_CONST.pattern, CONSTANT, "constant name"),
 }, required=("unit", "prefix"))
 
+class Addition(Rule):
+    """An `add` entry: a whole item, or only `fields` to put into one the base has."""
+
+    def __init__(self, whole):
+        self.whole, self.fields = whole, Obj({"fields": FIELDS})
+
+    def check(self, v, path, errs):
+        (self.fields if isinstance(v, dict) and set(v) == {"fields"} else self.whole).check(v, path, errs)
+
+
 # A revision overlay: defs/<unit>.<rev>.toml. `import` defaults to <unit>.
 PATCH_PROPS = Obj({
-    "grade": GRADE, "from": SOURCE, "doc": TEXT, "notes": TEXT, "title": TEXT,
+    "grade": GRADE, "from": SOURCE, "cite": SOURCE, "doc": TEXT, "notes": TEXT, "title": TEXT,
     "offset": UINT, "access": Choice(*ACCESS), "width": Int(0, (8, 16, 32, 64)), "count": Int(1),
     "stride": Int(1), "space": Str(RE_REG.pattern), "reset": Any(UINT, Choice("unknown")),
     "reset_grade": GRADE, "reset_from": SOURCE, "read_effect": Choice(*READ_EFFECTS), "ro": UINT, "w1c": UINT, "cor": UINT, "rsvd": UINT, "bits": Arr(UINT, 2, 2), "value": UINT, "enum": Str(RE_LABEL.pattern), "type_name": TEXT,
@@ -204,8 +214,9 @@ OVERLAY = Obj({
     }),
     "patch": Map(r"^(registers|words|constants|enums)\.[\w]+(\.fields\.[\w]+)?(\.values\.[\w]+)?$", PATCH_PROPS, "patch path"),
     "add": Obj({
-        "spaces": UNIT.props["spaces"], "enums": UNIT.props["enums"], "registers": UNIT.props["registers"],
-        "words": UNIT.props["words"], "constants": UNIT.props["constants"],
+        "spaces": UNIT.props["spaces"], "enums": UNIT.props["enums"], "constants": UNIT.props["constants"],
+        "registers": Map(RE_REG.pattern, Addition(REGISTER), "register name"),
+        "words": Map(RE_WORD.pattern, Addition(WORD), "word name"),
     }),
     "remove": Arr(Str(minlen=1)),
 })
@@ -227,7 +238,8 @@ CHECK = Obj({
                 }),
                 "qemu": Obj({
                     "board": Str(RE_PREFIX.pattern), "include": Str(minlen=1),
-                    "units": Map(RE_UNIT.pattern, Obj({"name": Str(RE_PREFIX.pattern), "board": Str(RE_PREFIX.pattern)}), "unit name"),
+                    "units": Map(RE_UNIT.pattern, Obj({"name": Str(RE_PREFIX.pattern), "board": Str(RE_PREFIX.pattern),
+                                                "bases": Map(RE_PREFIX.pattern, UINT, "base name")}), "unit name"),
                 }, required=("units",))}),
     "checks": Obj({"address_bits": Int(1), "max_reg_offset": UINT}),
     "banned": Obj({
