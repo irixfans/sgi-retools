@@ -36,20 +36,32 @@ fn declares_something(header: &str) -> bool {
     }
 }
 
-/// A generic `int` says only that a register is passed or returned, and on n64 it holds 64 bits.
+fn placeholder(after_a: &str) -> bool {
+    let rest = after_a.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest.len() < after_a.len() && (rest.is_empty() || rest.starts_with(')'))
+}
+
+/// A generic `int`, or a type the facts do not know, says only that a register is passed or returned. On n64
+/// it holds 64 bits, and a signed `long` keeps the sign that casts from it need.
 fn widen(prototype: &str) -> String {
-    let mut parts = prototype.split("int a");
-    let mut out = parts.next().unwrap_or_default().to_owned();
-    for part in parts {
-        let digits = part.len() - part.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        let generic = digits > 0 && part[digits..].starts_with([',', ')']) && out.ends_with(['(', ' ']);
-        out += if generic { "long a" } else { "int a" };
-        out += part;
-    }
-    match out.strip_prefix("int ") {
-        Some(rest) if !rest.starts_with('*') => format!("long {rest}"),
-        _ => out,
-    }
+    const GENERIC: [&str; 3] = ["int", "undefined4", "undefined8"];
+    let Some((head, list)) = prototype.split_once('(') else { return prototype.to_owned() };
+    let parameters: Vec<String> = list
+        .split(',')
+        .map(|p| {
+            let (space, rest) = p.split_at(p.len() - p.trim_start().len());
+            match rest.split_once(" a") {
+                // only a placeholder name, `a` and its number
+                Some((ty, tail)) if GENERIC.contains(&ty) && placeholder(tail) => format!("{space}long a{tail}"),
+                _ => p.to_owned(),
+            }
+        })
+        .collect();
+    let head = match head.split_once(' ') {
+        Some((ty, rest)) if GENERIC.contains(&ty) && !rest.starts_with('*') => format!("long {rest}"),
+        _ => head.to_owned(),
+    };
+    format!("{head}({}", parameters.join(","))
 }
 
 /// The `--types` spec: the chips header, typed data and prototypes.
@@ -365,6 +377,13 @@ fn write(facts: &Facts, export: &Export, out: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_type_that_says_nothing_is_a_long_on_n64() {
+        assert_eq!(widen("undefined8 f(undefined4 a0, int a1, void *a2, uint a3)"), "long f(long a0, long a1, void *a2, uint a3)");
+        assert_eq!(widen("undefined4 * g(void)"), "undefined4 * g(void)");
+        assert_eq!(widen("int h(char *a0, ...)"), "long h(char *a0, ...)");
+    }
+
     #[test]
     fn variadic_routines_are_listed_with_their_fixed_parameters() {
         let routine = |address, prototype: &str| Routine { address, size: 4, name: "f".into(), prototype: Some(prototype.into()) };
