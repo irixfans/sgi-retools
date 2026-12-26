@@ -62,7 +62,8 @@ fn has(text: &str, wanted: &str) {
 #[test]
 fn c_types_and_aliases_become_primitives_and_the_aliases_go() {
     let (t, _) = run("fn g(a: *mut ::core::ffi::c_char) -> uint;", "let mut x: uint = 0 as uint; x = g(::core::ptr::null_mut::<::core::ffi::c_char>()); x as ::core::ffi::c_int");
-    has(&t, "fn g(a: *mut i8) -> u32;");
+    // plain char is unsigned, as the units are compiled and IRIX had it
+    has(&t, "fn g(a: *mut u8) -> u32;");
     has(&t, "pub unsafe extern \"C\" fn f(arg0: i32, arg1: u32) -> i32");
     has(&t, "let mut x: u32 = 0;");
     assert!(!t.contains("pub type") && !t.contains("c_uint"), "{t}");
@@ -86,7 +87,7 @@ fn fresh_place_temporaries_are_folded_into_the_store() {
 #[test]
 fn a_string_cast_chain_is_a_c_string() {
     let (t, _) = run("fn p(a: *mut ::core::ffi::c_char);", "p(b\"hi\\n\\0\" as *const u8 as *const ::core::ffi::c_char as *mut ::core::ffi::c_char); 0");
-    has(&t, "p(c\"hi\\n\".as_ptr() as *mut i8);");
+    has(&t, "p(c\"hi\\n\".as_ptr() as *mut u8);");
 }
 
 #[test]
@@ -204,7 +205,7 @@ fn addresses_of_known_data_become_symbols_after_windows_and_tables() {
     let t = out.text.split_whitespace().collect::<Vec<_>>().join(" ");
     has(&t, "static mut g_81060000: u8;");
     has(&t, "static mut g_81048000: u8;");
-    has(&t, "printf((::core::ptr::addr_of_mut!(g_81060000) as usize) as *mut i8);");
+    has(&t, "printf((::core::ptr::addr_of_mut!(g_81060000) as usize) as *mut u8);");
     // an uncached view is the symbol plus the difference
     has(&t, "addr_of_mut!(g_81060000) as usize + 0x20000004");
     // the table read is decided on the original address

@@ -15,8 +15,9 @@ struct Types<'a> {
 
 fn c_type(name: &str, pointer_bits: u32) -> Option<&'static str> {
     Some(match name {
-        "c_char" | "c_schar" => "i8",
-        "c_uchar" => "u8",
+        // c2rust writes c_char for a plain char, which Rust takes as signed here whatever clang was told
+        "c_schar" => "i8",
+        "c_char" | "c_uchar" => "u8",
         "c_short" => "i16",
         "c_ushort" => "u16",
         "c_int" => "i32",
