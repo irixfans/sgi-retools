@@ -169,9 +169,8 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
         .iter()
         .zip(&headers)
         .map(|(f, h)| {
-            // A routine still void though someone reads it keeps the old type, so its callers compile.
-            let lost = |h: &&str| lost_result(h, &f.name, export.functions.iter().filter_map(|f| f.c.as_deref()));
-            (f.name.as_str(), h.as_deref().filter(|h| !lost(h)).unwrap_or(&f.signature))
+            let bodies = export.functions.iter().filter_map(|f| f.c.as_deref());
+            (f.name.as_str(), callers_see(h.as_deref(), &f.signature, &f.name, bodies))
         })
         .collect();
     let by_address: HashMap<u64, &Function> = export.functions.iter().map(|f| Ok((parse_hex(&f.address)?, f))).collect::<Result<_>>()?;
@@ -250,6 +249,15 @@ pub(crate) fn lost_result<'a>(header: &str, name: &str, mut bodies: impl Iterato
     header.starts_with("void ") && !header.starts_with("void *") && bodies.any(|c| reads_result(c, name))
 }
 
+/// The declaration a routine's callers get: its header, unless that lost a result someone reads and the
+/// recorded signature still has it, so that they compile.
+fn callers_see<'a, 'b>(header: Option<&'a str>, signature: &'a str, name: &str, bodies: impl Iterator<Item = &'b str>) -> &'a str {
+    match header {
+        Some(h) if signature.starts_with("void ") || !lost_result(h, name, bodies) => h,
+        _ => signature,
+    }
+}
+
 /// Whether any call of `name` in the body is more than a statement of its own.
 fn reads_result(c: &str, name: &str) -> bool {
     let Some(code) = uncommented(c) else { return false };
@@ -308,6 +316,14 @@ fn defines(rs: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callers_keep_an_old_signature_only_for_its_result() {
+        let caller = ["void f(void)\n{\n  p = get();\n}\n"];
+        let see = |signature| callers_see(Some("void get(int a)"), signature, "get", caller.into_iter());
+        assert_eq!(see("undefined4 get(undefined4 a)"), "undefined4 get(undefined4 a)");
+        assert_eq!(see("void get(undefined4 a)"), "void get(int a)");
+    }
 
     #[test]
     fn a_header_has_the_char_its_definition_gets() {
