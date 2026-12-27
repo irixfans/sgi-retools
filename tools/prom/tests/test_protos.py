@@ -377,6 +377,17 @@ int vararg(char *fmt, ...) { return 0; }
         self.assertEqual(sorted(got.values()), ['int two(int a0, int a1)'])        # two(a, b) is declared wider than it reads
         self.assertEqual(skipped.get('contradicted'), 1)
 
+    def test_a_static_or_one_of_several_unrestatable_definitions_supplies_nothing(self):
+        t = Tree({'own.c': 'void both(struct s v, int a) { }\n',
+                  'lib.c': 'static void both(int a) { }\nstatic int\nalone(int a) { return a; }\nstatic\nint\nsplit(int a) { return a; }\n'}, self)
+        data, at = assemble([('label', 'f'), addiu(V0, A0, 1), *ret()])
+        img = binary.Image(binary.Unit('seg', BASE, data, None))
+        found, used = abi.analyse(img, [(at['f'], len(data))])
+        ev = {('seg', addr): found[0] for addr in (0x100, 0x200, 0x300)}
+        named = [('seg', 0x100, 'both'), ('seg', 0x200, 'alone'), ('seg', 0x300, 'split')]
+        got, skipped = protosrc.draft(protosrc.Tree(t.root), protos.Header(''), named, ev, used)
+        self.assertEqual(got, {})
+        self.assertEqual(skipped, {'unsized': 1, 'no candidate': 2})
 
     def test_compare_reports_a_source_declaration_that_says_otherwise_about_slots_or_return(self):
         t = Tree({'x.c': 'int one(int a) { return a; }\nvoid two(int a) { }\nint three(int a, int b) { return a; }\n'}, self)

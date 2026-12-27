@@ -29,8 +29,10 @@ def definitions(text):
         for m in pat.finditer(text):
             params, kr = m.group('params').strip(), m.group('kr').strip()
             bare = all(re.fullmatch(r'[A-Za-z_]\w*', p.strip()) for p in params.split(',')) if params else True
+            above = text[:m.start()].rstrip().rsplit('\n', 2)[-2:]
+            static = ['static'] * any(l.strip().startswith('static') and not l.rstrip().endswith((';', '}')) for l in above)
             if m.group('name') not in _NOT_TYPES and not re.search(r'[=(;{}]', m.group('ret')) and (not kr or bare and kr.endswith(';') and 'typedef' not in kr):
-                out.append((m.group('name'), m.group('ret').strip(), params, kr))
+                out.append((m.group('name'), ' '.join(static + [m.group('ret').strip()]).strip(), params, kr))
     return out
 
 
@@ -159,10 +161,15 @@ def draft(tree, header, named, ev, abi):
     out, skipped = {}, defaultdict(int)
     for seg, addr, name in named:
         found = []
-        for path, ret, params, kr in tree.defs.get(name, []):
-            text = plain_prototype(tree, header, name, ret, params, kr, abi)
-            if text is None:
-                skipped['unsized'] += 1
+        stated = [(path, ret, plain_prototype(tree, header, name, ret, params, kr, abi))
+                  for path, ret, params, kr in tree.defs.get(name, [])]
+        # the one that cannot be restated may be the PROM's own, leaving only namesakes
+        if any(text is None for _, _, text in stated):
+            skipped['unsized'] += 1
+            continue
+        for path, ret, text in stated:
+            # nothing says which unit the PROM's routine came from, so a static may be another's
+            if 'static' in ret.split():
                 continue
             try:
                 proto = protos.parse(text, header)
