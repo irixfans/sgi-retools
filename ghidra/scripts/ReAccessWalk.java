@@ -153,7 +153,7 @@ public final class ReAccessWalk {
             at.forEach((k, v) -> {
                 v.remove("");
                 Set<String> windows = new HashSet<>();
-                for (String s : v) windows.add(s.split(" ")[0]);
+                for (String s : v) windows.add(s.split(" ")[0].replace(ReBlockEval.UNPLACED, ""));
                 if (v.size() == 1) next.add("a " + k + " " + v.iterator().next());
                 // callers that pass different places in one window still pass that window
                 else if (windows.size() == 1) next.add("a " + k + " " + ReBlockEval.UNPLACED + windows.iterator().next() + " 0");
@@ -182,7 +182,10 @@ public final class ReAccessWalk {
     }
 
     private static String pointer(ReBlockEval.Val v) {
-        return v.window == null || ReBlockEval.internal(v.window) ? "" : v.window + " " + v.value;
+        // a window with no known offset is internal-named but still a window the callee receives
+        if (v.window == null) return "";
+        if (v.window.startsWith(ReBlockEval.UNPLACED)) return v.window + " 0";
+        return ReBlockEval.internal(v.window) ? "" : v.window + " " + v.value;
     }
 
     private static List<Access> walk(Program program, Function f, ReBlockEval.Seeds seeds, int[] unplaced) {

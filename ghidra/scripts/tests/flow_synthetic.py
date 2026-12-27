@@ -28,6 +28,7 @@ PARTIAL = BASE + 0x9c0
 LOST = BASE + 0xa00
 LOCAL = BASE + 0xa80
 ONE, OTHER, EITHER = BASE + 0xb00, BASE + 0xb20, BASE + 0xb40
+ONWARD = BASE + 0xb60
 SPLINTER = BASE + 0x9ac
 
 
@@ -299,6 +300,11 @@ def build():
     im.ret()
     im.function(EITHER)
     im.sw(ZERO, A0, 0, None, rec=False)
+    im.jal(ONWARD)                                         # and pass the window on, still unplaced
+    im.nop()
+    im.ret()
+    im.function(ONWARD)
+    im.sw(ZERO, A0, 0, None, rec=False)
     im.ret()
     im.at(POOL)
     im.word(DEVICE + 0x200)
@@ -346,6 +352,7 @@ WANT = [(None, 4, '0x0', 'inferred', 'mapping regs+0x64'),
         (None, 4, '0x0', 'inferred', 'unplaced regs'),
         (DEVICE + 0x334, 4, '0x0', 'inferred', 'absolute'),
         (None, 4, '?', 'inferred', 'unplaced unknown'),
+        (None, 4, '0x0', 'inferred', 'unplaced regs'),
         (None, 4, '0x0', 'inferred', 'unplaced regs')]
 IOCTLS = [('0x123', 'handled'), ('0x124', 'handled'), ('0x130', 'boundary'), ('0x6d670002', 'sent'), ('0x6f640000', 'constant'),
           ('0x6f640001', 'constant')]
@@ -359,7 +366,7 @@ def write(out):
     with open(os.path.join(out, 'flow.bin'), 'wb') as f:
         f.write(image_bytes(build()))
     with open(os.path.join(out, 'flow-functions.tsv'), 'w') as f:
-        f.write(''.join(hexa(a) + '\n' for a in (MAIN, CALLER, LEAF, SINK, POOLED, RULES, STREAM, ACCESS, LIKELY, HIGH, STRAY, LOOP, BACK, LINK, SLOT, BRANCHER, BRANCHED, HIGHSLOT, SWITCH, ALWAYS, DEAD, UNENTERED, RESTREAM, PIC, SEND, SENDS, SPLINTER, PARTIAL, LOST, LOCAL, LOCAL + 12, ONE, OTHER, EITHER))
+        f.write(''.join(hexa(a) + '\n' for a in (MAIN, CALLER, LEAF, SINK, POOLED, RULES, STREAM, ACCESS, LIKELY, HIGH, STRAY, LOOP, BACK, LINK, SLOT, BRANCHER, BRANCHED, HIGHSLOT, SWITCH, ALWAYS, DEAD, UNENTERED, RESTREAM, PIC, SEND, SENDS, SPLINTER, PARTIAL, LOST, LOCAL, LOCAL + 12, ONE, OTHER, EITHER, ONWARD))
                 + 'literals %s\n' % hexa(POOL) + 'data %s\n' % hexa(TABLE)
                 + ''.join('word %s\n' % hexa(STUB + i) for i in (0, 4)))
     with open(os.path.join(out, 'flow-seeds.tsv'), 'w') as f:
@@ -423,7 +430,7 @@ def check(out):
     if got != want or cursors != CURSORS or unplaced != {hexa(MAIN): 2, hexa(RULES): 4, hexa(STREAM): 5, hexa(DEAD): 2, hexa(RESTREAM): 3}:
         print('FAIL flow\n  got  %s %s %s\n  want %s %s' % (got, cursors, unplaced, want, CURSORS))
         return 1
-    print('PASS flow: %d stores, 16 unplaced' % len(got))
+    print('PASS flow: %d stores, 17 unplaced' % len(got))
     return 0
 
 
