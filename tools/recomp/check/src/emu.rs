@@ -797,14 +797,17 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     };
     state.borrow_mut().trace.no_result = matches!(end, End::Returned(v0, _) if v0 == junk(2));
     let mut words: Vec<u64> = state.borrow().trace.ram.keys().filter(|&&k| k % 4 == 0).filter_map(|&k| word(&state.borrow().trace.ram, k)).collect();
+    let mut result = None;
     if let End::Returned(v0, v1) = end {
         words.extend([v0, v1].map(|v| v & 0xffff_ffff));
+        result = Some(v0 & 0xffff_ffff);
     }
     let mut texts = HashMap::new();
     for w in words {
         // shorter runs of printable bytes turn up in any data
         if let Value::Text(t) = value(&mut uc, &loaded_after, w) {
-            if t.len() >= 4 {
+            // a returned pointer is one, however short its text
+            if t.len() >= 4 || result == Some(w) {
                 texts.insert(w, t);
             }
         }

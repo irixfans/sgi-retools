@@ -284,6 +284,9 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         fp_moves,
         indirect: Some(&image.indirect),
     };
+    // where the rewrite keeps its own copies of string literals
+    let own: Vec<std::ops::Range<u64>> =
+        rewrite.segments.iter().map(|(at, b)| (*at & 0xffff_ffff)..(*at & 0xffff_ffff) + b.len() as u64).collect();
     let translated = Side {
         little: image.little.then_some(image.segments.len()),
         abi: image.abi,
@@ -321,7 +324,9 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
             faults += matches!(a.end, End::Fault(_)) as u64;
             continue;
         }
-        let b = run_rewrite(&translated, &case, &unit)?;
+        let mut b = run_rewrite(&translated, &case, &unit)?;
+        // a short text elsewhere than in a literal is as likely some other zeroed memory
+        b.texts.retain(|at, t| t.len() >= 4 || own.iter().any(|r| r.contains(at)));
         if let Some(cause) = difference(&a, &b, image.abi, unit.signature.result) {
             if image.trace {
                 eprintln!("args {:x?}\nrewrite entry {:#x} text {:x?}\noriginal {a:#x?}\nrewrite {b:#x?}", case.args, translated.entry, translated.body);
@@ -441,6 +446,16 @@ mod tests {
         let checked = |text: &str| verdict_of(None, &code, b"hello\0\0\0", &unit(text), text, &Extra::default());
         assert_eq!(checked("hello"), Verdict::Pass);
         assert!(matches!(checked("other"), Verdict::Differs(..)));
+    }
+
+    #[test]
+    fn a_returned_empty_string_may_live_elsewhere() {
+        // lui v0,0x8100; addiu v0,v0,24; jr ra; nop; nop; nop; then zeroes
+        let code = [0x3c02_8100, 0x2442_0018, 0x03e0_0008, 0, 0, 0];
+        let unit = |body: &str| format!("#[no_mangle]\npub unsafe extern \"C\" fn caller() -> i32 {{ {body} }}\n");
+        let checked = |body: &str, tag| verdict_of(None, &code, &[0; 8], &unit(body), tag, &Extra::default());
+        assert_eq!(checked("c\"\".as_ptr() as i32", "empty"), Verdict::Pass);
+        assert!(matches!(checked("0x8100001cu32 as i32", "other-zero"), Verdict::Differs(..)));
     }
 
     #[test]
