@@ -112,7 +112,7 @@ public class CallArguments extends GhidraScript {
                     String format = text(call.getInput(fixed));
                     int count = format == null ? 0 : fixed + conversions(format);
                     // pinned even when it has them all here: a later pass can drop one
-                    if (count == 0 || call.getNumInputs() - 1 > count && !allNarrow(format)) {
+                    if (count == 0 || call.getNumInputs() - 1 > count && !fixesCount(format)) {
                         continue;
                     }
                     DataType word = currentProgram.getDefaultPointerSize() == 8 ? Undefined8DataType.dataType : Undefined4DataType.dataType;
@@ -132,9 +132,9 @@ public class CallArguments extends GhidraScript {
         return given;
     }
 
-    // Without %ll, which alone reads a merged 8-byte pair, a format of known conversions fixes the arguments.
-    private boolean allNarrow(String format) {
-        if (currentProgram.getDefaultPointerSize() != 4 || format.contains("ll")) {
+    // A format of known conversions fixes the arguments, except o32 %ll, which reads a merged 8-byte pair.
+    private boolean fixesCount(String format) {
+        if (currentProgram.getDefaultPointerSize() == 4 && format.contains("ll")) {
             return false;
         }
         String rest = format.replace("%%", "");
