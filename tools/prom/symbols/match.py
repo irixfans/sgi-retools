@@ -72,7 +72,8 @@ class Matcher:
         """Give a function a routine's name unless something at least as sure already holds it. members, when
         given, are all the routines the function stands for, the first being the name."""
         r = self.rs[rid]
-        if not self.can_be(start, rid):
+        anchored = method == 'string-anchor' and conf >= STRONG
+        if not (anchored or self.can_be(start, rid)):
             return False
         old = self.names.get(start)
         if old and old.confidence >= conf and not force:
@@ -92,7 +93,7 @@ class Matcher:
             self.byname[old.name].discard(start)
             for x in old.members:
                 self.owner.pop(x, None)
-        members = tuple(x for x in members if self.can_be(start, x)) or (rid,)
+        members = tuple(x for x in members if anchored or self.can_be(start, x)) or (rid,)
         aliases = tuple(dict.fromkeys(self.rs[x].name for x in members[1:] if self.rs[x].name != r.name))
         self.names[start] = Name(r.name, aliases, method, round(conf, 2), rid, members)
         self.byname[r.name].add(start)
@@ -114,7 +115,8 @@ class Matcher:
         return min(ev, default=1 << 30)
 
     def assign_group(self, f, rids, method, conf, force=False):
-        fits = [r for r in dict.fromkeys(rids) if self.can_be(f.start, r)]
+        anchored = method == 'string-anchor' and conf >= STRONG     # the strings outweigh a missing spill
+        fits = [r for r in dict.fromkeys(rids) if anchored or self.can_be(f.start, r)]
         if not fits:
             return False
         # A function that spills its arguments takes the variadic member's name first.

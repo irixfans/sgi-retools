@@ -367,11 +367,15 @@ def analyse(img, starts):
 def _spills_args(words):
     """Whether the entry stores the last argument register to its home slot, as a variadic function must:
     a3 at frame+12 (o32) or a7 at frame-8 (n32, n64)."""
-    frame = 0
-    for w in words[:24]:
+    frame = at = 0
+    for w in words[:40]:
         op, rs, rt = w >> 26, (w >> 21) & 31, (w >> 16) & 31
         if (op in (9, 0x19)) and rs == 29 and rt == 29 and _simm(w) < 0:
             frame = -_simm(w)
+        elif op in (9, 0x19) and rs == 0 and rt == 1:      # li at,-N; daddu sp,sp,at
+            at = -_simm(w)
+        elif op == 0 and w & 63 in (0x21, 0x2d) and (w >> 11) & 31 == 29 and {rs, rt} == {29, 1}:
+            frame = at
         elif op in (0x2b, 0x3f) and rs == 29 and (rt, _simm(w)) in ((7, frame + 12), (11, frame - 8)):
             return True
     return False

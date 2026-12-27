@@ -326,6 +326,26 @@ class MatchTests(unittest.TestCase):
         got = {int(f['address']['address'], 16) - BASE: f.get('name') for f in doc['functions']}
         self.assertEqual((got[fn['p']], got[fn['v']]), ('printf', 'vprintf'))
 
+    def test_a_frame_built_through_at_still_shows_the_argument_spill(self):
+        daddu_sp_at = SP << 21 | 1 << 16 | SP << 11 | 0x2d
+        words = [addiu(1, 0, -240), daddu_sp_at, *[NOP] * 28, i_type(0x3f, SP, 11, 232)]
+        self.assertTrue(binary._spills_args(words))
+
+    def test_strong_strings_name_a_variadic_routine_that_does_not_spill(self):
+        one, two = 'panic prefix text, long enough to anchor', 'second panic text, also long enough'
+        src = 'void panic(const char *fmt, ...) { puts("%s"); puts("%s"); }\n' % (one, two)
+
+        def blob(b):
+            b.func('p', S(one), C('puts'), NOP, S(two), C('puts'), NOP)
+            b.func('puts', lui(V0, 0x3333), ori(V0, V0, 0x4444))
+            b.func('spare', C('puts'), NOP, C('puts'), NOP)
+            b.func('more', C('spare'), NOP)
+        t = Tree({'p.c': src}, self)
+        data, fn, at = link(blob)
+        doc, _ = code_document(analyze(data), 'blob.bin', source.build(t.root), 'test', BASE)
+        got = {int(f['address']['address'], 16) - BASE: f.get('name') for f in doc['functions']}
+        self.assertEqual(got[fn['p']], 'panic')
+
     def test_a_routine_its_strings_named_keeps_the_name_when_a_caller_of_its_earlier_calls_joins_it(self):
         src = ('down(void) { stop_one(); stop_two(); }\n'
                'boot(void) { puts("boot banner text, long enough to anchor"); }\n'
