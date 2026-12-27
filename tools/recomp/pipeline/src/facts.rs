@@ -147,10 +147,32 @@ fn own_types(header: &str) -> String {
     header.split_inclusive('\n').filter(|l| !declared(&l.trim_end())).collect()
 }
 
+#[derive(Deserialize)]
+struct HeldOut {
+    address: String,
+    prototype: String,
+}
+
+/// promkit keeps a tenth of the prototypes it takes from source out of the code file, to score its own
+/// inference against. They are facts all the same.
+fn restore_held_out(routines: &mut [Routine], text: &str) -> Result<()> {
+    let rows: Vec<HeldOut> = serde_json::from_str(text)?;
+    for row in rows {
+        let address = parse_hex(&row.address)?;
+        if let Ok(i) = routines.binary_search_by_key(&address, |r| r.address) {
+            routines[i].prototype.get_or_insert(row.prototype);
+        }
+    }
+    Ok(())
+}
+
 /// The facts of one image: `map` is the chips path without its `.code.json` suffix.
 pub fn load(chips: &Path, pin: &str, map: &str) -> Result<Facts> {
     let code = show(chips, pin, &format!("{map}.code.json"))?.with_context(|| format!("chips at {pin} has no {map}.code.json"))?;
-    let (routines, data) = parse_code_map(&code)?;
+    let (mut routines, data) = parse_code_map(&code)?;
+    if let Some(held) = show(chips, pin, &format!("{map}.heldout.json"))? {
+        restore_held_out(&mut routines, &held)?;
+    }
     let manifest = show(chips, pin, &format!("{map}.prom.json"))?;
     Ok(Facts { routines, data, types: show(chips, pin, &format!("{map}.types.h"))?.map(|t| own_types(&t)), manifest })
 }
@@ -160,7 +182,12 @@ pub fn load_built(dir: &Path, map: &str) -> Result<Facts> {
     let stem = Path::new(map).file_name().with_context(|| format!("no file name in {map}"))?.to_string_lossy();
     let code = dir.join(format!("{stem}.code.json"));
     let text = std::fs::read_to_string(&code).with_context(|| format!("cannot read {}", code.display()))?;
-    let (routines, data) = parse_code_map(&text)?;
+    let (mut routines, data) = parse_code_map(&text)?;
+    match std::fs::read_to_string(dir.join(format!("{stem}.heldout.json"))) {
+        Ok(held) => restore_held_out(&mut routines, &held)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let types = match std::fs::read_to_string(dir.join(format!("{stem}.types.h"))) {
         Ok(types) => Some(own_types(&types)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -173,6 +200,15 @@ pub fn load_built(dir: &Path, map: &str) -> Result<Facts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_out_prototype_is_put_back() {
+        let routine = |address, prototype: Option<&str>| Routine { address, size: 4, name: "f".into(), prototype: prototype.map(String::from) };
+        let mut routines = [routine(0x10, None), routine(0x20, Some("void g(void)"))];
+        let held = r#"[{"address":"0x10","name":"f","prototype":"int f(int a)"},{"address":"0x20","name":"g","prototype":"int g(void)"}]"#;
+        restore_held_out(&mut routines, held).unwrap();
+        assert_eq!(routines.map(|r| r.prototype.unwrap()), ["int f(int a)", "void g(void)"]);
+    }
 
     #[test]
     fn a_header_loses_the_types_ghidra_already_has() {
