@@ -84,6 +84,13 @@ class Rows(unittest.TestCase):
                           ('ge', None, []), (None, None, [])])
         self.assertEqual((counts['memory'], counts['unaddressed']), (4, 2))
 
+    def test_a_user_address_of_a_mips_program_is_no_physical_register(self):
+        with tempfile.TemporaryDirectory() as root:
+            xref(root, [('0x14000010', 'absolute'), ('0xb4000010', 'absolute')])
+            names = regaccess.Names(root, CFG)
+            rows, _ = regaccess.rows_of(root, 'lockd.o', 'ab' * 32, names, user=True)
+        self.assertEqual([r['address'] for r in rows], ['0xb4000010'])
+
     def test_a_sent_number_outside_the_ranges_is_not_an_ioctl(self):
         with tempfile.TemporaryDirectory() as root:
             xref(root, [])

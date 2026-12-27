@@ -142,7 +142,7 @@ class Names:
                     end = start + max((x['offset'] + x['width'] // 8 for x in units[unit]), default=0)
                 self.regions.append((base, end, start, unit, r['platform'], units[unit]))
 
-    def config_window(self, address, ids, indexed=False):
+    def config_window(self, address, ids, indexed=False, user=False):
         # rules scoped to the binary first: one address is the Hub on IP27 and the Bedrock on IP35
         for lo, hi, name, offset, translate, binaries, computed in sorted(self.windows, key=lambda w: w[5] is None):
             # a constant plus an unknown index is often a structure field: only rules that say otherwise take it
@@ -151,6 +151,9 @@ class Names:
             if not matches(binaries, ids):
                 continue
             a = physical_of(address) if translate else address
+            # a MIPS program reaches no physical address through a user-segment one
+            if translate and user and a == address < 0x80000000:
+                continue
             if lo <= a < hi:
                 # a bare base plus an unknown index: the index may be the whole register offset
                 return (None, None) if indexed and a == lo else (name, a - lo + offset)
@@ -229,7 +232,7 @@ class Names:
             out.append(dict(r, window=win, offset=hex(off), registers=sorted(names)))
         return out
 
-    def classify(self, row, platform, ids=None):
+    def classify(self, row, platform, ids=None, user=False):
         """The rows of one access; none when the address is memory, not a device."""
         if row['how'].startswith('mapping '):
             base, offset = row['how'].split()[1].rsplit('+', 1)
@@ -241,7 +244,7 @@ class Names:
         address = num(row['address'])
         indexed = row['how'] == 'indexed'
         uncached = any(lo <= address < hi for lo, hi in UNCACHED)
-        hit = self.config_window(address, ids or (row['binary'],), indexed)
+        hit = self.config_window(address, ids or (row['binary'],), indexed, user)
         device, names = self.registers(address, row['width'], platform)
         device = device and (uncached or not indexed)
         row['registers'] = names
@@ -351,6 +354,15 @@ def constants(value):
     return [int(v, 16) for v in value.split('|') if v.startswith('0x')]
 
 
+def mips_elf(path):
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(20)
+    except OSError:
+        return False
+    return head[:4] == b'\x7fELF' and head[18:20] in (b'\0\x08', b'\x08\0')
+
+
 def platform_of(label):
     for part in label.replace('.', '/').split('/'):
         if part[:2].lower() == 'ip' and part[2:4].isdigit():
@@ -363,7 +375,7 @@ def tsv(path):
         return list(csv.DictReader(f, delimiter='\t', quoting=csv.QUOTE_NONE))
 
 
-def rows_of(directory, label, sha, names, path=None, callers=None, sizes=None):
+def rows_of(directory, label, sha, names, path=None, callers=None, sizes=None, user=False):
     """(device access rows, counts) of one binary's xref tables."""
     counts = collections.Counter()
     functions = {f['entry']: f for f in tsv(os.path.join(directory, 'functions.tsv'))}
@@ -401,7 +413,7 @@ def rows_of(directory, label, sha, names, path=None, callers=None, sizes=None):
             if passed:
                 row['callers'] = sorted(passed)
         row.update((k, s[k]) for k in ('bits', 'block') if s.get(k))
-        found = names.classify(row, platform_of(label), ids)
+        found = names.classify(row, platform_of(label), ids, user)
         out += found
         counts['device' if found else 'memory'] += 1
         if found:
@@ -709,7 +721,8 @@ def merge(a, root):
             failed.append(label)
             continue
         got, c = rows_of(d, label, sha, names, path[len('root/'):] if path.startswith('root/') else path, callers,
-                         read_sizes(root, sha))
+                         read_sizes(root, sha),
+                         mips_elf(os.path.join(root, path)))
         rows += got
         counts.update(c)
         done[label] = sha[:16]
