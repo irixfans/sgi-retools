@@ -125,7 +125,11 @@ pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
             match foreign {
                 syn::ForeignItem::Fn(f) => {
                     externs.insert(f.sig.ident.to_string(), signature(&f.sig, &aliases, abi));
-                    if f.sig.variadic.is_none() {
+                    // a bare `fn name();` never called is there for its address, which any signature has
+                    let address_only = f.sig.inputs.is_empty()
+                        && matches!(f.sig.output, syn::ReturnType::Default)
+                        && text.matches(&format!("{}(", f.sig.ident)).count() == 1;
+                    if f.sig.variadic.is_none() && !address_only {
                         declared.insert(f.sig.ident.to_string(), types(&f.sig, &aliases));
                     }
                 }
@@ -165,6 +169,10 @@ mod tests {
         let caller = |decl: &str| {
             unit(&format!("type uchar = ::core::ffi::c_uchar;\nextern \"C\" {{ fn f({decl}); }}\n#[no_mangle]\npub unsafe extern \"C\" fn g() {{}}\n"))
         };
+        let taking = unit("extern \"C\" { fn f(); }\n#[no_mangle]\npub unsafe extern \"C\" fn g() -> usize { f as usize }\n");
+        assert_eq!(disagreements(&[&callee, &taking])[1], None);
+        let calling = unit("extern \"C\" { fn f(); }\n#[no_mangle]\npub unsafe extern \"C\" fn g() { f() }\n");
+        assert_eq!(disagreements(&[&callee, &calling])[1], Some("f"));
         for (decl, wrong) in [("a: i8", Some("f")), ("a: uchar", None), ("a: u8", None), ("...", None)] {
             assert_eq!(disagreements(&[&callee, &caller(decl)])[1], wrong, "{decl}");
         }
