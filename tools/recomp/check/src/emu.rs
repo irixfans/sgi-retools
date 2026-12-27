@@ -271,7 +271,10 @@ fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
 /// Puts in memory what the recorded call found there once `calls` callees had returned.
 fn replay(uc: &mut Unicorn<()>, state: &mut State, abi: Abi, recorded: &Recorded, calls: usize) {
     let mut set = HashSet::new();
-    for read in recorded.reads.iter().filter(|r| r.calls == calls) {
+    // the caller's stack arguments are there on entry, however late the original loads them
+    let incoming = if abi == Abi::O32 { 16..0x100 } else { 0..0x100 };
+    let early = recorded.reads.iter().filter(|r| calls == 0 && r.calls > 0 && incoming.contains(&r.address.wrapping_sub(recorded.sp)));
+    for read in recorded.reads.iter().filter(|r| r.calls == calls).chain(early) {
         // arguments on the stack move with it
         let above = read.address.wrapping_sub(recorded.sp);
         let address = if above < 0x100 { extend(STACK_TOP + above as u32) } else { read.address };
@@ -1243,6 +1246,21 @@ mod tests {
         let case = Case { args: recorded.args.clone(), seed: 7, recorded: Some(recorded) };
         // s0 is kept across the call, so the sum is every input once
         assert!(matches!(run_case(&words, &case).end, End::Returned(v, _) if v == 10 + 20 + 40 + 80 + 160));
+    }
+
+    #[test]
+    fn a_stack_argument_read_after_a_callee_is_there_from_the_start() {
+        let recorded = Recorded {
+            routine: AT.into(),
+            args: vec![0; 4],
+            sp: 0x8120_0000,
+            reads: vec![Read { calls: 1, address: 0x8120_0010, size: 4, value: 40 }],
+            returns: Vec::new(),
+        }
+        .extended(Abi::O32);
+        let case = Case { args: recorded.args.clone(), seed: 7, recorded: Some(recorded) };
+        // lw v0,16(sp); jr ra; nop
+        assert!(matches!(run_case(&[0x8fa2_0010, JR_RA, NOP], &case).end, End::Returned(40, _)));
     }
 
     #[test]
