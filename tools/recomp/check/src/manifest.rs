@@ -21,7 +21,8 @@ struct Segment {
 #[derive(Deserialize)]
 struct Region {
     address: String,
-    offset: String,
+    /// Null for a zero-filled region, which has no bytes in the file.
+    offset: Option<String>,
     length: String,
 }
 
@@ -48,7 +49,8 @@ pub fn load(manifest: &Path) -> Result<Vec<(u64, Vec<u8>)>> {
             continue;
         }
         for region in &segment.regions {
-            let start = hex(&region.offset)? as usize;
+            let Some(offset) = &region.offset else { continue };
+            let start = hex(offset)? as usize;
             let part = bytes.get(start..start + hex(&region.length)? as usize);
             let part = part.with_context(|| format!("{}: a region runs past the end", segment.file))?;
             out.push((hex(&region.address)?, part.to_vec()));
@@ -70,7 +72,8 @@ mod tests {
         std::fs::write(dir.join("p.prom.json"), r#"{"segments":[
             {"file":"fw.bin","load":"0x81000000","regions":[
                 {"address":"0x81000000","offset":"0x0","length":"0x4"},
-                {"address":"0x81000004","offset":"0x6","length":"0x2"}]},
+                {"address":"0x81000004","offset":"0x6","length":"0x2"},
+                {"address":"0x81000006","offset":null,"length":"0x100"}]},
             {"file":"flat.bin","load":"0xbfc00000"},
             {"file":"absent.bin","load":null},
             {"file":"flat.bin","load":null,"regions":[{"address":"0x1000","offset":"0x0","length":"0x2"}]}]}"#).unwrap();
