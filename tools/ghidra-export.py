@@ -118,7 +118,7 @@ A flat image, such as a PROM, has no header Ghidra can read, so say what it is:
                          under so a program that holds 64-bit pointers (a PROM
                          running in the extended cached window) resolves them;
                          default 0xc000000000000000 for a language with full-width
-                         64-bit addresses, none otherwise
+                         64-bit addresses and a load below it, none otherwise
 An SGI SN2 (Altix, Prism) flash PROM is a flat image with its own layout:
   --sn2-prom             read OBJECT as an SN2 PROM: the IA-64 language, loaded
                          to end at 4 GiB, laid out by SN2PromImport.java (FIT
@@ -513,7 +513,9 @@ def prepare(argv):
         window = args.window
         if window is None:
             mips64 = args.processor.startswith('MIPS') and ':64:' in args.processor
-            window = WIDE_WINDOW if mips64 and '64-32addr' not in args.processor else 0
+            # A load address that already carries the upper bits needs no window.
+            wide = mips64 and '64-32addr' not in args.processor and not args.load & WIDE_WINDOW
+            window = WIDE_WINDOW if wide else 0
         if window and not args.processor.startswith('MIPS'):
             die('--window applies to a MIPS language')
         if window and ':64:' not in args.processor:

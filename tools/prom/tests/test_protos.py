@@ -166,8 +166,14 @@ class Widths(unittest.TestCase):
         body = [('label', 'f'), rtype(0x21, T4, A0, A0),            # addu: a0 is an int
                 i_type(0x37, A1, T5, 0),                            # ld through a1: an address
                 i_type(0x3f, T4, A2, 0),                            # sd of a2: a doubleword
-                rtype(0x2a, T5, A3, 0), addiu(V0, T4, 1), *ret()]    # slt of a3 alone says nothing; the result is an addiu
+                rtype(0x2a, T5, A3, 0), addiu(V0, T4, 1), *ret()]    # slt tests all of a3; the result is an addiu
         self.assertEqual(self.derived(body, ['f'], 'f'), 'undefined4 f(undefined4 a0, void *a1, undefined8 a2, undefined8 a3)')
+
+    def test_an_argument_compared_as_a_whole_register_is_a_long(self):
+        slti, slt = i_type(0xa, A1, V1, 1), rtype(0x2a, V0, T4, A0)
+        body = [('label', 'f'), slti, rtype(0x0b, A1, 0, V1), move(T4, A1), slt, rtype(0x21, T5, A0, A0),
+                addiu(T5, A1, -1), *ret(addiu(V0, 0, 1))]           # a1: slti then addiu; a0: addu, and slt
+        self.assertEqual(self.derived(body, ['f'], 'f'), 'undefined4 f(undefined8 a0, undefined8 a1)')
 
     def test_a_32_bit_store_or_shift_makes_an_int_and_a_doubleword_use_beside_it_makes_a_long(self):
         body = [('label', 'f'), addiu(T4, 0, 0x100), i_type(0x2b, T4, A0, 0), rtype(0, T5, 0, A1) | 4 << 6, i_type(0x2b, T4, A1, 4), rtype(0x2d, T5, A1, A1),

@@ -104,6 +104,8 @@ public final class ReBlockEval {
     public static final String STACK = "$sp";
     /** A window named with $ is the walk's own: the stack, a step of a record chain or a stored-through pointer. */
     public static final String STREAM = "$pk:";
+    /** A pointer into the named window after an unknown index: the window holds, the offset does not. */
+    public static final String UNPLACED = "$any:";
     private static final int LATEST_STATES = 8;
 
     public static boolean internal(String window) {
@@ -386,12 +388,38 @@ public final class ReBlockEval {
     private void seedGp(Function f) {
         Register gp = program.getRegister("gp");
         if (gp == null) return;
-        BigInteger value = seeds.gp;
+        BigInteger value = prologueGp(f);
+        if (value == null) value = seeds.gp;
         RegisterValue set = program.getProgramContext().getRegisterValue(gp, f.getEntryPoint());
         if (value == null && set != null && set.hasValue()) value = set.getUnsignedValue();
         if (value != null)
             write(new Varnode(gp.getAddress(), gp.getMinimumByteSize()),
                 new Val(true, false, mask(value.longValue(), gp.getMinimumByteSize()), -1, false, NONE), false);
+    }
+
+    // A local entry point skips the prologue that computes gp from t9, so it has the prologue's value.
+    private BigInteger prologueGp(Function f) {
+        Address start = f.getEntryPoint().getOffset() < 12 ? null : f.getEntryPoint().subtract(12);
+        if (start == null) return null;
+        Instruction lui = program.getListing().getInstructionAt(start);
+        Instruction add = lui == null ? null : lui.getNext();
+        Instruction sum = add == null ? null : add.getNext();
+        if (sum == null || !sets(lui, "lui") || !sets(add, "addiu") && !sets(add, "daddiu")
+            || !sets(sum, "addu") && !sets(sum, "daddu")) return null;
+        Register from = sum.getRegister(2);
+        if (from == null || !half(from, "t9") || lui.getScalar(1) == null || add.getScalar(2) == null) return null;
+        long gp = start.getOffset() + ((long) (int) (lui.getScalar(1).getUnsignedValue() << 16)) + add.getScalar(2).getSignedValue();
+        return BigInteger.valueOf((int) gp);
+    }
+
+    // the 32-bit forms of an instruction name the low half of a 64-bit register, such as gp_lo
+    private static boolean half(Register r, String name) {
+        return r.getName().equals(name) || r.getName().equals(name + "_lo");
+    }
+
+    private static boolean sets(Instruction in, String mnemonic) {
+        Register r = in.getRegister(0);
+        return in.getMnemonicString().equals(mnemonic) && r != null && half(r, "gp");
     }
 
     // PIC code computes its gp from t9, which a MIPS caller leaves holding the callee's address.
@@ -484,6 +512,12 @@ public final class ReBlockEval {
         return r;
     }
 
+    private static String into(Val v) {
+        if (v.window == null) return null;
+        if (v.window.startsWith(UNPLACED)) return v.window.substring(UNPLACED.length());
+        return internal(v.window) ? null : v.window;
+    }
+
     private static Map<String, Slot> meet(Map<String, Slot> a, Map<String, Slot> b) {
         Map<String, Slot> out = new HashMap<>();
         for (Map.Entry<String, Slot> e : a.entrySet()) {
@@ -498,6 +532,9 @@ public final class ReBlockEval {
                 Val r = choose(set, union(x.val.loads, y.val.loads));
                 r.modified = x.val.modified || y.val.modified;
                 if (r.known || r.choices != null) out.put(e.getKey(), new Slot(x.space, x.offset, x.size, r));
+            } else if (into(x.val) != null && into(x.val).equals(into(y.val))) {
+                // paths that agree on the window but not the offset keep the window
+                out.put(e.getKey(), new Slot(x.space, x.offset, x.size, window(UNPLACED + into(x.val), 0)));
             }
         }
         return out;
@@ -690,10 +727,13 @@ public final class ReBlockEval {
         }
         if (a.window != null || b.window != null) {
             Val w = a.window != null ? a : b, k = w == a ? b : a;
+            boolean moves = c == PcodeOp.INT_ADD || c == PcodeOp.INT_OR || (c == PcodeOp.INT_SUB && w == a);
+            if (moves && w.window.startsWith(UNPLACED)) return window(w.window, 0);
             long offset;
             if (copy && a.window != null) offset = w.value;
             else if ((c == PcodeOp.INT_ADD || c == PcodeOp.INT_OR) && k.known) offset = w.value + signed(k.value, size);
             else if (c == PcodeOp.INT_SUB && k.known && w == a) offset = w.value - signed(k.value, size);
+            else if (moves && !k.known && k.window == null && !internal(w.window)) return window(UNPLACED + w.window, 0);
             else return null;
             Val r = new Val(false, false, offset, -1, false, union(a.loads, b.loads));
             r.window = w.window;

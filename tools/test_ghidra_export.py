@@ -253,6 +253,18 @@ class PlanLanguage(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 ge.prepare(['--job', d, '--heap', 'big', '--sn2-prom', '--decompile-all', obj])
 
+    def test_flat_image_loaded_with_the_upper_bits_set_takes_no_window(self):
+        with tempfile.TemporaryDirectory() as d:
+            obj = os.path.join(d, 'prom.bin')
+            with open(obj, 'wb') as f:
+                f.truncate(64)
+            for load, base in (('0x1fc00000', '0xc00000001fc00000'), ('0xc00000001fc00000', '0xc00000001fc00000')):
+                job = os.path.join(d, load)
+                os.mkdir(job)
+                ge.prepare(['--job', job, '--flat', '--load', load, '--decompile-all', obj])
+                with open(os.path.join(job, 'ghidra.sh')) as f:
+                    self.assertIn('-loader-baseAddr %s ' % base, f.read())
+
     def test_elf_keeps_the_default_heap_and_no_analysis_is_passed_on(self):
         script = self.plan(elf32(ge.EM_IA_64, '<'))
         self.assertNotIn('MAXMEM', script)

@@ -33,10 +33,14 @@ INT_OPS = frozenset({8, 9, 0xa, 0xb, 0xc, 0xf, 0x20, 0x21, 0x23, 0x24, 0x25})
 
 
 def use_kind(w, reg):
-    """'w32', 'wide' or 'neutral' for what the instruction w does with the value in reg, which it reads."""
+    """'w32', 'wide', 'compare' or 'neutral' for what the instruction w does with the value in reg, which it reads."""
     op, rs, rt = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+    if op in (1, 4, 5, 6, 7, 0xa, 0xb, 0x14, 0x15, 0x16, 0x17):
+        return 'compare'            # a branch, a set-less-than or a trap tests the whole register
     if op == 0:
         f = w & 63
+        if f in (0x2a, 0x2b) or 0x30 <= f <= 0x36 or f in (0xa, 0xb) and rt == reg:
+            return 'compare'
         if f in (0, 2, 3):
             return 'w32'
         if f in (4, 6, 7):
@@ -289,13 +293,13 @@ class Routine:
         values that sit in registers when the node starts. A value is followed through the registers that copy it whole
         (or, and, xor, nor, ori, xori, a conditional move) and through the ones a call keeps; a result of a word
         instruction, a load or a constant is a new value. Kinds: 'w32' a consumer of the low 32 bits, 'wide' one that
-        takes all 64, 'neutral' one that does not say (compares, logic), 'pass' a call that may take it or a return
-        that hands it on in v0 or v1. A copy's kinds count only when they are 'wide' or 'pass'."""
+        takes all 64, 'compare' a test of the whole register, 'neutral' one that does not say (logic), 'pass' a call
+        that may take it or a return that hands it on in v0 or v1. A copy's 'w32' and 'neutral' uses do not count."""
         kinds, full = [set() for _ in range(bits)], (1 << bits) - 1
 
         def note(m, kind):      # bit n is value n itself, bit n + bits a copy of it: a copy can only rule out an int
             for n in range(2 * bits):
-                if m >> n & 1 and (n < bits or kind in ('wide', 'pass')):
+                if m >> n & 1 and (n < bits or kind in ('wide', 'compare', 'pass')):
                     kinds[n % bits].add(kind)
 
         def copy(m):
@@ -641,8 +645,8 @@ def _wide_results(flow, graphs, out, callees, arity, regs):
 
 
 def _int_arg(kinds):
-    """True when an argument's uses show it is a 32-bit value: it is read as one and never as a 64-bit one or passed on."""
-    return 'w32' in kinds and not kinds & {'wide', 'pass'}
+    """True when an argument's uses show it is a 32-bit value: it is read as one, never tested or read whole, or passed on."""
+    return 'w32' in kinds and not kinds & {'wide', 'compare', 'pass'}
 
 
 def resolve(out, calls):

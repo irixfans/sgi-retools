@@ -7,6 +7,7 @@ Datum = namedtuple('Datum', 'name offset size method confidence')
 
 MAX_DF = 150            # a string shared by more routine names than this anchors nothing
 STRONG = 0.85       # string confidence from which a caller joining a routine cannot take its name; weak matches are a few common strings
+SURE, MIN_CALLERS, SHARE = 0.8, 3, 4      # move_outvoted: a sure caller, how many are evidence, and under 1/SHARE of them is too few
 SIZE_RATIO = (0.1, 80)  # source tokens per binary word, wide because #if branches and macros skew it
 
 
@@ -428,6 +429,33 @@ class Matcher:
                 done += 0 if before and before.members == self.names[f.start].members else 1
         return done
 
+    def move_outvoted(self):
+        """Move a name one caller's call order gave to a function that few of the surely named functions whose source
+        calls that name do call, to the one function most of them do call."""
+        for start, nm in list(self.names.items()):
+            if self.names.get(start) is not nm or nm.method != 'call-graph' or len(nm.members) != 1:
+                continue
+            users = [s for s, u in self.names.items() if u.confidence >= SURE and s != start and nm.name in self.rs[u.rid].calls]
+            if len(users) < MIN_CALLERS or SHARE * sum(start in self.by_start[s].calls for s in users) >= len(users):
+                continue
+            shared = Counter(t for s in users for t in set(self.by_start[s].calls) if t in self.by_start and t != start
+                             and (t not in self.names or self.names[t].confidence < SURE))
+            top = sorted(shared.items(), key=lambda x: (-x[1], x[0]))[:2]
+            if not top or 2 * top[0][1] <= len(users) or len(top) > 1 and top[1][1] == top[0][1]:
+                continue
+            to, rid = top[0][0], self._pick(nm.name, top[0][0])
+            held = self.names.get(to)
+            if held and (held.method != 'call-graph' or MIN_CALLERS <= sum(u.confidence >= SURE and held.name in self.rs[u.rid].calls
+                                                                        for u in self.names.values())):
+                continue
+            callers = [u for s, u in self.names.items() if u.confidence >= SURE and to in self.by_start[s].calls]
+            if 2 * sum(nm.name in self.rs[u.rid].calls for u in callers) > len(callers) and self.sane(to, rid):
+                del self.names[start]
+                self.byname[nm.name].discard(start)
+                for x in nm.members:
+                    self.owner.pop(x, None)
+                self.assign(to, rid, 'call-graph', nm.confidence, force=True)
+
     # ---- constants -----------------------------------------------------------------------------------------
     def by_constants(self):
         for f in self.funcs:
@@ -457,6 +485,7 @@ class Matcher:
         self.by_calls()
         self.by_constants()
         self.by_calls()
+        self.move_outvoted()
         return self
 
     # ---- how the binary departs from the source ---------------------------------------------------------------

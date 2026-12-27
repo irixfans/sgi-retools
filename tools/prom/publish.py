@@ -226,7 +226,7 @@ def command(args, rows, warn=lambda m: print('promkit: ' + m, file=sys.stderr)):
     idx = source.build(src)
     elfs = [read_bytes(p) for p in getattr(args, 'symbols', None) or ()]
     paths = {src, target, os.path.expanduser('~'), os.path.abspath('.cache')}
-    names = forbidden_names(src)
+    names = forbidden_names(source.prom_root(src))
     wanted = {b.lower() for b in args.board} if args.board else None
     only = set(args.image or ())
     old = {}

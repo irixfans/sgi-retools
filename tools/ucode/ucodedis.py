@@ -141,7 +141,10 @@ class Isa:
                 continue
             name, _, attr = ref.partition('.')
             if attr:
-                out.append(format(self._entry(fields[name], word)[attr], spec))
+                entry = self._entry(fields[name], word)
+                if attr not in entry:
+                    raise _NoName
+                out.append(format(entry[attr], spec))
             elif 'names' in fields[name].spec and not spec:
                 entry = self._entry(fields[name], word)
                 out.append(entry['name'] if isinstance(entry, dict) else entry)

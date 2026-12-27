@@ -4,7 +4,7 @@
     retools/tools/re-run --regaccess [OBJECT...] [--only GLOB]... [--out FILE] [-- GHIDRA-EXPORT OPTIONS]
 
 With no OBJECT, the ELF files in scope of the workspace's inventory config (needs root/) are walked and
-generated/inventory/access.jsonl written, which `inventory.py status` reads. With OBJECT files (any ELF, or a flat
+generated/inventory/access.jsonl written, which `inventory.py checklist` builds its rows from. With OBJECT files (any ELF, or a flat
 PROM with `-- --flat --load ADDR`, or `-- --sgi-prom MANIFEST`) the rows go to stdout or --out.
 
 One JSON object per access, after a meta row with the counts:
@@ -19,6 +19,7 @@ One JSON object per access, after a meta row with the counts:
               base+offset   a base loaded from a word of the image, plus a displacement
               indexed       a constant base plus an index that is not known: the address is the base
               loop          the first iteration's address of a loop whose offset is then forgotten
+              unplaced      a window pointer under an unknown index: a window and no offset
               mapping       a pointer traced to a window: the config's `bases` argument, return and field rules
     grade     established   the block walk alone finds it; inferred: it needs values carried across blocks
     value     on a store: 0xN, 0xN|0xM (the constants paths give), load@SITE, or ? (not constant)
@@ -32,7 +33,7 @@ or an uncached segment (KSEG1, XKPHYS uncached) outside the map's RAM, flash and
 platform. An indexed address counts only when uncached or in a config rule marked `computed`.
 Others are memory and are only counted. `unaddressed` in the meta row
 counts loads and stores through any pointer whose address the walk could not tell at all, memory included; stack
-accesses are not in it. It is not the inventory replay's count of window accesses at an unknown offset.
+accesses are not in it.
 """
 import argparse
 import collections
@@ -49,6 +50,8 @@ import tomllib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import inventory_io  # noqa: E402
+from inventory_common import walk_digest  # noqa: E402
+from _rules import Rules, cond_ok, packet_header, packet_rule  # noqa: E402
 
 UNCACHED = ((0xffffffffa0000000, 0xffffffffc0000000), (0xa0000000, 0xc0000000), (0x9000000000000000, 0x9800000000000000))
 WORK = '.cache/regaccess'
@@ -139,7 +142,7 @@ class Names:
                     end = start + max((x['offset'] + x['width'] // 8 for x in units[unit]), default=0)
                 self.regions.append((base, end, start, unit, r['platform'], units[unit]))
 
-    def config_window(self, address, ids, indexed=False):
+    def config_window(self, address, ids, indexed=False, user=False):
         # rules scoped to the binary first: one address is the Hub on IP27 and the Bedrock on IP35
         for lo, hi, name, offset, translate, binaries, computed in sorted(self.windows, key=lambda w: w[5] is None):
             # a constant plus an unknown index is often a structure field: only rules that say otherwise take it
@@ -148,6 +151,9 @@ class Names:
             if not matches(binaries, ids):
                 continue
             a = physical_of(address) if translate else address
+            # a MIPS program reaches no physical address through a user-segment one
+            if translate and user and a == address < 0x80000000:
+                continue
             if lo <= a < hi:
                 # a bare base plus an unknown index: the index may be the whole register offset
                 return (None, None) if indexed and a == lo else (name, a - lo + offset)
@@ -198,13 +204,12 @@ class Names:
                 note = d.get('label', 'stride window') + (' +%d' % part if part else '')
                 return [(dict(row, decoder=note), d['to_window'], index)]
             if d['type'] == 'port-field' and offset == num(d['offset']) and row['access'] == 'w':
-                import inventory as inv
                 out, f = [(row, window, offset)], d['field']
                 for v in row['value'].split('|'):
                     if not v.startswith('0x'):
                         continue
                     word = int(v, 16) >> 32 if row['width'] == 8 else int(v, 16) & 0xffffffff
-                    if all(inv.cond_ok(c, word) for c in d['when']):
+                    if all(cond_ok(c, word) for c in d['when']):
                         out.append((dict(row, decoder=d.get('label', 'port field')), d['to_window'],
                                     (word >> f.get('shift', 0)) & num(f['mask'])))
                 return out
@@ -227,16 +232,19 @@ class Names:
             out.append(dict(r, window=win, offset=hex(off), registers=sorted(names)))
         return out
 
-    def classify(self, row, platform, ids=None):
+    def classify(self, row, platform, ids=None, user=False):
         """The rows of one access; none when the address is memory, not a device."""
         if row['how'].startswith('mapping '):
             base, offset = row['how'].split()[1].rsplit('+', 1)
             row['how'] = 'mapping'
             return [] if base in self.memory else self.place(row, base, num(offset))
+        if row['how'].startswith('unplaced '):
+            base, row['how'] = row['how'].split()[1], 'unplaced'
+            return [] if base in self.memory else [dict(row, window=base, registers=[])]    # no offset to name
         address = num(row['address'])
         indexed = row['how'] == 'indexed'
         uncached = any(lo <= address < hi for lo, hi in UNCACHED)
-        hit = self.config_window(address, ids or (row['binary'],), indexed)
+        hit = self.config_window(address, ids or (row['binary'],), indexed, user)
         device, names = self.registers(address, row['width'], platform)
         device = device and (uncached or not indexed)
         row['registers'] = names
@@ -251,15 +259,14 @@ class Names:
 
     def token_rows(self, label, path, sha, functions, words, graphs):
         """The command tokens one binary stores, judged by the inventory's own sink rules."""
-        import inventory as inv
         sinks = [s for s in self.sinks if matches(s.get('binaries'), (label, path))]
         if not sinks:
             return []
 
-        class Sink(inv.Unit):
+        class Sink(Rules):
             def __init__(self, names):
                 self.m = types.SimpleNamespace(sinks=sinks, family=lambda w: next(
-                    (f for f in names.families if all(inv.cond_ok(c, w) for c in f['when'])), None))
+                    (f for f in names.families if all(cond_ok(c, w) for c in f['when'])), None))
                 self.img, self.fname, self.mode, self.recording = {'label': label}, '', 'record', True
                 self.touch = set()
 
@@ -299,9 +306,7 @@ class Names:
     def packet_rows(self, cursors, label, sha, functions, ids):
         """Register rows from the command-packet headers of the walk's stored-through pointers, judged by the
         inventory's own stream rules."""
-        import inventory as inv
-
-        class Stream(inv.Unit):
+        class Stream(Rules):
             def __init__(self):
                 self.img, self.sites, self.found = {'label': label}, collections.Counter(), []
                 self.pk_cands, self.pk_pos, self.pk_end = [], collections.defaultdict(set), {}
@@ -311,7 +316,7 @@ class Names:
                 self.found.append((win, off, addr))
 
         unit, headers = Stream(), {}
-        rules = [r for r in (inv.packet_rule(r, self.cfg) for r in self.packets)
+        rules = [r for r in (packet_rule(r, self.cfg) for r in self.packets)
                  if matches(r['binaries'], ids)]
         for s in cursors:
             name = functions.get(s['function'], {}).get('name', '')
@@ -329,7 +334,7 @@ class Names:
                         any(re.fullmatch(f, name) for f in rule['exclude']) or \
                         rule['max_disp'] is not None and abs(disp) > rule['max_disp']:
                     continue
-                header = inv.packet_header(rule, word)
+                header = packet_header(rule, word)
                 if header is not None:
                     site = int(s['site'], 16)
                     headers[site] = (s['function'], name, s['site'], hex(word), rule['label'])
@@ -349,6 +354,15 @@ def constants(value):
     return [int(v, 16) for v in value.split('|') if v.startswith('0x')]
 
 
+def mips_elf(path):
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(20)
+    except OSError:
+        return False
+    return head[:4] == b'\x7fELF' and head[18:20] in (b'\0\x08', b'\x08\0')
+
+
 def platform_of(label):
     for part in label.replace('.', '/').split('/'):
         if part[:2].lower() == 'ip' and part[2:4].isdigit():
@@ -361,11 +375,12 @@ def tsv(path):
         return list(csv.DictReader(f, delimiter='\t', quoting=csv.QUOTE_NONE))
 
 
-def rows_of(directory, label, sha, names, path=None, callers=None):
+def rows_of(directory, label, sha, names, path=None, callers=None, sizes=None, user=False):
     """(device access rows, counts) of one binary's xref tables."""
     counts = collections.Counter()
     functions = {f['entry']: f for f in tsv(os.path.join(directory, 'functions.tsv'))}
     counts['unaddressed'] = sum(int(f['unplaced']) for f in functions.values())
+    name_fragments(functions, sizes or {})
     out, cursors, ids = [], [], (label, path or label)
     words, graphs, names.stored = collections.defaultdict(list), {}, []
     for s in tsv(os.path.join(directory, 'sites.tsv')):
@@ -398,7 +413,7 @@ def rows_of(directory, label, sha, names, path=None, callers=None):
             if passed:
                 row['callers'] = sorted(passed)
         row.update((k, s[k]) for k in ('bits', 'block') if s.get(k))
-        found = names.classify(row, platform_of(label), ids)
+        found = names.classify(row, platform_of(label), ids, user)
         out += found
         counts['device' if found else 'memory'] += 1
         if found:
@@ -420,6 +435,11 @@ def ghidra_dir(root, path):
     return os.path.join(root, WORK, 'xref', path)
 
 
+def heap_option(size):
+    # Ghidra's default 2G heap runs out on the largest objects, such as a 12 MB OpenGL driver
+    return ' --heap 14G' if size > 8 << 20 else ''
+
+
 def plan(a, root):
     """Write the list of files to walk: path inside the workspace, label, sha256, Ghidra switches."""
     import inventory as inv
@@ -431,9 +451,7 @@ def plan(a, root):
     else:
         cfg = json.load(open(os.path.join(root, 'tools', 'config', 'inventory-config.json'), encoding='utf-8'))
         for img in inv.scope(cfg):
-            fw = img.get('fw')
-            if img['group'].get('scan') is False or (not fw['arch'].startswith('mips') if fw else
-                                                     img['data'][:4] != b'\x7fELF'):
+            if not inv.walked(img):
                 continue
             if a.only and not any(fnmatch.fnmatch(img['label'], g) for g in a.only):
                 continue
@@ -452,20 +470,50 @@ def plan(a, root):
                 data = obj.read()
             sha, options = hashlib.sha256(data).hexdigest(), walk_options(rules, path)
             fw = img and img.get('fw')
+            sizes = {}
             if fw:
                 options = ('%s --flat --load %#x' % (options, fw['load'])).strip()
                 extra = [('function', '-', str(x)) for x in sorted(inv.firmware_entries(fw['arch'], data, fw['load']))]
             elif data[:4] == b'\x7fELF':
-                extra = elf_seeds(data, img, os.path.join(root, path))
+                extra = elf_seeds(data, img, os.path.join(root, path), sizes)
+                options = (options + heap_option(len(data))).strip()
             else:
                 extra = []
             f.write('%s\t%s\t%s\t%s\n' % (path, label, sha, options))
             write_seeds(root, label, path[len('root/'):] if path.startswith('root/') else path, sha,
                         None if fw else linked_gp(data), extra)
+            write_sizes(root, sha, sizes)
     return 0
 
 
-def elf_seeds(data, img, path):
+def write_sizes(root, sha, sizes):
+    """One binary's function sizes by name, which the merge needs to name what Ghidra splits off."""
+    os.makedirs(os.path.join(root, WORK, 'sizes'), exist_ok=True)
+    with open(os.path.join(root, WORK, 'sizes', sha + '.tsv'), 'w', encoding='utf-8') as f:
+        f.writelines('%s\t%d\n' % x for x in sorted(sizes.items()) if x[1])
+
+
+def read_sizes(root, sha):
+    path = os.path.join(root, WORK, 'sizes', sha + '.tsv')
+    if not os.path.isfile(path):
+        return {}
+    with open(path, encoding='utf-8') as f:
+        return {name: int(size) for name, size in (line.rstrip('\n').split('\t') for line in f)}
+
+
+def name_fragments(functions, sizes):
+    """Name each unnamed function inside the size of the named one before it: Ghidra ends a function at a jr
+    it cannot follow and makes the switch cases functions of their own."""
+    owner, end = '', 0
+    for entry, f in sorted(functions.items(), key=lambda x: int(x[0], 16)):
+        at = int(entry, 16)
+        if f['name']:
+            owner, end = f['name'], at + sizes.get(f['name'], 0)
+        elif at < end:
+            f['name'] = owner
+
+
+def elf_seeds(data, img, path, sizes=None):
     """Seed lines that make Ghidra see an ELF as the inventory does: its functions, the rest of its code,
     and the address halves it leaves unrelocated."""
     from elftools.elf.elffile import ELFFile
@@ -487,12 +535,21 @@ def elf_seeds(data, img, path):
             if name:
                 out.append(('hi16', sec.name[len('.rela'):], str(r['r_offset']), name, str(r['r_addend'])))
     functions, _ = inv.functions_of(img or {'group': {}, 'data': data}, inv.elf_of(data), path)
-    for name, (section, address, *_) in sorted(functions.items(), key=lambda kv: (kv[1][0], kv[1][1] or 0, kv[0])):
+    for name, (section, address, size, *_) in sorted(functions.items(), key=lambda kv: (kv[1][0], kv[1][1] or 0, kv[0])):
         sec = elf.get_section_by_name(section) if section else None
         if address is None or sec is None or not sec['sh_flags'] & 4:
             continue
+        if sizes is not None:
+            sizes[name] = size
         out.append(('function', section, str(address - sec['sh_addr']), name) if relocatable else
                    ('function', '-', str(address), name))
+    # a group may name functions without addresses; the symbol tables still give their extents
+    for sec in elf.iter_sections():
+        if sizes is None or sec['sh_type'] not in ('SHT_SYMTAB', 'SHT_DYNSYM'):
+            continue
+        for s in sec.iter_symbols():
+            if s['st_info']['type'] == 'STT_FUNC' and s['st_size'] and not sizes.get(s.name):
+                sizes[s.name] = s['st_size']
     # a linked kernel's one RWE segment makes Ghidra take its data for code, so name the code sections
     out.append(('fill',) + tuple(sec.name for sec in elf.iter_sections() if sec['sh_flags'] & 4))
     return out
@@ -657,18 +714,22 @@ def merge(a, root):
         for entry in defined.get((unit, callee), []):
             for window, _, label, name in calls:
                 callers[entry[1], callee, window].add('%s:%s' % (label, name))
+    done = {}
     for path, label, sha, *_ in entries:
         d = ghidra_dir(root, path[len('root/'):] if path.startswith('root/') else path)
         if not os.path.isfile(os.path.join(d, 'sites.tsv')):
             failed.append(label)
             continue
-        got, c = rows_of(d, label, sha, names, path[len('root/'):] if path.startswith('root/') else path, callers)
+        got, c = rows_of(d, label, sha, names, path[len('root/'):] if path.startswith('root/') else path, callers,
+                         read_sizes(root, sha),
+                         mips_elf(os.path.join(root, path)))
         rows += got
         counts.update(c)
+        done[label] = sha[:16]
     rows.sort(key=lambda r: (r['binary'], int(r['function'], 16), int(r['site'], 16), r.get('window', ''),
                              r['address'], r.get('offset', ''), r['value']))
-    meta = {'access_schema': 1, 'binaries': len(entries) - len(failed), 'failed': failed,
-            'counts': dict(sorted(counts.items()))}
+    meta = {'access_schema': 1, 'binaries': len(done), 'failed': failed, 'walked': done,
+            'config': walk_digest(cfg), 'counts': dict(sorted(counts.items()))}
     text = inventory_io.jsonl_text([meta] + rows)
     out = a.out or (os.path.join(root, 'generated', 'inventory', 'access.jsonl') if repo else None)
     if out:

@@ -36,6 +36,8 @@ bsp_d = { 0 = "getBits", 1 = "probeBits", 2 = "ShiftStream", 3 = "getBitsR", 4 =
 12 = { load = "LAV", store = "SAV", scale = 16, evidence = "used" }
 13 = { load = "LTV", store = "STV", scale = 16, evidence = "used" }
 14 = { load = "LTWV", store = "SWV", scale = 16, evidence = "used" }
+# No public name or load form: ST15 is our label.
+15 = { store = "ST15", scale = 16, evidence = "used" }
 
 [tables.compute]
 0 = { name = "VMULF", evidence = "used" }

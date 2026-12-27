@@ -75,13 +75,21 @@ class Rows(unittest.TestCase):
                         ('0xa0380004', 'absolute'),            # memory through its uncached alias
                         ('0x12345678', 'absolute'),            # plain memory
                         ('', 'mapping ge+0x40'),
+                        ('', 'unplaced ge'),
                         ('0x14000010', 'indexed'),             # a structure field that looks like a window
                         ('0x15000000', 'indexed')])            # a window's bare base: no register is known
             rows, counts = regaccess.rows_of(root, 'IP27/unix', 'ab' * 32, regaccess.Names(root, CFG))
         self.assertEqual([(r.get('window'), r.get('offset'), r['registers']) for r in rows],
                          [('CRIME', '0x8', []), (None, None, ['hub.pi_cpu_num[1]']), (None, None, []), ('ge', '0x40', []),
-                      (None, None, [])])
+                          ('ge', None, []), (None, None, [])])
         self.assertEqual((counts['memory'], counts['unaddressed']), (4, 2))
+
+    def test_a_user_address_of_a_mips_program_is_no_physical_register(self):
+        with tempfile.TemporaryDirectory() as root:
+            xref(root, [('0x14000010', 'absolute'), ('0xb4000010', 'absolute')])
+            names = regaccess.Names(root, CFG)
+            rows, _ = regaccess.rows_of(root, 'lockd.o', 'ab' * 32, names, user=True)
+        self.assertEqual([r['address'] for r in rows], ['0xb4000010'])
 
     def test_a_sent_number_outside_the_ranges_is_not_an_ioctl(self):
         with tempfile.TemporaryDirectory() as root:
@@ -169,6 +177,9 @@ class Preparing(unittest.TestCase):
             f.write(data)
             f.flush()
             lines = regaccess.elf_seeds(data, None, f.name)
+            sizes = {}
+            regaccess.elf_seeds(data, {'group': {'string_names': 'f'}, 'data': data}, f.name, sizes)
+        self.assertEqual(sizes['f'], 8)
         self.assertEqual(lines, [('hi16', '.text', '0', 'g', '4'), ('function', '.text', '0', 'f'), ('fill', '.text')])
 
     def test_a_pointer_passed_between_objects_is_seeded_and_walked_again(self):
@@ -192,6 +203,19 @@ class Preparing(unittest.TestCase):
                 self.assertEqual(f.read(), 'argument\t\\Qcallee\\E\ta0\tregs\t16\n')
             with open(os.path.join(root, regaccess.WORK, 'rewalk.tsv')) as f:
                 self.assertEqual(f.read().split('\t')[1], 'x.a(b.o)')
+
+
+class Fragments(unittest.TestCase):
+    def test_an_unnamed_function_inside_a_named_ones_size_takes_its_name(self):
+        functions = {e: {'name': n} for e, n in (('0x100', 'ioctl'), ('0x180', ''), ('0x200', ''), ('0x300', 'g'))}
+        regaccess.name_fragments(functions, {'ioctl': 0x100})
+        self.assertEqual([f['name'] for f in functions.values()], ['ioctl', 'ioctl', '', 'g'])
+
+
+class Heap(unittest.TestCase):
+    def test_only_a_large_object_gets_a_larger_heap(self):
+        self.assertEqual(regaccess.heap_option(2 << 20), '')
+        self.assertEqual(regaccess.heap_option(12 << 20), ' --heap 14G')
 
 
 class Seeds(unittest.TestCase):

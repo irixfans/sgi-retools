@@ -17,7 +17,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import analyze, cli  # noqa: E402
 from prom.schema import validate  # noqa: E402
-from prom.symbols import binary, code_document, elf, source  # noqa: E402
+from prom import elf  # noqa: E402
+from prom.symbols import binary, code_document, match, source  # noqa: E402
 
 BASE = 0xbfc00000
 V0, A0, A1, SP, RA = 2, 4, 5, 29, 31
@@ -176,6 +177,18 @@ class SourceTests(unittest.TestCase):
         self.assertIn(0x4321, by['helper'].consts)             # a file-local #define resolves
         self.assertEqual(by['beta'].strings[0][:4], 'beta')    # an old-style definition is a function too
 
+    def test_a_tree_around_the_prom_code_gives_the_same_names(self):
+        files = {'os/prom/lib/a.c': 'shared() { return 1; }\n', 'os/prom/IPXXprom/b.c': 'common() { return 2; }\n',
+                 'os/prom/IP22prom/c.c': 'board() { return 3; }\n', 'os/other/d.c': 'stray() { return 4; }\n'}
+        t = Tree(files, self)
+        for root in (t.root, os.path.join(t.root, 'os', 'prom')):
+            self.assertEqual({r.name for r in source.build(root).view({'ip22'}).routines}, {'shared', 'common', 'board'})
+
+    def test_a_tree_with_two_prom_sources_is_refused(self):
+        t = Tree({'one/IPXXprom/a.c': '', 'two/IPXXprom/a.c': ''}, self)
+        with self.assertRaisesRegex(ValueError, '2 PROM source trees'):
+            source.build(t.root)
+
     def test_assembly_entry_points_and_tables(self):
         t = Tree({'x.s': 'LEAF(spin)\n  jal other\n  j done\n  END(spin)\n  .data\nmsg: .asciiz "hello\\n"\n',
                   'y.c': 'int tbl[] = { "go", run_it, "go help", 0 };\nrun_it() { return 1; }\n'}, self)
@@ -184,6 +197,24 @@ class SourceTests(unittest.TestCase):
         self.assertEqual((spin.kind, spin.calls, spin.strings), ('asm', ('other', 'done'), ('hello\n',)))
         tbl = next(x for x in idx.tables if x.name == 'tbl')
         self.assertEqual(tbl.items, (('str', 'go'), ('id', 'run_it'), ('str', 'go help'), ('num', 0)))
+
+
+class OutvotedTests(unittest.TestCase):
+    def test_a_name_one_caller_gave_moves_to_what_the_other_callers_call(self):
+        idx = source.Index()
+        for name, calls in [('target', ())] + [('caller%d' % i, ('target',)) for i in range(5)]:
+            idx.routines.append(source.Routine(name, 'asm', (), calls, (), frozenset(), 10, None))
+        idx.finish()
+        odd, right = 0x100, 0x200
+        funcs = [binary.Func(a, 16, (), (), frozenset(), {}) for a in (odd, right)]
+        funcs += [binary.Func(0x1000 + 0x100 * i, 64, (), (odd if i == 0 else right,), frozenset(), {}) for i in range(5)]
+        m = match.Matcher(idx, None, funcs)
+        rid = {r.name: i for i, r in enumerate(m.rs)}
+        for i in range(5):
+            m.assign(0x1000 + 0x100 * i, rid['caller%d' % i], 'string-anchor', 0.9)
+        m.assign(odd, rid['target'], 'call-graph', 0.5)
+        m.move_outvoted()
+        self.assertEqual((odd in m.names, m.names[right].name), (False, 'target'))
 
 
 class BinaryTests(unittest.TestCase):
