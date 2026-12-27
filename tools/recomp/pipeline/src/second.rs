@@ -32,7 +32,8 @@ struct Segment {
 #[derive(Deserialize)]
 struct Region {
     address: String,
-    offset: String,
+    /// Null for a zero region, which has no bytes in the file.
+    offset: Option<String>,
     length: String,
 }
 
@@ -53,7 +54,8 @@ pub(crate) fn load_image(unpack: &Path, image: &str) -> Result<(Image, Vec<(Stri
         }
         // Regions say where each part of the file runs; rodata and data are not where the offsets suggest.
         for r in segment.regions {
-            let (offset, length) = (parse_hex(&r.offset)? as usize, parse_hex(&r.length)? as usize);
+            let Some(offset) = &r.offset else { continue };
+            let (offset, length) = (parse_hex(offset)? as usize, parse_hex(&r.length)? as usize);
             let part = bytes.get(offset..(offset + length).min(bytes.len())).context("region outside its segment")?;
             spans.push((parse_hex(&r.address)?, part.to_vec()));
         }
@@ -61,11 +63,13 @@ pub(crate) fn load_image(unpack: &Path, image: &str) -> Result<(Image, Vec<(Stri
     Ok((Image { spans }, files))
 }
 
-/// Gives a segment unpacked with no address the regions another manifest of the same image has for it.
+/// Gives a segment unpacked with no address, or an ELF payload unpacked whole, the regions another manifest
+/// of the same image has for it.
 pub(crate) fn place_segments(unpacked: &Path, known: &str) -> Result<()> {
     let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(unpacked)?)?;
     let known: serde_json::Value = serde_json::from_str(known)?;
-    let unplaced = |s: &serde_json::Value| s["load"].is_null() && s["regions"].as_array().is_none_or(Vec::is_empty);
+    let bare = |s: &serde_json::Value| s["regions"].as_array().is_none_or(Vec::is_empty);
+    let unplaced = |s: &serde_json::Value| bare(s) && (s["load"].is_null() || s["format"] == "elf");
     let segments = manifest["segments"].as_array_mut().context("manifest has no segments")?;
     if !segments.iter().any(unplaced) {
         return Ok(());
@@ -76,7 +80,11 @@ pub(crate) fn place_segments(unpacked: &Path, known: &str) -> Result<()> {
     for segment in manifest["segments"].as_array_mut().context("manifest has no segments")?.iter_mut().filter(|s| unplaced(s)) {
         let same = known["segments"].as_array().and_then(|all| all.iter().find(|k| k["file"] == segment["file"]));
         let regions = same.map(|k| k["regions"].clone()).filter(|r| r.as_array().is_some_and(|r| !r.is_empty()));
-        segment["regions"] = regions.with_context(|| format!("no address is known for segment {}", segment["file"]))?;
+        match regions {
+            Some(regions) => segment["regions"] = regions,
+            None if segment["load"].is_null() => bail!("no address is known for segment {}", segment["file"]),
+            None => {}
+        }
     }
     std::fs::write(unpacked, serde_json::to_string_pretty(&manifest)?)?;
     Ok(())
@@ -95,7 +103,8 @@ pub(crate) fn fall_through_alias_jumps(unpack: &Path, out: &Path, image: &str) -
         let mut bytes = std::fs::read(&path)?;
         let mut regions = Vec::new();
         for r in &segment.regions {
-            regions.push((parse_hex(&r.address)?, parse_hex(&r.offset)? as usize, parse_hex(&r.length)? as usize));
+            let Some(offset) = &r.offset else { continue };
+            regions.push((parse_hex(&r.address)?, parse_hex(offset)? as usize, parse_hex(&r.length)? as usize));
         }
         if regions.is_empty() {
             regions.push((parse_hex(segment.load.as_deref().context("segment has no address")?)?, 0, bytes.len()));
@@ -262,6 +271,24 @@ pub fn run(image: &config::Image, facts: &Facts, options: &Options) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_elf_payload_takes_the_known_regions_and_its_zero_region_has_no_bytes() {
+        let manifest = |regions: &str| {
+            format!(r#"{{"identity":{{"sha256":"a"}},"segments":[{{"file":"segments/elf.bin","load":"0x1000","format":"elf","regions":{regions}}}]}}"#)
+        };
+        let dir = std::env::temp_dir().join(format!("sgi-place-elf-{}.d", std::process::id()));
+        std::fs::create_dir_all(dir.join("segments")).unwrap();
+        std::fs::write(dir.join("segments/elf.bin"), [7; 16]).unwrap();
+        let path = dir.join("p.prom.json");
+        std::fs::write(&path, manifest("[]")).unwrap();
+        let known = manifest(r#"[{"address":"0x1000","offset":"0x0","length":"0x10","kind":"code"},{"address":"0x1010","offset":null,"length":"0x20","kind":"zero"}]"#);
+        place_segments(&path, &known).unwrap();
+        assert_eq!(load_image(&dir, "p").unwrap().0.spans, vec![(0x1000, vec![7; 16])]);
+        assert!(fall_through_alias_jumps(&dir, &dir.join("out"), "p").unwrap().is_empty());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("zero"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_flat_segment_takes_the_regions_known_for_the_same_image() {
         let manifest = |sha: &str, regions: &str| {
