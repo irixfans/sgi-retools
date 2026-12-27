@@ -152,8 +152,11 @@ public final class ReAccessWalk {
             // A caller whose argument is not a window pointer says nothing about the others.
             at.forEach((k, v) -> {
                 v.remove("");
+                // a caller that knows the offset says more than one that knows only the window
+                if (v.stream().anyMatch(s -> !s.startsWith(ReBlockEval.UNPLACED)))
+                    v.removeIf(s -> s.startsWith(ReBlockEval.UNPLACED));
                 Set<String> windows = new HashSet<>();
-                for (String s : v) windows.add(s.split(" ")[0].replace(ReBlockEval.UNPLACED, ""));
+                for (String s : v) windows.add(s.split(" ")[0]);
                 if (v.size() == 1) next.add("a " + k + " " + v.iterator().next());
                 // callers that pass different places in one window still pass that window
                 else if (windows.size() == 1) next.add("a " + k + " " + ReBlockEval.UNPLACED + windows.iterator().next() + " 0");

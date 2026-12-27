@@ -29,6 +29,7 @@ LOST = BASE + 0xa00
 LOCAL = BASE + 0xa80
 ONE, OTHER, EITHER = BASE + 0xb00, BASE + 0xb20, BASE + 0xb40
 ONWARD = BASE + 0xb60
+PLACED, MIXED = BASE + 0xb80, BASE + 0xba0
 SPLINTER = BASE + 0x9ac
 
 
@@ -305,6 +306,15 @@ def build():
     im.ret()
     im.function(ONWARD)
     im.sw(ZERO, A0, 0, None, rec=False)
+    im.jal(MIXED)
+    im.nop()
+    im.ret()
+    im.function(PLACED)                                    # a caller that knows the offset outweighs one that does not
+    im.jal(MIXED)
+    im.nop()
+    im.ret()
+    im.function(MIXED)
+    im.sw(ZERO, A0, 0, None, rec=False)
     im.ret()
     im.at(POOL)
     im.word(DEVICE + 0x200)
@@ -353,7 +363,8 @@ WANT = [(None, 4, '0x0', 'inferred', 'mapping regs+0x64'),
         (DEVICE + 0x334, 4, '0x0', 'inferred', 'absolute'),
         (None, 4, '?', 'inferred', 'unplaced unknown'),
         (None, 4, '0x0', 'inferred', 'unplaced regs'),
-        (None, 4, '0x0', 'inferred', 'unplaced regs')]
+        (None, 4, '0x0', 'inferred', 'unplaced regs'),
+        (None, 4, '0x0', 'inferred', 'mapping regs+0x110')]
 IOCTLS = [('0x123', 'handled'), ('0x124', 'handled'), ('0x130', 'boundary'), ('0x6d670002', 'sent'), ('0x6f640000', 'constant'),
           ('0x6f640001', 'constant')]
 # the stream's stores: value, then position, the pointer's furthest step and the displacement
@@ -366,7 +377,7 @@ def write(out):
     with open(os.path.join(out, 'flow.bin'), 'wb') as f:
         f.write(image_bytes(build()))
     with open(os.path.join(out, 'flow-functions.tsv'), 'w') as f:
-        f.write(''.join(hexa(a) + '\n' for a in (MAIN, CALLER, LEAF, SINK, POOLED, RULES, STREAM, ACCESS, LIKELY, HIGH, STRAY, LOOP, BACK, LINK, SLOT, BRANCHER, BRANCHED, HIGHSLOT, SWITCH, ALWAYS, DEAD, UNENTERED, RESTREAM, PIC, SEND, SENDS, SPLINTER, PARTIAL, LOST, LOCAL, LOCAL + 12, ONE, OTHER, EITHER, ONWARD))
+        f.write(''.join(hexa(a) + '\n' for a in (MAIN, CALLER, LEAF, SINK, POOLED, RULES, STREAM, ACCESS, LIKELY, HIGH, STRAY, LOOP, BACK, LINK, SLOT, BRANCHER, BRANCHED, HIGHSLOT, SWITCH, ALWAYS, DEAD, UNENTERED, RESTREAM, PIC, SEND, SENDS, SPLINTER, PARTIAL, LOST, LOCAL, LOCAL + 12, ONE, OTHER, EITHER, ONWARD, PLACED, MIXED))
                 + 'literals %s\n' % hexa(POOL) + 'data %s\n' % hexa(TABLE)
                 + ''.join('word %s\n' % hexa(STUB + i) for i in (0, 4)))
     with open(os.path.join(out, 'flow-seeds.tsv'), 'w') as f:
@@ -376,6 +387,7 @@ def write(out):
         f.write('argument\tFUN_%x\ta0\tregs\t128\n' % LOST)
         f.write('argument\tFUN_%x\ta0\tregs\t256\n' % ONE)
         f.write('argument\tFUN_%x\ta0\tregs\t264\n' % OTHER)
+        f.write('argument\tFUN_%x\ta0\tregs\t272\n' % PLACED)
         f.write('gp\t%d\n' % (POOL | 0xffffffff00000000))
         f.write('field\t(?:FUN_%x)\t656\t4\tfield\t0\n' % RULES)
         f.write('global\t.lit8\t8\t\tglobal\t0\n')
