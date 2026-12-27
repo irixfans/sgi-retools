@@ -322,10 +322,18 @@ def board_key(parts):
     return None if parts[0] in SHARED_DIRS or len(parts) == 1 else 'program'
 
 
+def prom_root(root):
+    """The PROM code directory in root. Shared code is told by its path from there, so a wider tree would lose it."""
+    found = [d for d, dirs, _ in os.walk(root) if 'IPXXprom' in dirs]
+    if len(found) > 1 and root not in found:
+        raise ValueError('--source holds %d PROM source trees; name one of them' % len(found))
+    return root if root in found or not found else found[0]
+
+
 def build(*roots):
     """Index every .c and .s file under each root, tagging each with the board or platform its path names."""
     idx = Index()
-    for root in roots:
+    for root in map(prom_root, roots):
         for d, dirs, files in os.walk(root):
             dirs.sort()
             rel = [] if d == root else os.path.relpath(d, root).split(os.sep)

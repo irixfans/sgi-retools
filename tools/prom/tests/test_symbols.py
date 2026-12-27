@@ -177,6 +177,18 @@ class SourceTests(unittest.TestCase):
         self.assertIn(0x4321, by['helper'].consts)             # a file-local #define resolves
         self.assertEqual(by['beta'].strings[0][:4], 'beta')    # an old-style definition is a function too
 
+    def test_a_tree_around_the_prom_code_gives_the_same_names(self):
+        files = {'os/prom/lib/a.c': 'shared() { return 1; }\n', 'os/prom/IPXXprom/b.c': 'common() { return 2; }\n',
+                 'os/prom/IP22prom/c.c': 'board() { return 3; }\n', 'os/other/d.c': 'stray() { return 4; }\n'}
+        t = Tree(files, self)
+        for root in (t.root, os.path.join(t.root, 'os', 'prom')):
+            self.assertEqual({r.name for r in source.build(root).view({'ip22'}).routines}, {'shared', 'common', 'board'})
+
+    def test_a_tree_with_two_prom_sources_is_refused(self):
+        t = Tree({'one/IPXXprom/a.c': '', 'two/IPXXprom/a.c': ''}, self)
+        with self.assertRaisesRegex(ValueError, '2 PROM source trees'):
+            source.build(t.root)
+
     def test_assembly_entry_points_and_tables(self):
         t = Tree({'x.s': 'LEAF(spin)\n  jal other\n  j done\n  END(spin)\n  .data\nmsg: .asciiz "hello\\n"\n',
                   'y.c': 'int tbl[] = { "go", run_it, "go help", 0 };\nrun_it() { return 1; }\n'}, self)

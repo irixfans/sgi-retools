@@ -375,7 +375,7 @@ def main(argv=None):
     s.add_argument('--stereo-o2', action='store_true', help='write O2 chimes as interleaved stereo WAV')
     s = sub.add_parser('symbols', help='name the routines and tables of an image from a source tree')
     s.add_argument('image')
-    s.add_argument('--source', required=True, help='directory of C and assembly source to take names from (the PROM code, not a whole OS tree)')
+    s.add_argument('--source', required=True, help='directory of C and assembly source to take names from: the PROM code, or a tree that holds it')
     s.add_argument('--out', help='output directory (default .cache/prom/<sha256 prefix>)')
     s.add_argument('--load', help='load address of a flat segment that names none (default: voted from the calls)')
     s.add_argument('--board', help='board whose source may name routines, e.g. ip22 (default: the PROM index row of the image)')

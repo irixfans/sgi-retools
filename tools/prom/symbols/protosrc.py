@@ -7,7 +7,7 @@ import re
 from collections import defaultdict
 
 from . import protos
-from .source import _strip
+from .source import _strip, prom_root
 
 _DEF = [
     # return type on the line above the name, or on the same line; both at the start of a line
@@ -40,7 +40,7 @@ class Tree:
     def __init__(self, *roots):
         self.defs = defaultdict(list)       # name -> [(relative path, ret, params, kr)]
         self.typedefs = {}
-        for root in roots:
+        for root in map(prom_root, roots):
             for base, _, files in os.walk(root):
                 for f in sorted(files):
                     if not f.endswith(('.c', '.h')):
