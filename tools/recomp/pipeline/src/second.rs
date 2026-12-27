@@ -82,9 +82,8 @@ pub(crate) fn place_segments(unpacked: &Path, known: &str) -> Result<()> {
     Ok(())
 }
 
-/// Copies the unpacked segments to `out` for the decompiler, with jumps to a routine's own uncached alias
-/// falling through. The checker keeps the originals: that code runs uncached while it rewrites the TLB, which a
-/// consumer of the rewritten units has to arrange itself.
+/// Copies the segments to `out` with jumps into a routine's own uncached alias falling through. Running that
+/// code uncached while it rewrites the TLB is left to whoever uses the rewritten units.
 pub(crate) fn fall_through_alias_jumps(unpack: &Path, out: &Path, image: &str) -> Result<Vec<u64>> {
     let listing = format!("{image}.prom.json");
     let listing_in = unpack.join(&listing);

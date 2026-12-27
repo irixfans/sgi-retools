@@ -20,9 +20,8 @@ impl Image {
     }
 }
 
-/// A routine switches to uncached execution by jumping to the next instruction through KSEG1. The decompiler
-/// takes that for a call and loses the rest, so make the jump fall through. `code` sits at `base`; the addresses of
-/// the jumps removed are returned.
+/// The decompiler takes a jump to the next instruction through KSEG1 (going uncached) for a call and loses the
+/// rest, so make it fall through. Returns the addresses of the jumps removed from `code`, which sits at `base`.
 pub fn fall_through_alias_jumps(code: &mut [u8], base: u64) -> Vec<u64> {
     let mut known: HashMap<u32, u64> = HashMap::new();
     let mut patched = Vec::new();

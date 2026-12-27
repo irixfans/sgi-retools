@@ -132,10 +132,7 @@ public class CallArguments extends GhidraScript {
         return given;
     }
 
-    /**
-     * A later o32 pass merges two argument words into one 8-byte value, which only %ll reads. So a format with no
-     * %ll fixes the arguments, as long as each of its conversions is one this script knows.
-     */
+    // Without %ll, which alone reads a merged 8-byte pair, a format of known conversions fixes the arguments.
     private boolean allNarrow(String format) {
         if (currentProgram.getDefaultPointerSize() != 4 || format.contains("ll")) {
             return false;
