@@ -81,7 +81,7 @@ class Rows(unittest.TestCase):
             rows, counts = regaccess.rows_of(root, 'IP27/unix', 'ab' * 32, regaccess.Names(root, CFG))
         self.assertEqual([(r.get('window'), r.get('offset'), r['registers']) for r in rows],
                          [('CRIME', '0x8', []), (None, None, ['hub.pi_cpu_num[1]']), (None, None, []), ('ge', '0x40', []),
-                          ('ge', None, []), (None, None, [])])
+                          ('ge', None, []), ('BOARD', None, [])])
         self.assertEqual((counts['memory'], counts['unaddressed']), (4, 2))
 
     def test_a_user_address_of_a_mips_program_is_no_physical_register(self):
@@ -219,6 +219,16 @@ class Heap(unittest.TestCase):
 
 
 class Seeds(unittest.TestCase):
+    def test_a_return_at_no_known_offset_keeps_its_window(self):
+        cfg = {'bases': [{'type': 'return', 'function': 'map', 'window': 'PIO', 'offset': None}]}
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, 'tools', 'config'))
+            with open(os.path.join(root, 'tools', 'config', 'inventory-config.json'), 'w') as f:
+                json.dump(cfg, f)
+            regaccess.write_seeds(root, 'x.o', 'x.o', 'a')
+            with open(os.path.join(root, regaccess.WORK, 'seeds', 'a.tsv')) as f:
+                self.assertIn('return\tmap\t$any:PIO\t0\n', f.readlines())
+
     def test_a_binary_gets_the_rules_that_name_it(self):
         cfg = {'gp_literals': [{'binaries': ['*IP27'], 'sections': ['.sdata']}],
                'bases': [{'type': 'argument', 'function': 'f', 'reg': 4, 'window': 'HUB', 'binaries': ['*IP27']},

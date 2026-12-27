@@ -156,7 +156,7 @@ class Names:
                 continue
             if lo <= a < hi:
                 # a bare base plus an unknown index: the index may be the whole register offset
-                return (None, None) if indexed and a == lo else (name, a - lo + offset)
+                return (name, None) if indexed and a == lo else (name, a - lo + offset)
         return None
 
     def unalias(self, window, offset):
@@ -249,8 +249,8 @@ class Names:
         device = device and (uncached or not indexed)
         row['registers'] = names
         if hit:
-            if hit[0] is None:
-                return [dict(row, registers=[])]
+            if hit[1] is None:    # the window is known and the offset is not
+                return [] if hit[0] in self.memory else [dict(row, window=hit[0], how='unplaced', registers=[])]
             return self.place(row, *hit)
         # the uncached alias of memory is not a device, such as a PROM's variables
         if not device and any(lo <= physical_of(address) < hi for lo, hi, plat in self.ram if plat == platform):
@@ -611,8 +611,10 @@ def write_seeds(root, label, path, sha, gp=None, extra=()):
         sizes = '|'.join(sorted({'8' if load == 'ld' else '4' for load in b.get('loads', [])}))
         if kind == 'argument' and 4 <= int(b['reg']) <= 7:
             lines.append(('argument', b['function'], 'a%d' % (int(b['reg']) - 4), b['window'], str(num(offset))))
-        elif kind == 'return' and offset is not None:
-            lines.append(('return', b['function'], b['window'], str(num(offset))))
+        elif kind == 'return':
+            # a null offset is a mapping routine: the caller chose where in the window the pointer lands
+            window = b['window'] if offset is not None else '$any:' + b['window']
+            lines.append(('return', b['function'], window, str(num(offset or 0))))
         elif kind == 'field':
             for size in (sizes or '4|8').split('|'):   # no `loads`: the replay takes either
                 lines.append(('field', names_of(b), str(num(b['disp'])), size, b['window'], str(num(offset))))
