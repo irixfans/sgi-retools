@@ -546,6 +546,16 @@ class Publish(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(['validate', os.path.join(gen, 'blob.img.code.json')]), 0)
 
+    def test_a_facts_row_with_an_empty_name_withdraws_the_name(self):
+        t = self.target('a')
+        fw, at = self.facts(t, lambda at: self.routine(at, 'gamma_leaf', name=''))
+        self.assertEqual(self.publish(t).returncode, 0)
+        with open(os.path.join(fw, 'ip32', 'generated', 'blob.img.code.json')) as f:
+            row = {x['address']['address']: x for x in json.load(f)['functions']}[at['gamma_leaf']['address']]
+        number = int(at['gamma_leaf']['address'], 16)
+        self.assertEqual((row['name'], row['name_kind'], row['method']), ('fn_%x' % number, 'placeholder', 'address'))
+        self.assertIn(' unnamed_%x(' % number, row['prototype'])
+
     def test_a_draft_keeps_the_facts_it_is_given_and_adds_source_prototypes(self):
         t = self.target('a')
         fw, at = self.facts(t, lambda at: self.routine(at, 'gamma_leaf', name='make_constant', why='returns a constant'))

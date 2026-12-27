@@ -1,7 +1,7 @@
 """Prototypes for an image's routines: parse them, check them against the calling-convention evidence of abi.py,
 derive one from the evidence alone, and write the code-file fields. The facts file (one TOML per image, keyed by its
 sha256) holds [[routine]] and [[data]] rows settled by hand or from source; "source" prototypes are held out when
-their address hashes into the held-out tenth. A prototype the instructions contradict is an error and publish refuses it."""
+their address hashes into the held-out tenth. A [[routine]] row whose name is "" withdraws the map's name. A prototype the instructions contradict is an error and publish refuses it."""
 import hashlib
 import json
 import re
@@ -334,7 +334,11 @@ def annotate(functions, stats, facts, header, guess=False):
         key = (seg, int(addr, 16))
         e, abi = ev[(seg, int(addr, 16))]
         fact = routines.get(key, {})
-        if fact.get('name') and fact['name'] != f.get('name'):
+        if fact.get('name') == '':      # withdrawn: the row is left as one nothing named
+            for k in ('name', 'aliases', 'departures'):
+                f.pop(k, None)
+            f.update(method='address', confidence=0, grade='unknown')
+        elif fact.get('name') and fact['name'] != f.get('name'):
             conf = fact.get('confidence', 100)
             f.update(name=fact['name'], method='facts', confidence=conf, grade='inferred' if conf >= 50 else 'unknown')
             f.pop('aliases', None)
