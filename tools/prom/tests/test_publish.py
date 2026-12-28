@@ -18,7 +18,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
-from prom import cli, publish  # noqa: E402
+from prom import catalog, cli, publish  # noqa: E402
 import fixtures as fx  # noqa: E402
 from test_symbols import C_SOURCE, Tree, link, sample_blob  # noqa: E402
 
@@ -230,6 +230,16 @@ class PublishTests(unittest.TestCase):
             second.join()
         with open(os.path.join(t, 'software', 'firmware', 'generated-index.json')) as f:
             self.assertEqual([e['image'] for e in json.load(f)['images']], ['a.img', 'b.img'])
+
+    def test_a_failed_cache_write_keeps_the_old_copy_and_leaves_no_temp_file(self):
+        path = os.path.join(self.tmp.name, 'cache', 'index.json')
+        catalog.save(path, b'old')
+        with mock.patch.object(catalog.os, 'replace', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                catalog.save(path, b'new')
+        with open(path, 'rb') as f:
+            self.assertEqual(f.read(), b'old')
+        self.assertEqual(os.listdir(os.path.dirname(path)), ['index.json'])
 
 
 if __name__ == '__main__':

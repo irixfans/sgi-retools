@@ -1,11 +1,25 @@
 """The published PROM index (prom/index.json beside the images), cached so lookups work offline."""
 import json
 import os
+import tempfile
 import urllib.request
 
 CACHE = os.path.join('.cache', 'prom', 'index.json')
 URL = 'https://origami-dist.irix.fans/prom/index.json'
 FIELDS = ('board', 'version', 'rev', 'part', 'kind', 'name', 'size', 'sha256')
+
+
+def save(path, data):
+    """Write data to path in one rename: a concurrent reader sees the old file or the whole new one, never a partial one."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + '.')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def rows(path=None, refresh=False, warn=lambda m: None, fetch=True):
@@ -18,9 +32,7 @@ def rows(path=None, refresh=False, warn=lambda m: None, fetch=True):
             with urllib.request.urlopen(URL, timeout=20) as r:
                 body = r.read()
             json.loads(body)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, 'wb') as f:
-                f.write(body)
+            save(path, body)
         except (OSError, ValueError) as e:
             warn('PROM index not fetched (%s)' % e)
     if not os.path.isfile(path) and not explicit:

@@ -76,10 +76,8 @@ def fetch(row, warn):
             data = r.read()
     if hashlib.sha256(data).hexdigest() != row['sha256']:
         raise PublishError('%s: sha256 does not match the PROM index' % row['name'])
-    os.makedirs(CACHE, exist_ok=True)
     if not os.path.isfile(path):
-        with open(path, 'wb') as f:
-            f.write(data)
+        catalog.save(path, data)
     return data
 
 
