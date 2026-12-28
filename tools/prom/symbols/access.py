@@ -226,15 +226,17 @@ class _Routine:
 
 
 def gather(img, funcs, declared=None):
-    """(uses, bases) of one unit: uses is {(address, stride, width, weak)} of the accesses at addresses the code works
+    """(uses, bases, block) of one unit: uses is {(address, stride, width, weak)} of the accesses at addresses the code works
     out, stride 0 for one place, and bases the addresses it builds. funcs is [(address, size, link address)], declared
-    {address: {argument: [(offset, width)]}} from the prototypes."""
+    {address: {argument: [(offset, width)]}} from the prototypes, block the (routine, argument) pairs that move
+    blocks."""
     runs, entry = {}, {}
     for addr, size, link in funcs:
         start = (addr - img.base) // 4
         runs[addr] = _Routine(img, start, min(start + size // 4, len(img.words))).run()
         entry[addr & 0xffffffff] = entry[link & 0xffffffff] = addr
     uses, bases, summary = set(), set(), defaultdict(set)
+    block = set()
     alias = {}      # (routine, call): (value, length) the call's result holds a copy of
     returns = {}    # routine: (argument, offset, length) its result is a copy of
 
@@ -288,7 +290,7 @@ def gather(img, funcs, declared=None):
                     returns[addr] = copy[0][0][1], copy[0][1], copy[1]
         if before == (len(uses), sum(map(len, summary.values())), len(alias), len(returns)):
             break
-    return uses, bases
+    return uses, bases, block
 
 
 def items(uses, lo, hi, edges, closed):
@@ -361,7 +363,7 @@ def pad(doc, ready, refs, pointed=()):
             a = int(r['address']['address'], 16) if r else img.base + img.size
             e = a + int(r['size'], 16) if r else a
             spans = [(at, a, None)] if at < a else []
-            if r and r['type'].startswith('unsigned char') and not r.get('accessed') and r['name_kind'] == 'placeholder':
+            if r and r['type'].startswith('unsigned char') and r['name_kind'] == 'placeholder':
                 spans.append((a, e, r))
             for x, y, row in spans:
                 zero = not any(img.data[x - img.base:y - img.base])
@@ -372,6 +374,7 @@ def pad(doc, ready, refs, pointed=()):
                                'name_kind': 'placeholder'}
                         fresh.append(row)
                     row.update(type='char[%d]' % (y - x), padding=True)
+                    row.pop('accessed', None)
                 text = False
             if r:
                 text = r['type'].startswith('char[') and not r.get('padding')
@@ -380,10 +383,11 @@ def pad(doc, ready, refs, pointed=()):
     doc['data'].sort(key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
 
 
-def apply(doc, ready, refs, pointed=(), declared=None):
+def apply(doc, ready, refs, pointed=(), declared=None, follow=False):
     """Retype the data rows of the code file from the accesses, splitting a row whose parts differ and adding rows for
     accessed bytes that have none. ready is [(unit, image)], pointed {(segment, address)} of other objects' starts. A
-    row the accesses prove carries accessed: true."""
+    row the accesses prove carries accessed: true. follow fills only what that left, with what chains of pointers reach."""
+    from . import pointsto       # it builds on this module's routine walk
     rows = defaultdict(list)
     for r in doc['data']:
         rows[r['address']['segment']].append(r)
@@ -395,7 +399,7 @@ def apply(doc, ready, refs, pointed=(), declared=None):
                  for f in doc['functions'] if f['address']['segment'] == seg and f.get('size')]
         if not funcs:
             continue
-        uses, bases = gather(img, funcs, declared)
+        uses, bases, block = gather(img, funcs, declared)
         mine = sorted(rows[seg], key=lambda r: int(r['address']['address'], 16))
         span = lambda r: (int(r['address']['address'], 16), int(r['address']['address'], 16) + int(r['size'], 16))
         lo, hi = max(a + z for a, z, _ in funcs), img.base + img.size
@@ -405,6 +409,12 @@ def apply(doc, ready, refs, pointed=(), declared=None):
         for r in mine:
             if r['name_kind'] == 'own' or r['type'].startswith(KEPT):
                 shut.update(range(*span(r)))
+        if follow:
+            uses, targets = pointsto.gather(img, funcs, lo, edges, block)
+            uses = {(a, s, w, False) for a, s, w in uses}
+            edges = sorted(set(edges) | targets)
+            shut.update(x for r in mine if r.get('accessed') for x in range(*span(r)))
+            shut.update(x for s, a in pointed if s == seg for x in range(a, a + 4))
         found = items(uses, lo, hi, edges, lambda a, w: any(x in shut for x in range(a, a + w)))
         out, covered = [], set()
 
@@ -432,9 +442,10 @@ def apply(doc, ready, refs, pointed=(), declared=None):
             at = a
             pieces = []
             for b, n, w in runs + [(e, 0, 0)]:
-                if b > at:          # what no access shows keeps what was known of it
-                    fits = not at % old and not (b - at) % old
-                    pieces.append((at, b - at, typ if fits else 'unsigned char', False))
+                if b > at:          # what no access shows keeps what was known of it, where whole elements are left
+                    up, down = min(at + -at % old, b), b - b % old
+                    down = max(down, up)
+                    pieces += [(x, y - x, t, False) for x, y, t in ((at, up, 'unsigned char'), (up, down, typ), (down, b, 'unsigned char')) if y > x]
                 if n:
                     pieces.append((b, n, TYPES[w], True))
                 at = b + n

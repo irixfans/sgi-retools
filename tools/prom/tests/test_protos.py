@@ -437,7 +437,7 @@ class Data(unittest.TestCase):
 
 class Accessed(unittest.TestCase):
     """Data rows take the width the instructions use."""
-    def rows(self, items, funcs, data, typ='unsigned char', declared=None, pad=False):
+    def rows(self, items, funcs, data, typ='unsigned char', declared=None, pad=False, follow=False):
         code, at = assemble(items)
         img = binary.Image(binary.Unit('seg', BASE, code.ljust(0x100, b'\0') + bytes(0x100), None))
         starts = [at[f] for f in funcs] + [len(code)]
@@ -445,6 +445,8 @@ class Accessed(unittest.TestCase):
                'data': [{'address': {'segment': 'seg', 'address': hex(BASE + a)}, 'size': hex(n), 'type': '%s[%d]' % (typ, n),
                          'name': 'd', 'name_kind': 'placeholder'} for a, n in data]}
         access.apply(doc, [(img.unit, img)], {}, declared={BASE + at[f]: v for f, v in (declared or {}).items()})
+        if follow:
+            access.apply(doc, [(img.unit, img)], {}, follow=True)
         if pad:
             access.pad(doc, [(img.unit, img)], {})
         return [(int(r['address']['address'], 16) - BASE, r['type'], r.get('accessed', False)) for r in doc['data']]
@@ -472,6 +474,12 @@ class Accessed(unittest.TestCase):
         items = [('label', 'f'), *ret()]
         got = self.rows(items, ['f'], [(0x100, 8)], pad=True)
         self.assertIn((0x100, 'char[8]', False), got)
+
+    def test_a_pointer_kept_in_memory_types_what_it_leads_to(self):
+        items = [('label', 'main'), lui(T0, BASE >> 16), addiu(T0, T0, 0x120), lui(T1, (BASE >> 16) + 1), i_type(0x2b, T1, T0, 0),
+                 ('jal', 'f'), NOP, *ret(),
+                 ('label', 'f'), lui(T1, (BASE >> 16) + 1), i_type(0x23, T1, T0, 0), i_type(0x25, T0, V0, 2), *ret()]
+        self.assertIn((0x122, 'unsigned short', True), self.rows(items, ['main', 'f'], [(0x120, 8)], follow=True))
 
     def test_a_byte_row_read_through_an_argument_takes_the_fields_widths(self):
         items = [('label', 'main'), lui(A0, BASE >> 16), ('jal', 'f'), addiu(A0, A0, 0x100), *ret(),

@@ -253,6 +253,19 @@ def refit(doc, ready, refs, found):
     return changed
 
 
+def retarget(doc, rows):
+    """Point each pointer row's target_row at the data row that now holds its target."""
+    starts = defaultdict(list)
+    for r in doc['data']:
+        starts[r['address']['segment']].append(int(r['address']['address'], 16))
+    for r in rows:
+        if r['target_kind'] == 'data':
+            mine = starts[r['segment']]
+            k = bisect(mine, int(r['target'], 16))
+            if k:
+                r['target_row'] = '0x%x' % mine[k - 1]
+
+
 def complete(an, doc, stats, tables, alone=False, header=None):
     """(pointer rows, left) for the code document, whose data list it extends in place: rows at the targets of the pointers the
     image stores to its data, typed rows for the tables, strings in the gaps and element types. tables is the prom
@@ -366,6 +379,10 @@ def complete(an, doc, stats, tables, alone=False, header=None):
     rows, final = pointers.find(an, doc, alone)
     while refit(doc, ready, refs, rows):
         rows, final = pointers.find(an, doc, alone)
+    # after the pointers, so that what a pointer reaches never decides what is a pointer
+    words = {(r['segment'], int(r['address'], 16)) for r in rows}
+    access.apply(doc, ready, refs, words, follow=True)
+    retarget(doc, rows)
     access.pad(doc, ready, refs, {(r['segment'], int(r[k], 16)) for r in rows for k in ('address', 'target')})
     final = dict(final, **{k: v for k, v in left.items() if k == 'at no data row'})
     if cut:
