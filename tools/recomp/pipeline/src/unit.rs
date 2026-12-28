@@ -23,6 +23,9 @@ pub struct Access {
     /// Ghidra's type of the value, when it is a pointer.
     #[serde(rename = "type")]
     pub ty: Option<String>,
+    /// Ghidra read it as a signed integer, so it prints no cast where one is widened.
+    #[serde(default)]
+    pub signed: bool,
 }
 
 /// The CP0 registers Ghidra reads and writes as plain variables.
@@ -625,7 +628,7 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
         let size = access.size;
         let known = globals.iter().find(|g| hex(&g.address) == address && g.size == size && !g.ty.starts_with("undefined"));
         let pointer = access.ty.as_deref().map(|t| c_type(t, size));
-        if let Some(ty) = pointer.or_else(|| known.map(|g| c_type(&g.ty, size))).or_else(|| sized(size as u32, signed).map(str::to_owned)) {
+        if let Some(ty) = pointer.or_else(|| known.map(|g| c_type(&g.ty, size))).or_else(|| sized(size as u32, signed || access.signed).map(str::to_owned)) {
             define(id, &ty, address);
         }
     }
@@ -679,13 +682,17 @@ mod tests {
         let signatures = BTreeMap::new();
         let ctx = Context { signatures: &signatures, volatile: &[(0xbf00_0000, 0xbfc0_0000)], types: None, pointer_bytes: 4 };
         let globals = [global("UNK_bf000038", "0xbf000038", "undefined8", 8), global("DAT_81000000", "0x81000000", "undefined", 1)];
-        let access = |a: &str, size| Access { address: a.into(), size, ty: None };
+        let access = |a: &str, size| Access { address: a.into(), size, ty: None, signed: false };
         let accesses = [access("0xbf000038", 8), access("0x81000000", 4), access("0x81000010", 2)];
         let c = "void me(void) { uRambf000038 = _DAT_81000000 + iRam0000000081000010 + lRam81000020 + uRegister00000f0; }";
         let unit = build(&ctx, "me", c, &globals, &accesses);
         assert!(unit.contains("#define uRambf000038 (*(volatile __typeof__(ulonglong) *)0xbf000038U)"));
         assert!(unit.contains("#define _DAT_81000000 (*(__typeof__(uint) *)0x81000000U)"));
         assert!(unit.contains("#define iRam0000000081000010 (*(__typeof__(short) *)0x81000010U)"));
+        // A name that says nothing of sign takes the one Ghidra read it with.
+        let accesses = [Access { signed: true, ..access("0x81000004", 4) }];
+        let unit = build(&ctx, "me", "void me(void) { x = (long)_DAT_81000004; }", &[], &accesses);
+        assert!(unit.contains("#define _DAT_81000004 (*(__typeof__(int) *)0x81000004U)"));
         // Taking an address needs no width.
         let unit = build(&ctx, "me", "void me(void) { x = DAT_b4000000._4_4_; }", &[], &[]);
         assert!(unit.contains("#define DAT_b4000000 (*(__typeof__(undefined) *)0xb4000000U)"));
@@ -767,7 +774,7 @@ mod tests {
     fn a_global_that_holds_a_pointer_keeps_its_pointer_type() {
         let signatures = BTreeMap::new();
         let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 4 };
-        let access = Access { address: "0x81000000".into(), size: 4, ty: Some("code *".into()) };
+        let access = Access { address: "0x81000000".into(), size: 4, ty: Some("code *".into()), signed: false };
         let unit = build(&ctx, "me", "void me(void) { (*_DAT_81000000)(); }", &[], &[access]);
         assert!(unit.contains("#define _DAT_81000000 (*(__typeof__(code *) *)0x81000000U)"));
     }

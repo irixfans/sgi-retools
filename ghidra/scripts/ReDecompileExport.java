@@ -28,6 +28,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -463,6 +464,7 @@ public class ReDecompileExport extends GhidraScript {
     private List<Map<String, Object>> accesses(HighFunction high) {
         Map<Address, Integer> widest = new TreeMap<>();
         Map<Address, String> pointers = new TreeMap<>();
+        Set<Address> signed = new HashSet<>();
         if (high != null) {
             java.util.Iterator<PcodeOpAST> ops = high.getPcodeOps();
             while (ops.hasNext()) {
@@ -471,9 +473,9 @@ public class ReDecompileExport extends GhidraScript {
                 int first = op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.BRANCH
                     || op.getOpcode() == PcodeOp.CBRANCH ? 1 : 0;
                 for (int i = first; i < op.getNumInputs(); i++) {
-                    access(widest, pointers, op.getInput(i));
+                    access(widest, pointers, signed, op.getInput(i));
                 }
-                access(widest, pointers, op.getOutput());
+                access(widest, pointers, signed, op.getOutput());
             }
         }
         List<Map<String, Object>> out = new ArrayList<>();
@@ -481,6 +483,9 @@ public class ReDecompileExport extends GhidraScript {
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("address", hex(address));
             row.put("size", size);
+            if (signed.contains(address)) {
+                row.put("signed", true);
+            }
             if (pointers.containsKey(address)) {
                 row.put("type", pointers.get(address));
             }
@@ -489,9 +494,13 @@ public class ReDecompileExport extends GhidraScript {
         return out;
     }
 
-    private void access(Map<Address, Integer> widest, Map<Address, String> pointers, Varnode v) {
+    private void access(Map<Address, Integer> widest, Map<Address, String> pointers, Set<Address> signed,
+            Varnode v) {
         if (v != null && v.getAddress().isMemoryAddress()) {
             widest.merge(v.getAddress(), v.getSize(), Math::max);
+            if (v.getHigh() != null && v.getHigh().getDataType() instanceof AbstractSignedIntegerDataType) {
+                signed.add(v.getAddress());
+            }
             if (v.getHigh() != null && v.getHigh().getDataType() instanceof Pointer) {
                 pointers.put(v.getAddress(), v.getHigh().getDataType().getDisplayName());
             }
