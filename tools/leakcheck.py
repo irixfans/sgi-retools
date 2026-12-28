@@ -8,11 +8,10 @@
 Run it from the workspace root. Exit status: 0 clean, 1 hit (each printed as
 file:line or commit with the matched text), 2 tool error.
 
-The patterns that need no secret are built in and name no host: a link into a
-forge repository (https://HOST/jamesb/REPO/src/..., /raw/, /commit/, /issues/
-and so on, whatever HOST is), a /scratch/ or /storage/ path, the home
-directory of the account that works on these repositories, and a path into
-the IRIX source tree (irix-<release>-src, stand/arcs/). A workspace links
+The patterns that need no secret are built in and name no private host: the address
+of a jamesb/ or irixfans/ repository (https, ssh or git@) on any host but GitHub,
+a /scratch/ or /storage/ path, the home directory of the account that works on
+these repositories, and a path into the IRIX source tree (irix-<release>-src, stand/arcs/). A workspace links
 to its sibling repositories in plain words, never with a forge URL.
 
 Patterns that would name the internal host itself are not stored in this
@@ -48,10 +47,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import _layout  # noqa: E402
 
-# Built-in patterns: (label, regex). None names a host.
+# Built-in patterns: (label, regex). None names a private host.
 BUILTIN = [
-    ('forge repository link',
-     r'https?://[^/\s)>"\']+/jamesb/[A-Za-z0-9._-]+/(?:src|raw|commit|compare|pulls?|issues|releases|wiki|actions)\b'),
+    # any host but GitHub, where these owners are public
+    ('forge repository address',
+     r'(?:(?:https?|ssh)://(?!(?:[^/@\s]+@)?(?:[\w-]+\.)?github(?:usercontent)?\.com[/:])[^/\s)>"\']+/'
+     r'|\bgit@(?!github\.com:)[\w.-]+:)(?:jamesb|irixfans)/[\w.-]+'),
     ('internal storage path', r'(?<![\w.~-])/(?:scratch|storage)/'),
     ('home directory of the working account', r'(?<![\w.~-])/home/jamesb\b'),
     ('agent scratch path', r'(?<![\w.~-])/tmp/claude'),

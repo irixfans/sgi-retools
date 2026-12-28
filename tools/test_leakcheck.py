@@ -70,7 +70,7 @@ class BuiltinTest(LeakTest):
         self.commit()
         r = self.leak()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("docs/a.md:1: forge repository link", r.stdout)
+        self.assertIn("docs/a.md:1: forge repository address", r.stdout)
         self.assertNotIn("forge.example.test", r.stdout + r.stderr)
 
     def test_other_forge_link_shapes_fail(self):
@@ -79,6 +79,25 @@ class BuiltinTest(LeakTest):
                 self.write("docs/a.md", "https://h.example.test/jamesb/odsy/%s\n" % tail)
                 self.commit(tail)
                 self.assertEqual(self.leak().returncode, 1)
+
+    def test_private_forge_repository_addresses_fail(self):
+        for url in ("https://h.example.test/irixfans/keyring",
+                    "https://h.example.test/irixfans/odsy/src/branch/main/x",
+                    "ssh://git@h.example.test/irixfans/odsy.git",
+                    "git@h.example.test:jamesb/odsy.git"):
+            with self.subTest(url=url):
+                self.write("docs/a.md", url + "\n")
+                self.commit(url.rsplit("/", 1)[-1])
+                self.assertEqual(self.leak().returncode, 1)
+
+    def test_public_github_addresses_are_clean(self):
+        self.write("docs/a.md", "https://github.com/irixfans/odsy/blob/main/README.md\n"
+                                "https://raw.githubusercontent.com/irixfans/odsy/main/x\n"
+                                "ssh://git@github.com/irixfans/odsy.git\n"
+                                "git@github.com:irixfans/odsy.git\n")
+        self.commit()
+        r = self.leak()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_plain_text_cross_reference_is_clean(self):
         self.write("docs/a.md", "see the kudzu repository, software/kernel/page.md page.\n"
@@ -213,7 +232,7 @@ class RangeTest(LeakTest):
         self.assertEqual(self.leak().returncode, 0)
         r = self.leak("--range", "%s..HEAD" % base)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("%s a.md: forge repository link" % bad[:12], r.stdout)
+        self.assertIn("%s a.md: forge repository address" % bad[:12], r.stdout)
         self.assertEqual(self.leak("--range", "%s..%s" % (base, base)).returncode, 0)
 
     def test_range_checks_messages(self):
