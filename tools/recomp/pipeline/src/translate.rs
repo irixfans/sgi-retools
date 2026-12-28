@@ -176,7 +176,8 @@ pub fn cause(log: &str) -> String {
 pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &Path, jobs: usize) -> Result<()> {
     let ghidra = work.join("ghidra");
     let results: Results = serde_json::from_str(&std::fs::read_to_string(ghidra.join("results.json"))?)?;
-    let export: Export = serde_json::from_str(&std::fs::read_to_string(ghidra.join("decompile.json")).context("run the ghidra stage first")?)?;
+    let mut export: Export = serde_json::from_str(&std::fs::read_to_string(ghidra.join("decompile.json")).context("run the ghidra stage first")?)?;
+    unit::widen(export.functions.iter_mut().filter_map(|f| Some((f.c.as_deref()?, &mut f.globals))).collect());
     let loaded = load_image(&work.join("unpack"), &image.image)?.0;
     let sources = sources(&export.functions, |a| loaded.word(a))?;
     // The decompiled header can differ from the recorded prototype, and callers must match it.
