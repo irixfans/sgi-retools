@@ -10,7 +10,13 @@ cache=${RECOMP_CACHE:-/scratch/origami/rerecomp/cargo}
 root=${RECOMP_ROOT:-/scratch/origami/rerecomp}
 engine=${RE_ENGINE:-podman}
 image=localhost/recomp-check:$(cat "$here/Containerfile" "$here/../typecheck/sysroot.sh" | sha256sum | cut -c1-16)
-"$engine" image exists "$image" || "$engine" build -t "$image" -f "$here/Containerfile" "$here/.."
+if ! "$engine" image exists "$image"; then
+    "$engine" build -t "$image" -f "$here/Containerfile" "$here/.."
+    # older recipes go, so that the shared store holds one; a tag in use stays
+    "$engine" images --format '{{.Tag}}' localhost/recomp-check | grep -Ex '[0-9a-f]{16}' | while read -r tag; do
+        [ "localhost/recomp-check:$tag" = "$image" ] || "$engine" rmi "localhost/recomp-check:$tag" || :
+    done
+fi
 mkdir -p "$cache/home" "$cache/check-target"
 exec "$engine" run --rm --userns=keep-id --security-opt label=disable --memory 16g --memory-swap 16g \
     -v "$here:/src" -v "$cache:/cache" -v "$root:$root" -w /src -e HOME=/tmp -e CARGO_HOME=/cache/home \

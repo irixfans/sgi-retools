@@ -38,7 +38,24 @@ fn image_of(name: &str, files: &[(&str, &str)], work: &Path) -> Result<String> {
     if !Command::new("podman").args(["build", "-q", "-t", &image]).arg(&context).status()?.success() {
         bail!("building the {name} image failed");
     }
+    remove_replaced(name, &image)?;
     Ok(image)
+}
+
+/// Older recipes of an image, so that the shared store holds one of each. Hand-made tags stay.
+fn replaced<'a>(listed: &'a str, current: &str) -> Vec<&'a str> {
+    listed.lines().filter(|t| *t != current && t.len() == 16 && t.bytes().all(|b| b.is_ascii_hexdigit())).collect()
+}
+
+fn remove_replaced(name: &str, image: &str) -> Result<()> {
+    let repository = format!("localhost/{name}");
+    let listed = Command::new("podman").args(["images", "--format", "{{.Tag}}", &repository]).output()?;
+    let current = image.rsplit(':').next().unwrap_or_default();
+    for tag in replaced(&String::from_utf8_lossy(&listed.stdout), current) {
+        // podman refuses while a container still uses it, and the next build tries again
+        Command::new("podman").args(["rmi", &format!("{repository}:{tag}")]).status()?;
+    }
+    Ok(())
 }
 
 /// Runs a container without network, with `dir` as `/w`.
@@ -316,6 +333,12 @@ fn defines(rs: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_image_replaces_the_older_content_tags_only() {
+        let listed = "00000000000000aa\n00000000000000bb\ncheck\nkeep\n";
+        assert_eq!(replaced(listed, "00000000000000bb"), ["00000000000000aa"]);
+    }
 
     #[test]
     fn callers_keep_an_old_signature_only_for_its_result() {
