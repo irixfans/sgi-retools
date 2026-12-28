@@ -8,11 +8,11 @@ from bisect import bisect
 from collections import defaultdict
 
 from .. import layouts
-from . import access, data_span, pointers, prepare, regions, settle, units
+from . import access, data_span, pointers, prepare, protos, regions, settle, units
 
 CAP = 0x100             # bytes a row at a pointer target takes when nothing after it says where it ends
 MIN_TEXT = 4            # characters of a string a gap is searched for
-PRINTABLE = frozenset(range(32, 127)) | {9, 10, 13}
+PRINTABLE = frozenset(range(32, 127)) | {9, 10, 13, 27}        # escape sequences are text
 
 
 def _text(b):
@@ -253,7 +253,7 @@ def refit(doc, ready, refs, found):
     return changed
 
 
-def complete(an, doc, stats, tables, alone=False):
+def complete(an, doc, stats, tables, alone=False, header=None):
     """(pointer rows, left) for the code document, whose data list it extends in place: rows at the targets of the pointers the
     image stores to its data, typed rows for the tables, strings in the gaps and element types. tables is the prom
     file's. The pointers are found again against the final rows."""
@@ -362,10 +362,11 @@ def complete(an, doc, stats, tables, alone=False):
                 if typ != r['type']:
                     r['type'] = typ
     doc['data'] = sorted((r for rs in rows.values() for r in rs), key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
-    access.apply(doc, ready, refs, set(fresh))
+    access.apply(doc, ready, refs, set(fresh), protos.declared(doc['functions'], header) if header else None)
     rows, final = pointers.find(an, doc, alone)
     while refit(doc, ready, refs, rows):
         rows, final = pointers.find(an, doc, alone)
+    access.pad(doc, ready, refs, {(r['segment'], int(r[k], 16)) for r in rows for k in ('address', 'target')})
     final = dict(final, **{k: v for k, v in left.items() if k == 'at no data row'})
     if cut:
         final.update({'rows cut at %d bytes' % CAP: len(cut), 'bytes past a cut row': sum(cut)})

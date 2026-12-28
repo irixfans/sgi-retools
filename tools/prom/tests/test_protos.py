@@ -437,14 +437,16 @@ class Data(unittest.TestCase):
 
 class Accessed(unittest.TestCase):
     """Data rows take the width the instructions use."""
-    def rows(self, items, funcs, data, typ='unsigned char'):
+    def rows(self, items, funcs, data, typ='unsigned char', declared=None, pad=False):
         code, at = assemble(items)
         img = binary.Image(binary.Unit('seg', BASE, code.ljust(0x100, b'\0') + bytes(0x100), None))
         starts = [at[f] for f in funcs] + [len(code)]
         doc = {'functions': [{'address': {'segment': 'seg', 'address': hex(BASE + a)}, 'size': hex(b - a)} for a, b in zip(starts, starts[1:])],
                'data': [{'address': {'segment': 'seg', 'address': hex(BASE + a)}, 'size': hex(n), 'type': '%s[%d]' % (typ, n),
                          'name': 'd', 'name_kind': 'placeholder'} for a, n in data]}
-        access.apply(doc, [(img.unit, img)], {})
+        access.apply(doc, [(img.unit, img)], {}, declared={BASE + at[f]: v for f, v in (declared or {}).items()})
+        if pad:
+            access.pad(doc, [(img.unit, img)], {})
         return [(int(r['address']['address'], 16) - BASE, r['type'], r.get('accessed', False)) for r in doc['data']]
 
     def test_a_table_walked_to_an_end_pointer_is_words_over_its_whole_extent(self):
@@ -457,6 +459,19 @@ class Accessed(unittest.TestCase):
         items = [('label', 'f'), lui(T0, BASE >> 16), addiu(T0, T0, 0x100), ('label', 'loop'), i_type(0x23, T0, V0, 0),
                  addiu(T0, T0, 4), ('bnez', V0, 'loop'), NOP, *ret()]
         self.assertEqual(self.rows(items, ['f'], [(0x108, 4)], 'char'), [(0x100, 'unsigned int[2]', True), (0x108, 'char[4]', False)])
+
+    def test_a_struct_prototype_types_fields_no_routine_reads(self):
+        header = protos.Header('struct _S { unsigned int a; unsigned short b; unsigned short c; char *d; }; typedef struct _S S;')
+        functions = [{'address': {'segment': 'seg', 'address': hex(BASE)}, 'prototype': 'void f(S *a0)'}]
+        declared = {'f': protos.declared(functions, header)[BASE]}
+        items = [('label', 'main'), lui(A0, BASE >> 16), ('jal', 'f'), addiu(A0, A0, 0x100), *ret(), ('label', 'f'), *ret()]
+        self.assertEqual(self.rows(items, ['main', 'f'], [(0x100, 12)], declared=declared),
+                         [(0x100, 'unsigned int', True), (0x104, 'unsigned short[2]', True), (0x108, 'unsigned int', True)])
+
+    def test_zeros_nothing_reads_are_marked_as_padding(self):
+        items = [('label', 'f'), *ret()]
+        got = self.rows(items, ['f'], [(0x100, 8)], pad=True)
+        self.assertIn((0x100, 'char[8]', False), got)
 
     def test_a_byte_row_read_through_an_argument_takes_the_fields_widths(self):
         items = [('label', 'main'), lui(A0, BASE >> 16), ('jal', 'f'), addiu(A0, A0, 0x100), *ret(),

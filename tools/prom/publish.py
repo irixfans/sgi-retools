@@ -135,7 +135,7 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     protos.name_unnamed(code)
     validate_routines(code)
     validate(code)
-    ptrs, _ = datarows.complete(an, code, stats, prom['tables'], alone) if parsed or alone else pointers.find(an, code)
+    ptrs, _ = datarows.complete(an, code, stats, prom['tables'], alone, parsed[1] if parsed else None) if parsed or alone else pointers.find(an, code)
     promote_pointed_tails(code, ptrs)
     validate_pointers(ptrs)
     out = {name + '.prom.json': line_json(prom), name + '.code.json': line_json(code),

@@ -72,7 +72,7 @@ class Header:
     """The type names a header defines: typedefs (with what simple ones stand for), struct, union and enum tags."""
 
     def __init__(self, text=''):
-        self.typedefs, self.tags = {}, set()
+        self.typedefs, self.tags, self.bodies = {}, set(), {}
         text = _STRIP.sub(' ', text)
         for line in text.splitlines():
             if line.lstrip().startswith('#') and not re.match(r'\s*#\s*(define\s+\w+\s+\S|ifndef|define\s+\w+\s*$|endif|ifdef|if|else)', line):
@@ -90,6 +90,9 @@ class Header:
         for p in parts:
             for kind, tag in re.findall(r'\b(struct|union|enum)\s+([A-Za-z_]\w*)', p):
                 self.tags.add((kind, tag))
+            m = re.match(r'\s*(?:typedef\s+)?struct\s+(\w+)\s*\{([^{}]*)\}', p)
+            if m:
+                self.bodies[m.group(1)] = m.group(2)
             if re.match(r'\s*typedef\b', p):
                 head = re.sub(r'\{.*\}', '', p, flags=re.S)
                 m = re.search(r'\(\s*\*\s*([A-Za-z_]\w*)\s*\)', head) or re.search(r'([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*$', head)
@@ -113,6 +116,30 @@ class Header:
                 out += inner
             else:
                 out.append(t)
+        return out
+
+    def fields(self, spec):
+        """[(offset, width)] of a struct's members under 32-bit natural alignment, or None when the header does not
+        lay it out in base types and pointers."""
+        spec = self.flat(spec)
+        if not spec or spec[0] != 'struct' or spec[1] not in self.bodies:
+            return None
+        out, at = [], 0
+        for decl in filter(str.strip, self.bodies[spec[1]].split(';')):
+            m = re.fullmatch(r'\s*((?:\w+\s+)*?\w+)([\s*]+)(\w+)\s*(?:\[\s*(\d+)\s*\])?\s*', decl)
+            if not m:
+                return None
+            base = self.flat(m.group(1).split())
+            if '*' in m.group(2) or base and '*' in base:
+                width = 4
+            elif not base or 'struct' in base or 'union' in base:
+                return None
+            else:
+                width = 1 if 'char' in base else 2 if 'short' in base else 8 if base.count('long') == 2 or 'double' in base else 4
+            for _ in range(int(m.group(4) or 1)):
+                at = -(-at // width) * width
+                out.append((at, width))
+                at += width
         return out
 
     def slots(self, spec, abi):
@@ -236,6 +263,18 @@ def parse(text, header):
     if peek() is not None:
         raise FactsError('text after the declaration in %r' % text)
     return Proto(Param(ret_spec, stars, None), name, params, variadic)
+
+
+def declared(functions, header):
+    """{routine address: {argument: [(offset, width)]}} of the parameters whose prototype points at a laid-out struct."""
+    out = {}
+    for f in functions:
+        if 'prototype' in f:
+            for k, p in enumerate(parse(f['prototype'], header).params[:4]):
+                fields = header.fields(p.spec) if p.stars == 1 else None
+                if fields:
+                    out.setdefault(int(f['address']['address'], 16), {})[k] = fields
+    return out
 
 
 def layout(proto, header, abi):

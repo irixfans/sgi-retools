@@ -1,6 +1,7 @@
 """The width of every data byte the code reads or writes. Each routine is run over its control flow with registers that
 are a constant, an argument, a call's result or a stack address, plus a stride when the address walks; accesses through
 an argument are carried to the callers that pass an address, and through a block copy to what was copied. apply() gives those bytes data rows of the width the instructions use."""
+from bisect import bisect_left
 from collections import defaultdict
 from math import gcd
 
@@ -224,9 +225,10 @@ class _Routine:
         return [(at, width, i in copies) for i, (at, width, _, _) in sorted(self.accesses.items())]
 
 
-def gather(img, funcs):
+def gather(img, funcs, declared=None):
     """(uses, bases) of one unit: uses is {(address, stride, width, weak)} of the accesses at addresses the code works
-    out, stride 0 for one place, and bases the addresses it builds. funcs is [(address, size, link address)]."""
+    out, stride 0 for one place, and bases the addresses it builds. funcs is [(address, size, link address)], declared
+    {address: {argument: [(offset, width)]}} from the prototypes."""
     runs, entry = {}, {}
     for addr, size, link in funcs:
         start = (addr - img.base) // 4
@@ -247,6 +249,8 @@ def gather(img, funcs):
             uses.add((off & 0xffffffff, stride, width, weak))
         elif sym != 'sp' and sym[0] == 'a' and -FAR < off < FAR:
             summary[owner].add((sym[1], off, stride, width, weak))
+    for addr, args in (declared or {}).items():
+        summary[addr] |= {(k, off, 0, width, False) for k, fields in args.items() for off, width in fields}
     facts = {addr: r.facts() for addr, r in runs.items()}
     for addr, r in runs.items():
         bases |= r.bases
@@ -340,7 +344,43 @@ def _join_rows(rows, starts):
     return out
 
 
-def apply(doc, ready, refs, pointed=()):
+def pad(doc, ready, refs, pointed=()):
+    """Mark the bytes nothing reads that need no swap: all zeros, or the tail a string leaves before a word boundary.
+    pointed is {(segment, address)} of the pointers' targets and the pointer words."""
+    for unit, img in ready:
+        seg = unit.segment
+        ends = [int(f['address']['address'], 16) + int(f['size'], 16) for f in doc['functions']
+                if f['address']['segment'] == seg and f.get('size')] if img is not None else []
+        if not ends:
+            continue
+        mine = sorted((r for r in doc['data'] if r['address']['segment'] == seg), key=lambda r: int(r['address']['address'], 16))
+        aimed = sorted(a for s, a in pointed if s == seg)
+        used = lambda a, e: bisect_left(aimed, a) != bisect_left(aimed, e)
+        at, text, fresh = max(ends), False, []
+        for r in mine + [None]:
+            a = int(r['address']['address'], 16) if r else img.base + img.size
+            e = a + int(r['size'], 16) if r else a
+            spans = [(at, a, None)] if at < a else []
+            if r and r['type'].startswith('unsigned char') and not r.get('accessed') and r['name_kind'] == 'placeholder':
+                spans.append((a, e, r))
+            for x, y, row in spans:
+                zero = not any(img.data[x - img.base:y - img.base])
+                tail = text and y - x < 4 and not y % 4
+                if y <= img.base + img.size and (zero or tail) and not (tail and not zero and used(x, y)):
+                    if row is None:
+                        row = {'address': {'segment': seg, 'address': '0x%x' % x}, 'size': '0x%x' % (y - x), 'name': 'pad_%08x' % x,
+                               'name_kind': 'placeholder'}
+                        fresh.append(row)
+                    row.update(type='char[%d]' % (y - x), padding=True)
+                text = False
+            if r:
+                text = r['type'].startswith('char[') and not r.get('padding')
+                at = max(at, e)
+        doc['data'] += fresh
+    doc['data'].sort(key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
+
+
+def apply(doc, ready, refs, pointed=(), declared=None):
     """Retype the data rows of the code file from the accesses, splitting a row whose parts differ and adding rows for
     accessed bytes that have none. ready is [(unit, image)], pointed {(segment, address)} of other objects' starts. A
     row the accesses prove carries accessed: true."""
@@ -355,7 +395,7 @@ def apply(doc, ready, refs, pointed=()):
                  for f in doc['functions'] if f['address']['segment'] == seg and f.get('size')]
         if not funcs:
             continue
-        uses, bases = gather(img, funcs)
+        uses, bases = gather(img, funcs, declared)
         mine = sorted(rows[seg], key=lambda r: int(r['address']['address'], 16))
         span = lambda r: (int(r['address']['address'], 16), int(r['address']['address'], 16) + int(r['size'], 16))
         lo, hi = max(a + z for a, z, _ in funcs), img.base + img.size
