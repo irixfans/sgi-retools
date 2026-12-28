@@ -11,7 +11,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
@@ -56,7 +59,8 @@ class PublishTests(unittest.TestCase):
     @staticmethod
     def tree(target):
         out = {}
-        for d, _, files in os.walk(target):
+        for d, dirs, files in os.walk(target):
+            dirs[:] = [x for x in dirs if x != '.cache']      # the index lock lives here, not in the output
             for n in files:
                 with open(os.path.join(d, n), 'rb') as f:
                     out[os.path.relpath(os.path.join(d, n), target)] = f.read()
@@ -203,6 +207,29 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(self.publish(t, ['--image', 'blob.img']).returncode, 0)
         with open(os.path.join(t, 'software', 'firmware', 'generated-index.json')) as f:
             self.assertEqual([e['image'] for e in json.load(f)['images']], ['blob.img'])
+
+    def test_parallel_index_writes_keep_both_entries(self):
+        t = self.target('a')
+        real_scan = publish.scan
+
+        def slow_scan(*args):      # holds the window between read and write open long enough for the second writer
+            time.sleep(0.3)
+            return real_scan(*args)
+
+        def add(name):
+            entry = {'image': name, 'family': 'ip32', 'sha256': hashlib.sha256(name.encode()).hexdigest()}
+            publish.write_index(t, {(name, entry['sha256']): entry}, set())
+
+        with mock.patch.object(publish, 'scan', slow_scan):
+            first = threading.Thread(target=add, args=('a.img',))
+            first.start()
+            time.sleep(0.1)
+            second = threading.Thread(target=add, args=('b.img',))
+            second.start()
+            first.join()
+            second.join()
+        with open(os.path.join(t, 'software', 'firmware', 'generated-index.json')) as f:
+            self.assertEqual([e['image'] for e in json.load(f)['images']], ['a.img', 'b.img'])
 
 
 if __name__ == '__main__':

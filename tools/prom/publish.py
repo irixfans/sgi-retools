@@ -4,6 +4,7 @@ Per image: <family>/generated/<image>.prom.json (segments, tables, strings) and 
 source tree), plus one generated-index.json. No segment or asset bytes, no timestamps, no paths, and no source file
 name or text are written: the symbols step keeps only routine names, and a final scan refuses to write any output
 that carries a path or a source file's name."""
+import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ from .symbols import code_document, corrections, datarows, kinds_by_segment, lay
 
 ROOT = os.path.join('software', 'firmware')
 INDEX = 'generated-index.json'
+LOCK = os.path.join('.cache', 'prom', INDEX + '.lock')     # under .cache, so the lock file stays out of the tracked tree
 CORRECTIONS = 'corrections'     # <family>/corrections/<image>.toml: boundary corrections the map takes (symbols/corrections.py)
 # <family>/corrections/<image>.facts.toml and <image>.types.h: names, prototypes and data the code file takes (symbols/protos.py)
 SETTINGS = 'promkit.toml'        # <family>/promkit.toml: prototypes = "derived" gives an image with no facts what build gives it
@@ -213,6 +215,29 @@ def write(path, text):
         f.write(text)
 
 
+def write_index(target, mine, paths):
+    """Merge this run's entries into the index. The lock covers the read too, so parallel publishes keep each other's rows."""
+    fw = os.path.join(target, ROOT)
+    os.makedirs(os.path.dirname(os.path.join(target, LOCK)), exist_ok=True)
+    with open(os.path.join(target, LOCK), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        entries = {}
+        try:
+            with open(os.path.join(fw, INDEX), encoding='utf-8') as f:
+                entries = {(e['image'], e['sha256']): e for e in json.load(f)['images']}
+        except (OSError, ValueError, KeyError):
+            pass
+        entries.update(mine)
+        index = {'schema': 'sgi-prom-index', 'version': 1,
+                 'images': sorted(entries.values(), key=lambda e: (e['family'] or '', e['image'], e['sha256']))}
+        text = line_json(index)
+        scan(text, paths, (), INDEX)
+        # a reader never sees a half-written index: rename, not an in-place write
+        with open(os.path.join(fw, INDEX + '.tmp'), 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+        os.replace(os.path.join(fw, INDEX + '.tmp'), os.path.join(fw, INDEX))
+
+
 def command(args, rows, warn=lambda m: print('promkit: ' + m, file=sys.stderr)):
     """Publish into args.target. rows is the PROM index's rows (the full dicts, URL included). Returns the status."""
     target = os.path.abspath(args.target)
@@ -229,13 +254,7 @@ def command(args, rows, warn=lambda m: print('promkit: ' + m, file=sys.stderr)):
     names = forbidden_names(source.prom_root(src))
     wanted = {b.lower() for b in args.board} if args.board else None
     only = set(args.image or ())
-    old = {}
-    try:
-        with open(os.path.join(fw, INDEX), encoding='utf-8') as f:
-            old = {(e['image'], e['sha256']): e for e in json.load(f)['images']}
-    except (OSError, ValueError, KeyError):
-        pass
-    entries, status = dict(old), 0
+    entries, status = {}, 0
     for row in sorted(rows, key=lambda r: (r['board'], r['name'])):
         if wanted and row['board'] not in wanted:
             continue
@@ -265,9 +284,5 @@ def command(args, rows, warn=lambda m: print('promkit: ' + m, file=sys.stderr)):
             write(os.path.join(fw, family, 'generated', fname), text)
         entries[key] = entry
         print('%s/generated/%s' % (family, name))
-    index = {'schema': 'sgi-prom-index', 'version': 1,
-             'images': sorted(entries.values(), key=lambda e: (e['family'] or '', e['image'], e['sha256']))}
-    text = line_json(index)
-    scan(text, paths, (), INDEX)
-    write(os.path.join(fw, INDEX), text)
+    write_index(target, entries, paths)
     return status
