@@ -475,6 +475,18 @@ class Accessed(unittest.TestCase):
         got = self.rows(items, ['f'], [(0x100, 8)], pad=True)
         self.assertIn((0x100, 'char[8]', False), got)
 
+    def test_strings_too_short_for_a_row_follow_the_string_before_them(self):
+        code, _ = assemble([('label', 'f'), *ret()])
+        img = binary.Image(binary.Unit('seg', BASE, code.ljust(0x100, b'\0') + b'long\0\0\0\0A1\0\0', None))
+        doc = {'functions': [{'address': {'segment': 'seg', 'address': hex(BASE)}, 'size': hex(len(code))}],
+               'data': [{'address': {'segment': 'seg', 'address': hex(BASE + 0x100)}, 'size': '0x8', 'type': 'char[8]', 'name': 's', 'name_kind': 'placeholder'}]}
+        access.pad(doc, [(img.unit, img)], {})
+        self.assertEqual([(r['size'], r['type'], r.get('padding', False)) for r in doc['data']][-1], ('0x4', 'char[4]', False))
+
+    def test_a_data_fact_keeps_its_reason(self):
+        fact = {'segment': 'seg', 'address': hex(BASE), 'size': '0x4', 'type': 'char[4]', 'name': 'd', 'why': 'loaded with lbu'}
+        self.assertEqual(protos.data_list([], ({}, [fact]), protos.Header(''))[0]['why'], 'loaded with lbu')
+
     def test_a_pointer_kept_in_memory_types_what_it_leads_to(self):
         items = [('label', 'main'), lui(T0, BASE >> 16), addiu(T0, T0, 0x120), lui(T1, (BASE >> 16) + 1), i_type(0x2b, T1, T0, 0),
                  ('jal', 'f'), NOP, *ret(),

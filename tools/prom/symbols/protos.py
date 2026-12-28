@@ -438,6 +438,8 @@ def data_list(stats, facts, header):
     for seg, a, n, t, name, kind in sorted(out):
         row = {'address': {'segment': seg, 'address': '0x%x' % a}, 'size': '0x%x' % n, 'type': t, 'name': name, 'name_kind': kind}
         flag = refs[seg].writable(a, n, t.startswith('char[')) if seg in refs else None
+        if (seg, a) in hand and hand[seg, a][1].get('why'):
+            row['why'] = hand[seg, a][1]['why']
         rows.append(row if flag is None else dict(row, writable=flag))
     return rows
 

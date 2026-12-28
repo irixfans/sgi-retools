@@ -346,8 +346,14 @@ def _join_rows(rows, starts):
     return out
 
 
+def _texts(data):
+    """Whether the bytes are nothing but NUL-terminated strings, as short as one character."""
+    return data[-1:] == b'\0' and all(c == 0 or 32 <= c < 127 or c in (9, 10, 13, 27) for c in data)
+
+
 def pad(doc, ready, refs, pointed=()):
-    """Mark the bytes nothing reads that need no swap: all zeros, or the tail a string leaves before a word boundary.
+    """Mark the bytes that need no swap: all zeros, the tail a string leaves before a word boundary, and the strings too
+    short to have a row that follow another string.
     pointed is {(segment, address)} of the pointers' targets and the pointer words."""
     for unit, img in ready:
         seg = unit.segment
@@ -375,7 +381,16 @@ def pad(doc, ready, refs, pointed=()):
                         fresh.append(row)
                     row.update(type='char[%d]' % (y - x), padding=True)
                     row.pop('accessed', None)
-                text = False
+                    text = False
+                elif text and y <= img.base + img.size and _texts(img.data[x - img.base:y - img.base]):
+                    if row is None:
+                        row = {'address': {'segment': seg, 'address': '0x%x' % x}, 'size': '0x%x' % (y - x), 'name': 'str_%08x' % x,
+                               'name_kind': 'placeholder'}
+                        fresh.append(row)
+                    row.update(type='char[%d]' % (y - x))
+                    row.pop('accessed', None)
+                else:
+                    text = False
             if r:
                 text = r['type'].startswith('char[') and not r.get('padding')
                 at = max(at, e)
