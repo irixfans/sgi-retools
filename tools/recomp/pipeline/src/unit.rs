@@ -514,6 +514,17 @@ pub fn unsigned_chars(c: &str, code: &[u32]) -> String {
     out
 }
 
+/// How many bytes of `name` the pieces taken of it reach, as in `name._3_1_`.
+fn pieces_end(c: &str, name: &str) -> u64 {
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let end = |(at, _): (usize, &str)| {
+        let mut parts = c[at + name.len()..].strip_prefix("._")?.splitn(3, '_');
+        let (offset, size) = (parts.next()?.parse::<u64>().ok()?, parts.next()?.parse::<u64>().ok()?);
+        (!c[..at].ends_with(word)).then_some(offset + size)
+    };
+    c.match_indices(name).filter_map(end).max().unwrap_or(0)
+}
+
 /// What one unit may refer to.
 pub struct Context<'a> {
     /// Every exported function's name and C signature.
@@ -579,7 +590,13 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     for g in globals {
         let printed = printed(&g.name);
         if let Some(name) = used.get(printed.as_str()).filter(|n| !ctx.signatures.contains_key(*n)) {
-            define(name, &c_type(&g.ty, g.size), hex(&g.address));
+            // Ghidra can size a symbol at one byte and still address its fourth, and `(byte)x` needs the whole.
+            let end = if g.ty.starts_with("undefined") { pieces_end(c, name) } else { 0 };
+            let ty = match end.checked_next_power_of_two() {
+                Some(width @ 2..=8) if end > g.size => format!("undefined{width}"),
+                _ => c_type(&g.ty, g.size),
+            };
+            define(name, &ty, hex(&g.address));
             declared.insert(*name);
         }
     }
@@ -718,6 +735,16 @@ mod tests {
         for name in ["HWREna", "cop0_reg21", "cop0_reg22", "Debug", "DEPC", "PerfCnt", "DESAVE"] {
             assert!(unit.contains(&format!("extern volatile unsigned long long {name};")), "{name}");
         }
+    }
+
+    #[test]
+    fn an_untyped_global_is_as_wide_as_the_pieces_taken_of_it() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 8 };
+        let globals = [global("DAT_81000000", "0x81000000", "undefined", 1)];
+        let c = "void me(void) { x = (byte)DAT_81000000; DAT_81000000._3_1_ = x; }";
+        let unit = build(&ctx, "me", c, &globals, &[]);
+        assert!(unit.contains("#define DAT_81000000 (*(__typeof__(undefined4) *)0x81000000UL)"));
     }
 
     #[test]
