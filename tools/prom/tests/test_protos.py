@@ -556,6 +556,14 @@ class Publish(unittest.TestCase):
         self.assertEqual((row['name'], row['name_kind'], row['method']), ('fn_%x' % number, 'placeholder', 'address'))
         self.assertIn(' unnamed_%x(' % number, row['prototype'])
 
+    def test_a_facts_row_naming_what_the_matcher_guessed_still_applies(self):
+        t = self.target('a')
+        fw, at = self.facts(t, lambda at: self.routine(at, 'beta', name='beta'))
+        self.assertEqual(self.publish(t).returncode, 0)
+        with open(os.path.join(fw, 'ip32', 'generated', 'blob.img.code.json')) as f:
+            row = {x['address']['address']: x for x in json.load(f)['functions']}[at['beta']['address']]
+        self.assertEqual((row['name'], row['method'], row['confidence']), ('beta', 'facts', 100))
+
     def test_a_draft_keeps_the_facts_it_is_given_and_adds_source_prototypes(self):
         t = self.target('a')
         fw, at = self.facts(t, lambda at: self.routine(at, 'gamma_leaf', name='make_constant', why='returns a constant'))

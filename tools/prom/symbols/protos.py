@@ -338,12 +338,12 @@ def annotate(functions, stats, facts, header, guess=False):
             for k in ('name', 'aliases', 'departures'):
                 f.pop(k, None)
             f.update(method='address', confidence=0, grade='unknown')
-        elif fact.get('name') and fact['name'] != f.get('name'):
+        elif fact.get('name'):         # applied even when the matcher guessed the same name, so the row's confidence holds
+            count['renamed'] += fact['name'] != f.get('name')
             conf = fact.get('confidence', 100)
             f.update(name=fact['name'], method='facts', confidence=conf, grade='inferred' if conf >= 50 else 'unknown')
             f.pop('aliases', None)
             f.pop('departures', None)
-            count['renamed'] += 1
         text, basis = fact.get('prototype'), fact.get('basis', 'binary')
         if e.get('fragment'):
             count['none'] += 1
