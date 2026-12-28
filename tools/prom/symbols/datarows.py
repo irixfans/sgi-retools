@@ -8,7 +8,7 @@ from bisect import bisect
 from collections import defaultdict
 
 from .. import layouts
-from . import data_span, pointers, prepare, regions, settle, units
+from . import access, data_span, pointers, prepare, regions, settle, units
 
 CAP = 0x100             # bytes a row at a pointer target takes when nothing after it says where it ends
 MIN_TEXT = 4            # characters of a string a gap is searched for
@@ -270,11 +270,11 @@ def complete(an, doc, stats, tables, alone=False):
     refs = {}
     for s in stats:
         refs.setdefault(s['segment'], regions.Refs()).pool(s['refs'])
-    access, taken = defaultdict(lambda: defaultdict(set)), defaultdict(set)
+    accessed, taken = defaultdict(lambda: defaultdict(set)), defaultdict(set)
     for s in stats:
         taken[s['segment']] |= s['refs'].taken
         for a, w in s['refs'].access.items():
-            access[s['segment']][a] |= w
+            accessed[s['segment']][a] |= w
     rows = defaultdict(list)
     for r in doc['data']:
         rows[r['address']['segment']].append(r)
@@ -311,7 +311,7 @@ def complete(an, doc, stats, tables, alone=False):
             put(a, n, typ, t['name'].replace('.', '_'), 'working-label')
         limit = min(hi, img.base + img.size)
         bases = sorted({a for s_, a in fresh if s_ == seg and lo <= a < limit} | {a for a in taken[seg] if lo <= a < limit})
-        for a, n, w in word_tables(img, mine, access[seg], bases, limit, over):
+        for a, n, w in word_tables(img, mine, accessed[seg], bases, limit, over):
             for r in [r for r in mine if a <= span(r)[0] < a + n and span(r)[1] <= a + n]:
                 mine.remove(r)
             typ = 'unsigned int' if w == 4 else 'unsigned long long'
@@ -339,7 +339,7 @@ def complete(an, doc, stats, tables, alone=False):
                 continue
             end = next((e for e in edges if e > a), hi)
             have = img.base + img.size - a        # bytes the image holds there; none for zero-filled data past them
-            size = min(end - a, CAP, have if have > 0 else max(access[seg].get(a) or {4}))
+            size = min(end - a, CAP, have if have > 0 else max(accessed[seg].get(a) or {4}))
             if size == CAP and min(end - a, have) > CAP:
                 cut.append(min(end - a, have) - CAP)
             put(a, size, 'unsigned char[%d]' % size, 'data_%08x' % a, 'placeholder')
@@ -357,11 +357,12 @@ def complete(an, doc, stats, tables, alone=False):
             a, z = span(r)
             z -= a
             if r['type'].startswith('unsigned char[') and not (r['name_kind'] == 'own'):
-                w = {x for k, v in access[seg].items() if a <= k < a + z for x in v}
+                w = {x for k, v in accessed[seg].items() if a <= k < a + z for x in v}
                 typ = infer(img, a, z, w, sure[seg])
                 if typ != r['type']:
                     r['type'] = typ
     doc['data'] = sorted((r for rs in rows.values() for r in rs), key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
+    access.apply(doc, ready, refs, set(fresh))
     rows, final = pointers.find(an, doc, alone)
     while refit(doc, ready, refs, rows):
         rows, final = pointers.find(an, doc, alone)

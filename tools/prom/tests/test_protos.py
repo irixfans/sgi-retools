@@ -16,7 +16,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import cli  # noqa: E402
-from prom.symbols import abi, binary, corrections, protos, protosrc, regions  # noqa: E402
+from prom.symbols import abi, access, binary, corrections, protos, protosrc, regions  # noqa: E402
 import test_publish  # noqa: E402
 from test_bounds import (A0, A1, BASE, JR_RA, NOP, RA, SP, T0, T1, addiu, assemble, i_type, jr, lw, lui, pop,  # noqa: E402
                          push, sw)
@@ -433,6 +433,48 @@ class Data(unittest.TestCase):
         func = binary.Func(4 * len(build), 4 * len(body), (), (), frozenset(), {})
         got = {r['address']: (r['type'], r['size']) for r in regions.find(img, [func], base + 0x40, base + 0x400)}
         self.assertEqual(got, {base + 0x300: ('char[5]', 5)})
+
+
+class Accessed(unittest.TestCase):
+    """Data rows take the width the instructions use."""
+    def rows(self, items, funcs, data, typ='unsigned char'):
+        code, at = assemble(items)
+        img = binary.Image(binary.Unit('seg', BASE, code.ljust(0x100, b'\0') + bytes(0x100), None))
+        starts = [at[f] for f in funcs] + [len(code)]
+        doc = {'functions': [{'address': {'segment': 'seg', 'address': hex(BASE + a)}, 'size': hex(b - a)} for a, b in zip(starts, starts[1:])],
+               'data': [{'address': {'segment': 'seg', 'address': hex(BASE + a)}, 'size': hex(n), 'type': '%s[%d]' % (typ, n),
+                         'name': 'd', 'name_kind': 'placeholder'} for a, n in data]}
+        access.apply(doc, [(img.unit, img)], {})
+        return [(int(r['address']['address'], 16) - BASE, r['type'], r.get('accessed', False)) for r in doc['data']]
+
+    def test_a_table_walked_to_an_end_pointer_is_words_over_its_whole_extent(self):
+        build = [lui(T0, BASE >> 16), addiu(T1, T0, 0x120), addiu(T0, T0, 0x100)]
+        items = [('label', 'f'), *build, ('label', 'loop'), i_type(0x23, T0, V0, 0), i_type(0x23, T0, V1, 4),
+                 addiu(T0, T0, 8), ('bnez', T0, 'loop'), NOP, *ret()]
+        self.assertEqual(self.rows(items, ['f'], [(0x100, 4)]), [(0x100, 'unsigned int[8]', True)])
+
+    def test_a_walk_stops_at_text(self):
+        items = [('label', 'f'), lui(T0, BASE >> 16), addiu(T0, T0, 0x100), ('label', 'loop'), i_type(0x23, T0, V0, 0),
+                 addiu(T0, T0, 4), ('bnez', V0, 'loop'), NOP, *ret()]
+        self.assertEqual(self.rows(items, ['f'], [(0x108, 4)], 'char'), [(0x100, 'unsigned int[2]', True), (0x108, 'char[4]', False)])
+
+    def test_a_byte_row_read_through_an_argument_takes_the_fields_widths(self):
+        items = [('label', 'main'), lui(A0, BASE >> 16), ('jal', 'f'), addiu(A0, A0, 0x100), *ret(),
+                 ('label', 'f'), i_type(0x23, A0, V0, 0), i_type(0x25, A0, V1, 4), i_type(0x25, A0, V1, 6), *ret()]
+        self.assertEqual(self.rows(items, ['main', 'f'], [(0x100, 12)]),
+                         [(0x100, 'unsigned int', True), (0x104, 'unsigned short[2]', True), (0x108, 'unsigned char[4]', False)])
+
+    def test_a_field_read_through_a_block_copy_types_what_was_copied(self):
+        S0 = 16
+        walk = lambda load, store, step, loop: [('label', loop), i_type(load, A0, T0, 0), i_type(store, A1, T0, 0), addiu(A0, A0, step),
+                                                addiu(A1, A1, step), ('bnez', A2, loop), NOP]
+        items = [('label', 'main'), lui(A0, BASE >> 16), ('jal', 'dup'), addiu(A0, A0, 0x100), i_type(0x23, V0, V1, 4), *ret(),
+                 ('label', 'dup'), move(S0, A0), ('jal', 'alloc'), NOP, move(A1, V0), move(V1, V0), move(A0, S0),
+                 move(S0, V1), ('jal', 'copy'), addiu(A2, 0, 8), *ret(move(V0, S0)),
+                 ('label', 'alloc'), *ret(addiu(V0, 0, 64)),
+                 ('label', 'copy'), *walk(0x24, 0x28, 1, 'bytes'), *walk(0x23, 0x2b, 4, 'words'), *ret()]
+        self.assertEqual(self.rows(items, ['main', 'dup', 'alloc', 'copy'], [(0x100, 8)]),
+                         [(0x100, 'unsigned char[4]', False), (0x104, 'unsigned int', True)])
 
 
 class Writable(unittest.TestCase):
