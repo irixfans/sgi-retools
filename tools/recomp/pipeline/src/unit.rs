@@ -68,7 +68,9 @@ fn subfields(c: &str, volatile: &BTreeSet<&str>) -> String {
         }
         let field = match (offset, size, tail) {
             (Some(offset), Some(size), Some(tail)) if !name.is_empty() => {
-                offset.parse::<u64>().ok().zip(size.parse::<u32>().ok().and_then(|n| sized(n, false))).map(|(o, t)| (o, t, tail))
+                // Ghidra widens with a signed cast only a piece it takes to be signed
+                let signed = ["(int)", "(long)", "(longlong)"].iter().any(|cast| before[..start].ends_with(cast));
+                offset.parse::<u64>().ok().zip(size.parse::<u32>().ok().and_then(|n| sized(n, signed))).map(|(o, t)| (o, t, tail))
             }
             _ => None,
         };
@@ -758,6 +760,9 @@ mod tests {
         assert!(unit.contains("(*(volatile uint *)((char *)&DAT_bf000000 + 4)) = (*(ushort *)((char *)&uStack_8 + 0)) + Status;"));
         assert!(unit.contains("extern volatile unsigned long long Status;"));
         assert!(unit.contains("x = GET3((char *)&uStack_8 + 1);"));
+        // widened by a signed cast, the piece is signed
+        let unit = build(&ctx, "me", "void me(void) { x = (int)uStack_8._2_2_; y = (uint)uStack_8._2_2_; }", &[], &[]);
+        assert!(unit.contains("x = (int)(*(short *)((char *)&uStack_8 + 2)); y = (uint)(*(ushort *)((char *)&uStack_8 + 2));"));
     }
 
     #[test]
