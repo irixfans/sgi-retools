@@ -12,8 +12,8 @@ file:line: not-held-but-held: ... and exits 1. A part cited without its revision
 
 The catalogue is the Library's docs/library/docs.tsv (rows with status have), docs/library/techpubs.tsv and the
 identifiers on rows of docs/references.md that do not say "not held". --catalogue names a checkout of the repository
-holding them, or the URL their raw files are served under; with neither, the raw files of the "origami" repository of
-$GITHUB_REPOSITORY_OWNER on $GITHUB_SERVER_URL are fetched with the token in $RETOOLS_READ_TOKEN. Exit status 2 when the
+holding them, or the URL their raw files are served under; with neither, the raw files of CATALOGUE_REPOSITORY on
+$GITHUB_SERVER_URL are fetched with the token in $RETOOLS_READ_TOKEN. Exit status 2 when the
 catalogue cannot be read. Citations of a held document that name no revision are counted, and listed with --notes; they never fail.
 Exceptions go in tools/config/check-held-docs-allow.txt (PATH<TAB>RULE<TAB>COUNT<TAB>REASON, as for lint-headings).
 """
@@ -25,6 +25,8 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _lint  # noqa: E402
 
+# named outright: it does not move when the workspaces change owner
+CATALOGUE_REPOSITORY = 'jamesb/origami'
 FILES = ('docs/library/docs.tsv', 'docs/library/techpubs.tsv', 'docs/references.md')
 SGI = re.compile(r'\b((?:007|108)-\d{4})(?:-(\d{3}))?\b')
 NEC = re.compile(r'\b(U\d{5}E[A-Z]\d+V\d)[A-Z0-9]*\b')
@@ -174,7 +176,7 @@ def main():
     args = _lint.parse(ap)
     source = args.catalogue
     if not source and os.environ.get('GITHUB_SERVER_URL'):
-        source = '%s/%s/origami/raw/branch/main' % (os.environ['GITHUB_SERVER_URL'], os.environ.get('GITHUB_REPOSITORY_OWNER', ''))
+        source = '%s/%s/raw/branch/main' % (os.environ['GITHUB_SERVER_URL'], CATALOGUE_REPOSITORY)
     if not source:
         print('check-held-docs: no catalogue: pass --catalogue DIR|URL', file=sys.stderr)
         return 2

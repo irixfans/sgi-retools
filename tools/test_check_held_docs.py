@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Tests for check-held-docs against a small catalogue built here."""
+import http.server
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'check-held-docs')
@@ -84,6 +86,27 @@ class HeldDocsTest(unittest.TestCase):
         r = subprocess.run([sys.executable, TOOL, '--repo', self.repo, '--catalogue', os.path.join(self.tmp.name, 'none')],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
+
+    def test_fetches_the_catalogue_from_its_own_repository(self):
+        """The workspace's owner says nothing about where the catalogue is."""
+        asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append(self.path)
+                self.send_error(404)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        env = dict(os.environ, GITHUB_SERVER_URL='http://127.0.0.1:%d' % server.server_port,
+                   GITHUB_REPOSITORY_OWNER='someone-else', no_proxy='127.0.0.1')
+        subprocess.run([sys.executable, TOOL, '--repo', self.repo], env=env, capture_output=True)
+        self.assertEqual(asked, ['/jamesb/origami/raw/branch/main/docs/library/docs.tsv'])
 
 
 if __name__ == '__main__':
