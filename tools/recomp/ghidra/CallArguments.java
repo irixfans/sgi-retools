@@ -11,10 +11,12 @@ import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.FunctionDefinitionDataType;
+import ghidra.program.model.data.LongDataType;
 import ghidra.program.model.data.ParameterDefinition;
 import ghidra.program.model.data.ParameterDefinitionImpl;
 import ghidra.program.model.data.Undefined4DataType;
 import ghidra.program.model.data.Undefined8DataType;
+import ghidra.program.model.data.VoidDataType;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighFunctionDBUtil;
@@ -112,10 +114,16 @@ public class CallArguments extends GhidraScript {
                     String format = text(call.getInput(fixed));
                     int count = format == null ? 0 : fixed + conversions(format);
                     // pinned even when it has them all here: a later pass can drop one
-                    if (count == 0 || call.getNumInputs() - 1 > count && !fixesCount(format)) {
+                    boolean wide = currentProgram.getDefaultPointerSize() == 8;
+                    if (count == 0 || !wide && call.getNumInputs() - 1 > count && !fixesCount(format)) {
                         continue;
                     }
-                    DataType word = currentProgram.getDefaultPointerSize() == 8 ? Undefined8DataType.dataType : Undefined4DataType.dataType;
+                    // PROM conversions such as %M are not counted, so what the call has is kept
+                    if (!fixesCount(format)) {
+                        count = Math.max(count, call.getNumInputs() - 1);
+                    }
+                    // signed and register-wide, or a sign-extended halfword is cut back to an unsigned load
+                    DataType word = wide ? LongDataType.dataType : Undefined4DataType.dataType;
                     ParameterDefinition[] parameters = new ParameterDefinition[count];
                     for (int i = 0; i < count; i++) {
                         DataType type = i < Math.min(fixed, callee.getParameterCount()) ? callee.getParameter(i).getDataType() : word;
@@ -123,7 +131,8 @@ public class CallArguments extends GhidraScript {
                     }
                     FunctionDefinitionDataType signature = new FunctionDefinitionDataType("format" + at);
                     signature.setArguments(parameters);
-                    signature.setReturnType(callee.getReturnType());
+                    // the callee may be void while its stored type is not, so no result is invented here
+                    signature.setReturnType(call.getOutput() == null ? VoidDataType.dataType : callee.getReturnType());
                     HighFunctionDBUtil.writeOverride(owner, at, signature);
                     given++;
                 }
