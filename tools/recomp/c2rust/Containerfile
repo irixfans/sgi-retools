@@ -3,7 +3,7 @@ FROM docker.io/library/rust:1.95
 RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev llvm-dev cmake pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 RUN git init -q /src && cd /src \
-    && git fetch -q --depth 1 https://github.com/jamesbraid/c2rust.git 635e304e1b84eed3c64ddae7e3a780024a33080f \
+    && git fetch -q --depth 1 https://github.com/jamesbraid/c2rust.git 4d2002abadc66acf79b38fce00a86555d9a584fd \
     && git checkout -q FETCH_HEAD
 # Build on the image's stable toolchain, not the nightly the repository pins for its own tests.
 RUN cd /src && RUSTUP_TOOLCHAIN=1.95.0 cargo install --locked --path c2rust && rm -rf /src
