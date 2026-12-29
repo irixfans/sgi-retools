@@ -106,7 +106,7 @@ class HeldDocsTest(unittest.TestCase):
         env = dict(os.environ, GITHUB_SERVER_URL='http://127.0.0.1:%d' % server.server_port,
                    GITHUB_REPOSITORY_OWNER='someone-else', no_proxy='127.0.0.1')
         subprocess.run([sys.executable, TOOL, '--repo', self.repo], env=env, capture_output=True)
-        self.assertEqual(asked, ['/jamesb/origami/raw/branch/main/docs/library/docs.tsv'])
+        self.assertEqual(asked, ['/irixfans/origami-lab/raw/branch/main/docs/library/docs.tsv'])
 
 
 if __name__ == '__main__':

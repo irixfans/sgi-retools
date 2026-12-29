@@ -25,8 +25,8 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _lint  # noqa: E402
 
-# named outright: it does not move when the workspaces change owner
-CATALOGUE_REPOSITORY = 'jamesb/origami'
+# named outright: irixfans/origami is the public emulator
+CATALOGUE_REPOSITORY = 'irixfans/origami-lab'
 FILES = ('docs/library/docs.tsv', 'docs/library/techpubs.tsv', 'docs/references.md')
 SGI = re.compile(r'\b((?:007|108)-\d{4})(?:-(\d{3}))?\b')
 NEC = re.compile(r'\b(U\d{5}E[A-Z]\d+V\d)[A-Z0-9]*\b')
