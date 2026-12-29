@@ -496,7 +496,8 @@ pub fn name_code_addresses(c: &str, routines: &BTreeMap<u32, &str>) -> String {
 /// Ghidra's `char` does not say which way a byte widens. A routine with no `lb` and no shift that extends a byte
 /// never sign-extends one, so its `char` values are unsigned.
 pub fn unsigned_chars(c: &str, code: &[u32]) -> String {
-    let extends = |w: &u32| w >> 26 == 0x20 || (w >> 26 == 0 && w & 0x3f == 3 && w >> 6 & 0x1f == 24);
+    // lb, or sra and dsra32 by 24
+    let extends = |w: &u32| w >> 26 == 0x20 || (w >> 26 == 0 && matches!(w & 0x3f, 0x03 | 0x3f) && w >> 6 & 0x1f == 24);
     if code.iter().any(extends) {
         return c.to_owned();
     }
@@ -514,6 +515,10 @@ pub fn unsigned_chars(c: &str, code: &[u32]) -> String {
         rest = &after[5..];
     }
     out.push_str(rest);
+    // Ghidra also casts a byte argument to char before widening it
+    for wide in ["int", "uint", "long", "ulong"] {
+        out = out.replace(&format!("({wide})(char)"), &format!("({wide})(byte)"));
+    }
     out
 }
 
@@ -890,6 +895,9 @@ mod tests {
         // lb v0,0(a0), or sll then sra by 24
         assert_eq!(unsigned_chars(c, &[0x8082_0000]), c);
         assert_eq!(unsigned_chars(c, &[0x0002_1603]), c);
+        assert_eq!(unsigned_chars("x = (ulong)(char)a0;", &[0x9246_0000]), "x = (ulong)(byte)a0;");
+        // dsra32 by 24 extends the byte through all 64 bits
+        assert_eq!(unsigned_chars(c, &[0x0006_363f]), c);
     }
 
     #[test]
