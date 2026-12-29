@@ -8,7 +8,7 @@
 # upstream master plus our MIPS and IRIX fixes. Move GHIDRA_COMMIT to change it.
 FROM docker.io/library/debian:trixie-slim@sha256:1e1a22175fbf1b32157ddaf0219e1db4e5401fab2b94ed285add64d18587cd2d AS ghidra-build
 ARG GHIDRA_REPO=https://github.com/irixfans/ghidra.git
-ARG GHIDRA_COMMIT=5b0165a70d00494bca1f79f4fab9d39fc00f2d90
+ARG GHIDRA_COMMIT=d4e6481e0ef06f296621d1c7e72276edcb3d8fef
 ARG GRADLE_VERSION=9.8.0
 ARG GRADLE_SHA256=bafd5ce9cfaea0fbccfdc8439a1ac42fbd4cd9c89dc9a988228d8a2639a58e6c
 # Ghidra 12.3 needs JDK 25, a C++ toolchain for the decompiler and SLEIGH, and Python for its type stubs.
