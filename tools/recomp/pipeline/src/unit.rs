@@ -516,8 +516,22 @@ pub fn unsigned_chars(c: &str, code: &[u32]) -> String {
     }
     out.push_str(rest);
     // Ghidra also casts a byte argument to char before widening it
-    for wide in ["int", "uint", "long", "ulong"] {
+    for wide in ["short", "ushort", "int", "uint", "long", "ulong"] {
         out = out.replace(&format!("({wide})(char)"), &format!("({wide})(byte)"));
+    }
+    out
+}
+
+/// The same for halfwords: a routine with no `lh` and no shift that extends one only casts to `short` before
+/// widening because Ghidra takes a narrow argument to arrive sign-extended.
+pub fn unsigned_halves(c: &str, code: &[u32]) -> String {
+    // lh, or sra and dsra32 by 16
+    let extends = |w: &u32| w >> 26 == 0x21 || (w >> 26 == 0 && matches!(w & 0x3f, 0x03 | 0x3f) && w >> 6 & 0x1f == 16);
+    let mut out = c.to_owned();
+    if !code.iter().any(extends) {
+        for wide in ["int", "uint", "long", "ulong"] {
+            out = out.replace(&format!("({wide})(short)"), &format!("({wide})(ushort)"));
+        }
     }
     out
 }
@@ -887,6 +901,16 @@ mod tests {
     }
 
     #[test]
+    fn a_routine_that_never_sign_extends_a_halfword_widens_it_unsigned() {
+        let c = "x = (long)(short)a1; y = (short)a2;";
+        // lhu; then lh, and sra and dsra32 by 16
+        assert_eq!(unsigned_halves(c, &[0x9646_0000]), "x = (long)(ushort)a1; y = (short)a2;");
+        for extending in [0x8646_0000, 0x0006_3403, 0x0006_343f] {
+            assert_eq!(unsigned_halves(c, &[extending]), c);
+        }
+    }
+
+    #[test]
     fn a_routine_that_never_sign_extends_has_unsigned_chars() {
         let c = "void p(char *a0,char a4)\n\n{\n  char c;\n  char ac [4];\n  c = (char)*a0;\n}\n";
         let want = "void p(char *a0,byte a4)\n\n{\n  byte c;\n  char ac [4];\n  c = (char)*a0;\n}\n";
@@ -896,6 +920,7 @@ mod tests {
         assert_eq!(unsigned_chars(c, &[0x8082_0000]), c);
         assert_eq!(unsigned_chars(c, &[0x0002_1603]), c);
         assert_eq!(unsigned_chars("x = (ulong)(char)a0;", &[0x9246_0000]), "x = (ulong)(byte)a0;");
+        assert_eq!(unsigned_chars("x = (short)(char)a0;", &[0x9246_0000]), "x = (short)(byte)a0;");
         // dsra32 by 24 extends the byte through all 64 bits
         assert_eq!(unsigned_chars(c, &[0x0006_363f]), c);
     }

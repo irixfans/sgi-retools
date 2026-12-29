@@ -318,7 +318,7 @@ fn sources<'a>(functions: &'a [Function], word: impl Fn(u64) -> Option<u32>) -> 
             let at = parse_hex(&f.address)?;
             let end = starts.range(at + 1..).next().copied().unwrap_or(at + 0x1000);
             let words: Vec<u32> = (at..end).step_by(4).map_while(&word).collect();
-            Ok((&f.address, unit::unsigned_chars(c, &words)))
+            Ok((&f.address, unit::unsigned_halves(&unit::unsigned_chars(c, &words), &words)))
         })
         .collect()
 }
