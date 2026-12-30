@@ -325,6 +325,8 @@ def state(doc, fixes, refs):
         row = {'address': {'segment': seg, 'address': '0x%x' % a}, 'size': '0x%x' % (z - a), 'type': r['type'],
                'name': r.get('name', 'data_%08x' % a), 'name_kind': 'own', 'why': r['why']}
         flag = refs[seg].writable(a, z - a, False) if seg in refs else None
+        if r['type'].startswith('unsigned char['):
+            row['accessed'] = True        # stated bytes are bytes, not a table nothing has traced
         out.append(row if flag is None else dict(row, writable=flag))
         doc['data'] = sorted(out, key=lambda o: (o['address']['segment'], int(o['address']['address'], 16)))
 
