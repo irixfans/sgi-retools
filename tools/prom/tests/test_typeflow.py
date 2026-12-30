@@ -68,6 +68,10 @@ class Propagation(unittest.TestCase):
             {'main': 'void main(void)'}, [(0x80110000, 'struct sg *'), (0x80110004, 'struct unit *')])
         self.assertEqual(sorted(clashes.values()), [['sg', 'unit'], ['sg', 'unit']])
 
+    def test_a_function_pointer_parameter_keeps_its_own_commas(self):
+        got = typeflow._retype('void h(void (*cb)(int, int), void *a1)', protos.Header(HEADER), {('p', 'seg', 0, 1): 'unit'}, ('seg', 0))
+        self.assertEqual(got, 'void h(void (*cb)(int, int), struct unit *a1)')
+
 
 if __name__ == '__main__':
     unittest.main()

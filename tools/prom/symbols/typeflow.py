@@ -230,7 +230,14 @@ def _retype(text, header, types, key):
     """The prototype with the parameters and result types gives it."""
     proto = protos.parse(text, header)
     head, _, rest = text.partition('(')
-    params = [p.strip() for p in rest.rpartition(')')[0].split(',')]
+    inner, params, depth = rest.rpartition(')')[0], [''], 0
+    for c in inner:
+        depth += (c == '(') - (c == ')')
+        if c == ',' and not depth:
+            params.append('')
+        else:
+            params[-1] += c
+    params = [p.strip() for p in params]
     for k, p in enumerate(proto.params[:4]):
         tag = types.get(('p',) + key + (k,))
         if tag and not p.func and _narrowable(p.spec, p.stars):
