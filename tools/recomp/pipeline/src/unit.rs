@@ -404,12 +404,30 @@ fn one_frame(c: &str) -> String {
     }
     // the last declaration lost its newline to the split
     let gap = if out.ends_with('\n') { "  \n" } else { "\n  \n" };
-    // such an array's name is already its address, and has none of its own
-    let mut statements = statements.to_owned();
-    for (_, name, ..) in locals.iter().filter(|l| l.2) {
-        statements = statements.replace(&format!("(char *)&{name} + "), &format!("(char *){name} + "));
-    }
-    out + gap + &statements
+    out + gap + statements
+}
+
+/// An array `one_frame` moved into the shared block is a pointer there, so its name is already its address.
+fn shared_arrays(body: String) -> String {
+    let names: Vec<String> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("#define ")?.split_once(" (("))
+        .filter(|(_, value)| value.contains("(char *)stack_block"))
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    names.iter().fold(body, |body, name| body.replace(&format!("(char *)&{name} + "), &format!("(char *){name} + ")))
+}
+
+/// Ghidra spells 0xff as -1 against a byte behind some typedefs of `unsigned char`, where C would never match it.
+fn unsigned_bytes(c: &str) -> String {
+    let declared = |line: &str| {
+        let line = line.trim_start().strip_suffix(';')?;
+        ["UCHAR *", "uchar *", "byte *"].iter().find_map(|t| line.strip_prefix(t)).map(str::to_owned)
+    };
+    let names: Vec<String> = c.lines().filter_map(declared).filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).collect();
+    names.iter().fold(c.to_owned(), |c, name| {
+        ["==", "!="].iter().fold(c, |c, op| c.replace(&format!("(*{name} {op} -1)"), &format!("(*{name} {op} 0xff)")))
+    })
 }
 
 /// A PROM running in KSEG1 has KSEG0 addresses in its switch tables, and Ghidra labels the cases with the
@@ -696,7 +714,7 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     for id in CP0.iter().filter(|id| used.contains(*id) && !declared.contains(*id) && !ctx.signatures.contains_key(*id)) {
         out.push_str(&format!("extern volatile unsigned long long {id};\n"));
     }
-    let body = subfields(c, &volatiles.iter().map(String::as_str).collect());
+    let body = shared_arrays(subfields(&unsigned_bytes(c), &volatiles.iter().map(String::as_str).collect()));
     if body.contains("GET3((") || body.contains("PUT3((") {
         out.push_str(THREE_BYTES);
     }
@@ -876,9 +894,17 @@ mod tests {
 
     #[test]
     fn a_piece_of_a_shared_stack_array_is_reached_from_its_name() {
-        let c = "void f(void)\n\n{\n  byte abStack_8 [8];\n  uint uStack_c;\n  \n  x = *(ushort *)((char *)&abStack_8 + 0) + *(uchar *)((char *)&uStack_c + 1);\n}\n";
-        let out = one_frame(c);
-        assert!(out.contains("((char *)abStack_8 + 0)") && out.contains("((char *)&uStack_c + 1)"), "{out}");
+        let c = "void me(void)\n\n{\n  byte abStack_8 [8];\n  uint uStack_c;\n  \n  x = abStack_8._0_2_ + uStack_c._1_1_;\n}\n";
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 4 };
+        let unit = build(&ctx, "me", c, &[], &[]);
+        assert!(unit.contains("((char *)abStack_8 + 0)") && unit.contains("((char *)&uStack_c + 1)"), "{unit}");
+    }
+
+    #[test]
+    fn an_unsigned_byte_is_compared_with_the_byte_it_holds() {
+        let c = "  UCHAR *p;\n  char *q;\n  if ((*p != -1) && (*q != -1)) {\n";
+        assert!(unsigned_bytes(c).contains("(*p != 0xff) && (*q != -1)"));
     }
 
     #[test]
