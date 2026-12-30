@@ -8,6 +8,7 @@ import os
 import struct
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
@@ -69,6 +70,16 @@ class Columns(unittest.TestCase):
         cands = {o: (0, 'data') for o in order}
         got = pointers._tables(order, cands, 4)
         self.assertEqual([got[o][2] for o in (0, 12, 24)], [12] * 3)
+
+
+class Walks(unittest.TestCase):
+    def test_pointer_words_do_not_end_a_walk_when_following(self):
+        i = img([0] * 8)
+        doc = {'functions': [{'address': {'segment': 'seg', 'address': '0x%x' % PROM}, 'size': '0x4'}], 'data': []}
+        with mock.patch.object(access, 'gather', return_value=(set(), set(), None)), \
+                mock.patch('prom.symbols.pointsto.gather', return_value=(set(), set())) as walk:
+            access.apply(doc, [(i.unit, i)], {}, {('seg', PROM + 8)}, follow=True)
+        self.assertNotIn(PROM + 8, walk.call_args.args[3])
 
 
 if __name__ == '__main__':

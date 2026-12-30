@@ -428,7 +428,8 @@ def apply(doc, ready, refs, pointed=(), declared=None, follow=False):
         mine = sorted(rows[seg], key=lambda r: int(r['address']['address'], 16))
         span = lambda r: (int(r['address']['address'], 16), int(r['address']['address'], 16) + int(r['size'], 16))
         lo, hi = max(a + z for a, z, _ in funcs), img.base + img.size
-        edges = sorted(bases | {a for s, a in pointed if s == seg} | {span(r)[0] for r in mine if r['name_kind'] != 'placeholder'} | {hi})
+        # with follow, pointed are the pointer words: fields of records a walk runs across, not where objects start
+        edges = sorted(bases | {a for s, a in pointed if s == seg and not follow} | {span(r)[0] for r in mine if r['name_kind'] != 'placeholder'} | {hi})
         shut = set()
         edges = sorted(set(edges) | {span(r)[0] for r in mine if r['type'].startswith('char[')})        # a walk ends at text
         for r in mine:
