@@ -1,7 +1,7 @@
 """Prototypes for an image's routines: parse them, check them against the calling-convention evidence of abi.py,
 derive one from the evidence alone, and write the code-file fields. The facts file (one TOML per image, keyed by its
-sha256) holds [[routine]] and [[data]] rows settled by hand or from source; "source" prototypes are held out when
-their address hashes into the held-out tenth. A [[routine]] row whose name is "" withdraws the map's name. A prototype the instructions contradict is an error and publish refuses it."""
+sha256) holds [[routine]] and [[data]] rows settled by hand or from source, and [[type]] rows that mark which types of
+the header a device reads or writes by DMA; "source" prototypes are held out when their address hashes into the held-out tenth. A [[routine]] row whose name is "" withdraws the map's name. A prototype the instructions contradict is an error and publish refuses it."""
 import hashlib
 import json
 import re
@@ -15,6 +15,7 @@ BASE = {'void': 0, 'char': 1, 'short': 1, 'int': 1, 'long': 1, 'float': 1, 'doub
 UNDEFINED = {'undefined4': 'unsigned int', 'undefined8': 'unsigned long long'}
 QUALS = frozenset({'const', 'volatile', 'signed', 'unsigned', 'short', 'long', 'static', 'extern', 'register'}) | set(BASE)
 MAX_STACK_ARGS = 6      # more stack argument slots than this is a fragment reading its parent's frame
+ACCESS = ('device-read', 'device-write', 'device-read-write')
 HELD_OUT = 10           # one routine in this many, chosen by a hash of its address
 _TOKEN = re.compile(r'\.\.\.|[A-Za-z_]\w*|\d+|[*(),\[\]]')
 _STRIP = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
@@ -30,13 +31,16 @@ def load(text, sha256=None):
     if sha256 is not None and doc.get('sha256') != sha256:
         raise FactsError('facts are for image %s, not %s' % (doc.get('sha256'), sha256))
     fields = {'routine': {'segment', 'address', 'name', 'prototype', 'basis', 'confidence', 'why'},
-              'data': {'segment', 'address', 'size', 'type', 'name', 'why'}}
+              'data': {'segment', 'address', 'size', 'type', 'name', 'why'},
+              'type': {'type', 'access', 'grade', 'why'}}
     routines, data = {}, []
     for kind, rows in doc.items():
         if kind == 'sha256':
             continue
         if kind not in fields:
             raise FactsError('unknown table %r' % kind)
+        if kind == 'type':
+            continue
         for r in rows:
             if set(r) - fields[kind] or not {'segment', 'address'} <= set(r):
                 raise FactsError('[[%s]] %s: bad fields' % (kind, r))
@@ -54,7 +58,35 @@ def load(text, sha256=None):
     return routines, data
 
 
-def dump(sha256, routines, data=()):
+def load_types(text):
+    """The [[type]] rows of a facts file."""
+    rows, seen = tomllib.loads(text).get('type', []), set()
+    for r in rows:
+        if set(r) != {'type', 'access', 'grade', 'why'}:
+            raise FactsError('[[type]] %s: type, access, grade and why, no others' % r)
+        if r['access'] not in ACCESS or r['grade'] not in ('established', 'inferred', 'unknown'):
+            raise FactsError('[[type]] %s: access is one of %s; grade is established, inferred or unknown' % (r['type'], ', '.join(ACCESS)))
+        if r['type'] in seen:
+            raise FactsError('[[type]] %s is listed twice' % r['type'])
+        seen.add(r['type'])
+    return rows
+
+
+def typed(rows, header):
+    """The code file's "types": each marked type with its members' offsets and widths as the header lays them out."""
+    out = []
+    for r in rows:
+        members = header.members(tokens(r['type']))
+        if not members:
+            raise FactsError('[[type]] %s: the header does not lay it out in base types and pointers' % r['type'])
+        fields = [{'name': n, 'offset': '0x%x' % at, 'width': w, 'count': c} for n, at, w, c in members]
+        widest = max(w for _, _, w, _ in members)
+        end = members[-1][1] + members[-1][2] * members[-1][3]
+        out.append(dict(r, size='0x%x' % (-(-end // widest) * widest), fields=fields))
+    return out
+
+
+def dump(sha256, routines, data=(), types=()):
     """The text of a facts file for {(segment, address): record} and a list of [[data]] records, sorted by address so a
     rewrite changes only the rows that changed."""
     def row(kind, r, fields):
@@ -65,6 +97,8 @@ def dump(sha256, routines, data=()):
         text += row('routine', dict(r, segment=seg, address='0x%x' % addr), ('segment', 'address', 'name', 'prototype', 'basis', 'confidence', 'why'))
     for r in sorted(data, key=lambda r: (r['segment'], int(r['address'], 16))):
         text += row('data', r, ('segment', 'address', 'size', 'type', 'name', 'why'))
+    for r in types:
+        text += row('type', r, ('type', 'access', 'grade', 'why'))
     return text
 
 
@@ -119,8 +153,13 @@ class Header:
         return out
 
     def fields(self, spec):
-        """[(offset, width)] of a struct's members under 32-bit natural alignment, or None when the header does not
-        lay it out in base types and pointers."""
+        """[(offset, width)] of a struct's members and array elements, or None as members() does."""
+        members = self.members(spec)
+        return None if members is None else [(at + i * w, w) for _, at, w, c in members for i in range(c)]
+
+    def members(self, spec):
+        """[(name, offset, width, count)] of a struct's members under 32-bit natural alignment, or None when the header
+        does not lay it out in base types and pointers."""
         spec = self.flat(spec)
         if not spec or spec[0] != 'struct' or spec[1] not in self.bodies:
             return None
@@ -136,10 +175,10 @@ class Header:
                 return None
             else:
                 width = 1 if 'char' in base else 2 if 'short' in base else 8 if base.count('long') == 2 or 'double' in base else 4
-            for _ in range(int(m.group(4) or 1)):
-                at = -(-at // width) * width
-                out.append((at, width))
-                at += width
+            count = int(m.group(4) or 1)
+            at = -(-at // width) * width
+            out.append((m.group(3), at, width, count))
+            at += width * count
         return out
 
     def slots(self, spec, abi):

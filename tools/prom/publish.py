@@ -117,6 +117,7 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     validate(prom)
     parsed = (protos.load(given[0], an.sha256), protos.Header(given[1])) if given else None
     alone = derived and not parsed      # map as build does: text and tables are not code, data rows are completed
+    types = protos.typed(protos.load_types(given[0]), parsed[1]) if parsed else []
     code, stats = code_document(an, name, idx, '', None, row['board'], fixes, parsed[0] if parsed else ({}, []) if alone else None, alone)
     layout.apply(prom, kinds_by_segment(stats), {s.name for s in an.segments if s.default_regions})
     validate(prom)
@@ -131,6 +132,8 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
         bad = ['%s: %s' % (a, m) for a, sev, m in report['findings'] if sev == 'error']
         if bad:
             raise PublishError('%s: prototypes the instructions contradict: %s' % (name, '; '.join(bad[:8])))
+    if types:
+        code['types'] = types
     protos.mark_names(code)
     protos.name_unnamed(code)
     validate_routines(code)

@@ -164,6 +164,15 @@
         "linked": {"type": "array", "items": {"$ref": "#/$defs/link_block"}, "description": "The blocks of the image that run at another address than they sit at; absent when there are none."},
         "vectors": {"type": "array", "items": {"$ref": "#/$defs/vector_slot"}, "description": "The slots of the vector table at the head of a unit, which is no routine; absent when there is none."},
         "memory": {"type": "array", "items": {"$ref": "#/$defs/memory_range"}, "description": "The memory the image's instructions use beyond its own bytes; absent when none is shown."},
+        "types": {
+          "description": "Types of the image's types header that a device reads or writes by DMA, from the image's facts; absent when none is marked. access is from the device's side. A field's offset and width are bytes in the memory image as the CPU addresses it; count above 1 is an array of that width.",
+          "type": "array",
+          "items": {"type": "object", "additionalProperties": false, "required": ["type", "access", "grade", "why", "size", "fields"],
+                    "properties": {"type": {"type": "string"}, "access": {"enum": ["device-read", "device-write", "device-read-write"]},
+                                   "grade": {"$ref": "#/$defs/grade"}, "why": {"type": "string"}, "size": {"$ref": "#/$defs/hex"},
+                                   "fields": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["name", "offset", "width", "count"],
+                                              "properties": {"name": {"type": "string"}, "offset": {"$ref": "#/$defs/hex"}, "width": {"enum": [1, 2, 4, 8]}, "count": {"type": "integer"}}}}}}
+        },
         "data": {
           "description": "Strings, tables and globals the routines reference by address, each typed with a C type of the image's types header (a base type, or an array of one). writable is true when a store instruction resolves into the object, false when none does and no pointer to it escapes the scan or is held in the image's data, and absent when a write through such a pointer would be invisible.",
           "type": "array",

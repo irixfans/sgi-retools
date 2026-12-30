@@ -236,7 +236,7 @@ def protos(args, index):
             if not row.get('prototype'):
                 row.update(prototype=t, basis='source')
         with open(args.draft, 'w', encoding='utf-8') as f:
-            f.write(pr.dump(an.sha256, merged, data))
+            f.write(pr.dump(an.sha256, merged, data, pr.load_types(_read(args.facts).decode('utf-8')) if args.facts else ()))
     print('checked %(checked)d: %(error)d errors, %(warn)d warnings, %(note)d notes' % counts +
           ('; drafted %d from source (%s)' % (len(drafted), ', '.join('%s %d' % kv for kv in sorted(skipped.items()))) if tree else ''),
           file=sys.stderr)

@@ -641,6 +641,28 @@ class Publish(unittest.TestCase):
             row = {x['address']['address']: x for x in json.load(f)['functions']}[at['beta']['address']]
         self.assertEqual((row['name'], row['method'], row['confidence']), ('beta', 'facts', 100))
 
+    def test_a_type_a_device_reads_is_laid_out_in_the_code_file(self):
+        row = '\n[[type]]\ntype = "struct cmd"\naccess = "device-read"\ngrade = "established"\nwhy = "the chip fetches it"\n'
+        t = self.target('a')
+        fw, _ = self.facts(t, lambda at: row)
+        corr = os.path.join(fw, 'ip32', 'corrections', 'blob.img.types.h')
+        with open(corr, 'a', encoding='utf-8') as f:
+            f.write('struct cmd { unsigned char op; unsigned char pad[2]; unsigned int addr; unsigned short len; };\n')
+        r = self.publish(t)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(fw, 'ip32', 'generated', 'blob.img.code.json')) as f:
+            got, = json.load(f)['types']
+        self.assertEqual((got['access'], got['size']), ('device-read', '0xc'))
+        self.assertEqual([(x['name'], x['offset'], x['width'], x['count']) for x in got['fields']],
+                         [('op', '0x0', 1, 1), ('pad', '0x1', 1, 2), ('addr', '0x4', 4, 1), ('len', '0x8', 2, 1)])
+
+    def test_a_type_row_that_cannot_be_laid_out_or_has_an_unknown_access_is_refused(self):
+        rows = [{'type': 'struct gone', 'access': 'device-read', 'grade': 'inferred', 'why': 'w'}]
+        with self.assertRaises(protos.FactsError):
+            protos.typed(rows, protos.Header(''))
+        with self.assertRaises(protos.FactsError):
+            protos.load_types('[[type]]\ntype = "struct gone"\naccess = "dma"\ngrade = "inferred"\nwhy = "w"\n')
+
     def test_a_draft_keeps_the_facts_it_is_given_and_adds_source_prototypes(self):
         t = self.target('a')
         fw, at = self.facts(t, lambda at: self.routine(at, 'gamma_leaf', name='make_constant', why='returns a constant'))
