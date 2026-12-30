@@ -9,6 +9,8 @@ from .abi import effect
 from .access import CALLER_SAVED, LOADS, STORES, WIDEN, _Routine, _transfers
 from .bounds import _simm
 
+# a region's tag is a number: a string's hash changes from run to run, and with it the order sets are walked in
+FRAME, HEAP = 0, 1
 MANY = 64           # a pointer with more targets than this says nothing
 ROUNDS = 10         # how far a pointer is carried
 ZEROED = 0x100000   # zero-filled data past the image's bytes
@@ -92,7 +94,7 @@ class _Flow(_Routine):
     def _moved(self, place, imm, stepping):
         """A place plus a constant: in a loop, a pointer that advances itself walks by it."""
         r, o, s = place
-        if stepping and not (r and r[0] == 's'):
+        if stepping and not (r and r[0] == FRAME):
             return (r, o, gcd(s, imm)) if imm > 0 else place
         return r, o + imm if r else self.img.canon((o + imm) & 0xffffffff), s
 
@@ -130,7 +132,7 @@ class _Flow(_Routine):
     _result = _call         # an indirect call is followed like any other
 
     def run(self):
-        entry = {29: ('p', frozenset({(('s', self.addr), 0, 0)}))}
+        entry = {29: ('p', frozenset({((FRAME, self.addr), 0, 0)}))}
         for k in range(4):
             got = self.world.args.get((self.addr, k))
             if got and len(got) <= MANY:
@@ -234,7 +236,7 @@ class _World:
                     self._copy(args.get(0, ()), args.get(1, ()), n)
         # a result that is no place in the image is a place of its own, such as a new allocation
         if not any(r is None and o >= self.lo for r, o, _ in got):
-            got = got | {(('h', site), 0, 0)}
+            got = got | {((HEAP, site), 0, 0)}
         return got
 
     def _copy(self, x, y, n):
