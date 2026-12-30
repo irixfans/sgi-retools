@@ -6,7 +6,7 @@ from collections import defaultdict
 from math import gcd
 
 from .abi import effect
-from .access import CALLER_SAVED, LOADS, STORES, WIDEN, _Routine, _transfers
+from .access import CALLER_SAVED, COPY, LOADS, STORES, WIDEN, _Routine, _transfers
 from .bounds import _simm
 
 # a region's tag is a number: a string's hash changes from run to run, and with it the order sets are walked in
@@ -274,16 +274,10 @@ def gather(img, funcs, lo, edges, block):
     copied = set()
     for region, off, n, to_region, to_off in world.copies:
         copied |= {(to_region, to_off + o - off, s, w) for r, o, s, w in world.seen if r == region and off <= o < off + n}
-    # a block read one way after a copy says less than the word or halfword the code reads in place: leave it out there
-    held = defaultdict(set)
-    for r, o, s, w in world.seen:
-        if r is None and not s and w > 1:
-            for k in range(w):
-                held[o + k].add(w)
-    copied = {(r, o, s, w) for r, o, s, w in copied if s or w == 1 or not any(held.get(o + k, set()) - {w} for k in range(w))}
     inside = lambda o: lo <= o < img.base + img.size
     # a stride shorter than the access is an unknown index, which says nothing of the neighbours
-    uses = {(o, s if s >= w else 0, w, False) for r, o, s, w in world.seen | copied if r is None and inside(o)}
+    uses = {(o, s if s >= w else 0, w, weak) for found, weak in ((world.seen, False), (copied - world.seen, COPY))
+            for r, o, s, w in found if r is None and inside(o)}
     targets = {o for o in world.targets if inside(o)}
     for have in (*world.args.values(), *world.cells.values()):
         targets |= {o for r, o, _ in have if r is None and inside(o)}

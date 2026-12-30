@@ -14,6 +14,7 @@ TYPES = {1: 'unsigned char', 2: 'unsigned short', 4: 'unsigned int', 8: 'unsigne
 CALLER_SAVED = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 31)
 FAR = 0x2000            # past this an offset from an argument is not a field
 WIDEN = 16              # changes of one instruction's state before what still changes is forgotten
+COPY = 'copy'             # a use's weak flag when only a copy of the block was read that way
 ROUNDS = 8              # call depth accesses are carried through
 KEPT = ('void', 'char[')        # pointers and text are typed already
 
@@ -342,7 +343,8 @@ def items(uses, lo, hi, edges, closed):
         end = next((e for e in edges if e > addr), hi) if stride else addr + width
         for a in range(addr, min(end, hi) - width + 1, step or width):
             if not a % width and not closed(a, width):
-                found[(a, width)].add((weak, bool(stride)))
+                # a block read only after a copy ranks with a walk: under a direct use, over bytes, never a conflict
+                found[(a, width)].add((False, True) if weak == COPY and width > 1 else (bool(weak), bool(stride)))
     out, taken, unknown = {}, {}, set()
     for (a, width), ranks in sorted(found.items(), key=lambda kv: (min(kv[1]), -kv[0][1], kv[0][0])):
         over = {taken[x] for x in range(a, a + width) if x in taken}

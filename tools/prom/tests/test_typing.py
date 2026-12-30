@@ -98,6 +98,11 @@ class Copied(unittest.TestCase):
     def test_a_use_seen_only_through_a_copy_does_not_contest_a_direct_one(self):
         self.assertEqual(self.types([(0, 4)], 2), {PROM + 0x20: 4})
 
+    def test_two_widths_seen_only_through_copies_leave_the_wider_one(self):
+        here = PROM + 0x20
+        uses = {(here, 0, 4, access.COPY), (here, 0, 2, access.COPY)}
+        self.assertEqual(access.items(uses, here, here + 4, [], lambda a, w: False), {here: 4})
+
     def test_a_word_seen_through_a_copy_still_outweighs_a_walk_by_bytes(self):
         self.assertEqual(self.types([(1, 1)], 4), {PROM + 0x20: 4})
 
