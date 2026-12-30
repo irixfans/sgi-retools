@@ -59,7 +59,8 @@ class _Typed(_Routine):
 
     def _result(self, i, state):
         regs, slots = super()._result(i, state)
-        regs[2] = ('o', ('c',) + self.key + (i,)), 0, 0
+        target = self.calls[i][0] if i in self.calls else None
+        regs[2] = ('o', ('c',) + self.key + (i, target)), 0, 0
         return regs, slots
 
 
@@ -189,8 +190,8 @@ def _solve(anchors, fixed, equal, sites, returns):
                     for s in sorted(x for x in from_ if x):
                         give(s, types[slot])
             for s in sorted({s for e in equal for s in e} | {s for f in sites.values() for s in f if s}):
-                if s[0] == 'c' and ('r', s[1], s[3]) in types:
-                    give(s, types[('r', s[1], s[3])])
+                if s[0] == 'c' and ('r', s[1], s[4]) in types:
+                    give(s, types[('r', s[1], s[4])])
         if not clash:
             return types, banned
         banned.add(clash)
