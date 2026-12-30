@@ -78,8 +78,9 @@ class _World:
         self.header, self.rows, self.types = header, rows, {}
 
     def global_at(self, segment, address):
-        for lo, size, _ in self.rows.get(segment, ()):
-            if lo <= address < lo + size:
+        for lo, size, row in self.rows.get(segment, ()):
+            # Words merged into one row for their width may be unrelated, so only a pointer or a declared array is a slot.
+            if lo <= address < lo + size and (size <= 4 or '*' in row['type']):
                 return ('g', segment, lo)
         return None
 

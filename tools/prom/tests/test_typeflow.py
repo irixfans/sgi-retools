@@ -101,6 +101,15 @@ class Propagation(unittest.TestCase):
             {'main': 'void main(void)', 'f': 'void f(void *a0)'}, [(0x80110000, 'struct unit *')])
         self.assertEqual(types[p('f', 0)], 'unit')
 
+    def test_one_word_of_a_merged_row_does_not_type_the_others(self):
+        data, at = assemble([('label', 'main'), *push(), lui(T0, 0x8011), lw(A0, 0, T0), sw(A0, 8, T0), *pop()])
+        img = binary.Image(binary.Unit('seg', BASE, data, None))
+        code = {'functions': [{'address': {'segment': 'seg', 'address': '0x%x' % BASE}, 'size': '0x%x' % len(data), 'prototype': 'void main(void)'}],
+                'data': [{'address': {'segment': 'seg', 'address': '0x80110000'}, 'size': '0x4', 'type': 'struct unit *'},
+                         {'address': {'segment': 'seg', 'address': '0x80110008'}, 'size': '0x8', 'type': 'unsigned int[2]'}]}
+        typeflow.apply({'seg': img}, code, [], [], HEADER)
+        self.assertEqual(code['data'][1]['type'], 'unsigned int[2]')
+
     def test_a_word_loaded_over_byte_fields_is_recorded(self):
         data, at = assemble([('label', 'main'), *push(), lui(T0, 0x8011), lw(A0, 0, T0), lw(T1, 4, A0), *pop()])
         img = binary.Image(binary.Unit('seg', BASE, data, None))
