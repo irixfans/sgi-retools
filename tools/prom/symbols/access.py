@@ -66,6 +66,7 @@ def _signed(v):
 
 class _Routine:
     sealed = False      # code nothing reaches does not join back into code something does
+    cells = {}          # address: the one constant address the image stores there
 
     def __init__(self, img, start, end):
         self.img, self.start, self.end = img, start, end
@@ -73,6 +74,7 @@ class _Routine:
         self.calls = {}         # instruction index: (target address, {argument: value})
         self.bases = set()      # constants built from a lui: where an object starts
         self.returns = set()    # the values v0 holds at a return
+        self.stores = {}        # instruction index: (fixed address, value) of a word stored there
 
     def step(self, i, state):
         """The state after word i."""
@@ -131,6 +133,11 @@ class _Routine:
                         dest, out = rt, slots.get(at[1])
                 else:
                     self.accesses[i] = (at, width, rt, op in STORES)
+                    if at[0] is None and not at[2] and width == 4:
+                        if op in STORES:
+                            self.stores[i] = at[1], b
+                        elif img.canon(at[1]) in self.cells:
+                            dest, out = rt, (None, self.cells[img.canon(at[1])], 0)
             if op in LOADS and dest is None:
                 dest = rt
         elif op == 3:
@@ -234,6 +241,21 @@ class _Routine:
         return [(at, width, i in copies) for i, (at, width, _, _) in sorted(self.accesses.items())]
 
 
+def _cells(img, routines):
+    """{address: constant} of the words every store to gives the same address of the image, nulls aside."""
+    held = defaultdict(set)
+    for r in routines:
+        for addr, value in r.stores.values():
+            if value != (None, 0, 0):
+                held[img.canon(addr)].add(value)
+    out = {}
+    for addr, values in held.items():
+        v = next(iter(values))
+        if len(values) == 1 and v is not None and v[0] is None and not v[2] and img.base <= img.canon(v[1]) < img.base + img.size:
+            out[addr] = v[1]
+    return out
+
+
 def gather(img, funcs, declared=None):
     """(uses, bases, block) of one unit: uses is {(address, stride, width, weak)} of the accesses at addresses the code works
     out, stride 0 for one place, and bases the addresses it builds. funcs is [(address, size, link address)], declared
@@ -244,6 +266,12 @@ def gather(img, funcs, declared=None):
         start = (addr - img.base) // 4
         runs[addr] = _Routine(img, start, min(start + size // 4, len(img.words))).run()
         entry[addr & 0xffffffff] = entry[link & 0xffffffff] = addr
+    cells = _cells(img, runs.values())     # a table reached through a global is read at the widths of its loads
+    for addr, r in list(runs.items()):
+        if any(not store and at[0] is None and width == 4 and img.canon(at[1]) in cells for at, width, _, store in r.accesses.values()):
+            again = _Routine(img, r.start, r.end)
+            again.cells = cells
+            runs[addr] = again.run()
     uses, bases, summary = set(), set(), defaultdict(set)
     block = set()
     alias = {}      # (routine, call): (value, length) the call's result holds a copy of

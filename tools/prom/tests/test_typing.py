@@ -13,7 +13,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom.symbols import access, binary, corrections, datarows, formats, pointers, pointsto, regions  # noqa: E402
-from test_bounds import lw, T0  # noqa: E402
+from test_bounds import JR_RA, T0, addiu, i_type, lui, lw, sw  # noqa: E402
 
 PROM, KSEG0 = 0xbfc00000, 0x9fc00000
 LUI_T0, LW = 0x3c080000, lw(9, 0x20, T0)
@@ -63,6 +63,15 @@ class Flows(unittest.TestCase):
         world = pointsto._World(i, [], PROM, [], set())
         world._copy([(None, PROM, 0)], [(None, 0xa8740000, 0)], 8)
         self.assertEqual(world.copies, {(None, 0xa8740000, 8, None, PROM)})
+
+
+class Stored(unittest.TestCase):
+    def test_a_load_through_a_global_that_holds_a_table_reads_the_table_at_its_width(self):
+        lui_t0, t1 = LUI_T0 | PROM >> 16, 9
+        i = img([lui_t0, addiu(t1, T0, 0x40), lui(T0, 0x8000), sw(t1, 0x100, T0), JR_RA, 0,
+                 lui(T0, 0x8000), lw(t1, 0x100, T0), i_type(0x25, t1, 2, 6), JR_RA, 0] + [0] * 21)
+        uses, _, _ = access.gather(i, [(PROM, 24, PROM), (PROM + 24, 20, PROM + 24)])
+        self.assertIn((PROM + 0x46, 0, 2, False), uses)
 
 
 class Copied(unittest.TestCase):
