@@ -218,8 +218,8 @@ fn is_volatile(address: u64, volatile: &[(u64, u64)]) -> bool {
 }
 
 /// Ghidra prints a struct by its tag or its typedef, so both must name a type. It takes one without fields for a
-/// single byte, and casts, compares and indexes it as that.
-fn nameable_structs(types: &str) -> String {
+/// single byte, and casts, compares and indexes it as that. A field the body calls through is declared as code.
+fn nameable_structs(types: &str, c: &str) -> String {
     let typedefs: Vec<(&str, &str)> = types
         .lines()
         .filter_map(|l| l.strip_prefix("typedef struct ")?.strip_suffix(';')?.split_once(' '))
@@ -231,7 +231,12 @@ fn nameable_structs(types: &str) -> String {
     for line in types.lines() {
         match typedefs.iter().find(|(tag, name)| *line == format!("typedef struct {tag} {name};")) {
             Some((tag, name)) if !bodies.contains(tag) => out.push_str(&format!("typedef unsigned char {name};\n")),
-            _ => out.push_str(&format!("{line}\n")),
+            _ => match line.strip_prefix("    void *").and_then(|l| l.strip_suffix(';')) {
+                Some(field) if c.contains(&format!("->{field})(")) || c.contains(&format!(".{field})(")) => {
+                    out.push_str(&format!("    code *{field};\n"))
+                }
+                _ => out.push_str(&format!("{line}\n")),
+            },
         }
     }
     let named: BTreeSet<&str> = typedefs.iter().map(|(_, name)| *name).collect();
@@ -278,10 +283,21 @@ fn opening(text: &str) -> usize {
     0
 }
 
-/// Ghidra stores a constant that fills a character array as an array, which C cannot assign.
+/// Ghidra stores what fills a character array as an array, which C cannot assign.
 fn whole_arrays(c: &str) -> String {
     let mut out = c.to_owned();
     for (size, ty) in [("2", "ushort"), ("4", "uint"), ("8", "ulonglong")] {
+        let stored = format!(" = (char  [{size}])");
+        out = out
+            .split_inclusive('\n')
+            .map(|line| match line.split_once(&stored) {
+                Some((to, value)) if to.trim_start().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                    let name = to.trim_start();
+                    format!("{}*({ty} *){name}{stored}{value}", &to[..to.len() - name.len()])
+                }
+                _ => line.to_owned(),
+            })
+            .collect();
         out = out.replace(&format!("(char (*) [{size}])"), &format!("({ty} *)")).replace(&format!("(char  [{size}])"), &format!("({ty})"));
     }
     out
@@ -611,7 +627,7 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     let used = identifiers(c);
     let mut out = String::from(PRELUDE);
     if let Some(types) = ctx.types {
-        out.push_str(&nameable_structs(types));
+        out.push_str(&nameable_structs(types, c));
     }
     for id in &used {
         if let Some(define) = odd_width(id).filter(|_| !c.contains(&format!("{id} *"))) {
@@ -841,6 +857,19 @@ mod tests {
     }
 
     #[test]
+    fn an_array_stored_whole_is_stored_as_a_word() {
+        let c = "  acStack_c = (char  [4])x;\n";
+        assert_eq!(whole_arrays(c), "  *(uint *)acStack_c = (uint)x;\n");
+    }
+
+    #[test]
+    fn a_field_the_body_calls_through_is_code() {
+        let types = "struct s {\n    void *op;\n    void *data;\n};\n";
+        let out = nameable_structs(types, "(*p->op)(1); free(p->data);");
+        assert!(out.contains("    code *op;\n    void *data;\n"), "{out}");
+    }
+
+    #[test]
     fn a_call_through_data_calls_it_as_code() {
         let signatures = BTreeMap::new();
         let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 4 };
@@ -961,7 +990,7 @@ mod tests {
     #[test]
     fn every_struct_tag_names_a_type() {
         let types = "struct _C {\n    int a;\n};\ntypedef struct _C C;\nstruct unit {\n    int b;\n};\nstruct _M;\ntypedef struct _M M;\n";
-        let out = nameable_structs(types);
+        let out = nameable_structs(types, "");
         for line in ["typedef struct _C C;", "typedef struct _C _C;", "typedef struct unit unit;", "typedef unsigned char M;", "typedef unsigned char _M;"] {
             assert!(out.lines().any(|l| l == line), "missing {line:?} in\n{out}");
         }
