@@ -56,6 +56,12 @@ class Flows(unittest.TestCase):
         flow = pointsto._Flow(pointsto._World(i, [], PROM, [], set()), PROM, 0, 4)
         self.assertEqual(flow._moved((None, KSEG0 + 0x1000, 0), -0x1000 + 8, False), (None, PROM + 8, 0))
 
+    def test_a_block_copied_out_of_the_image_keeps_its_source(self):
+        i = img([0] * 4)
+        world = pointsto._World(i, [], PROM, [], set())
+        world._copy([(None, PROM, 0)], [(None, 0xa8740000, 0)], 8)
+        self.assertEqual(world.copies, {(None, 0xa8740000, 8, None, PROM)})
+
 
 class Carve(unittest.TestCase):
     def test_a_sure_pointer_cuts_a_byte_row_but_not_a_typed_one(self):
