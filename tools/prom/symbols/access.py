@@ -446,7 +446,6 @@ def apply(doc, ready, refs, pointed=(), declared=None, follow=False):
                 shut.update(range(*span(r)))
         if follow:
             uses, targets = pointsto.gather(img, funcs, lo, edges, block)
-            uses = {(a, s, w, False) for a, s, w in uses}
             edges = sorted(set(edges) | targets)
             shut.update(x for r in mine if r.get('accessed') for x in range(*span(r)))
             shut.update(x for s, a in pointed if s == seg for x in range(a, a + 4))

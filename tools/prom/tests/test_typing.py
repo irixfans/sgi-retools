@@ -65,6 +65,17 @@ class Flows(unittest.TestCase):
         self.assertEqual(world.copies, {(None, 0xa8740000, 8, None, PROM)})
 
 
+class Copied(unittest.TestCase):
+    def test_a_use_seen_only_through_a_copy_does_not_contest_a_direct_one(self):
+        here, copy = PROM + 0x20, ('h', 1)
+        def run(flow):
+            flow.world.seen |= {(None, here, 0, 4), (copy, 0, 0, 2)}
+            flow.world.copies.add((copy, 0, 8, None, here))
+        with mock.patch.object(pointsto._Flow, 'run', run):
+            uses, _ = pointsto.gather(img([0] * 16), [(PROM, 16, PROM)], PROM, [], set())
+        self.assertEqual(access.items(uses, PROM, PROM + 64, [], lambda a, w: False), {here: 4})
+
+
 class Carve(unittest.TestCase):
     def test_a_sure_pointer_cuts_a_byte_row_but_not_a_typed_one(self):
         sure = [{'segment': 'seg', 'sure': True, 'width': 4, 'address': '0x%x' % (PROM + a)} for a in (4, 16)]

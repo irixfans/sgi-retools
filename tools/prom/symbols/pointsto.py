@@ -253,7 +253,7 @@ class _World:
 
 
 def gather(img, funcs, lo, edges, block):
-    """(uses, targets) of one unit: uses is {(address, stride, width)} of the accesses through pointers to image data at
+    """(uses, targets) of one unit: uses is {(address, stride, width, weak)} of the accesses through pointers to image data at
     or past lo, targets the addresses those pointers aim at. funcs is [(address, size, link address)], block the
     (routine, argument) pairs that move blocks and type nothing."""
     world = _World(img, funcs, lo, edges, block)
@@ -267,12 +267,14 @@ def gather(img, funcs, lo, edges, block):
             _Flow(world, addr, start, end).run()
         if before == (len(world.seen), sum(map(len, world.cells.values())), sum(map(len, world.args.values())), sum(map(len, world.returns.values()))):
             break
-    seen = set(world.seen)
+    seen = {k: False for k in world.seen}        # place and width: True when only a copy was read that way
     for region, off, n, to_region, to_off in world.copies:
-        seen |= {(to_region, to_off + o - off, s, w) for r, o, s, w in world.seen if r == region and off <= o < off + n}
+        for r, o, s, w in world.seen:
+            if r == region and off <= o < off + n:
+                seen.setdefault((to_region, to_off + o - off, s, w), True)
     inside = lambda o: lo <= o < img.base + img.size
     # a stride shorter than the access is an unknown index, which says nothing of the neighbours
-    uses = {(o, s if s >= w else 0, w) for r, o, s, w in seen if r is None and inside(o)}
+    uses = {(o, s if s >= w else 0, w, copy) for (r, o, s, w), copy in seen.items() if r is None and inside(o)}
     targets = {o for o in world.targets if inside(o)}
     for have in (*world.args.values(), *world.cells.values()):
         targets |= {o for r, o, _ in have if r is None and inside(o)}
