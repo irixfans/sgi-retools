@@ -6,7 +6,7 @@ import re
 from collections import defaultdict
 
 from . import prepare, protos, settle, units
-from .access import _Routine, _add, _transfers
+from .access import LOADS, STORES, _Routine, _add, _transfers
 from .bounds import _simm
 
 ROUNDS = 12         # call and load depth a type is carried through
@@ -134,14 +134,8 @@ def _anchors(protos_, rows, header):
     return types, fixed
 
 
-def _edges(world, imgs, funcs, arity):
-    """(equal, sites, returns) of one pass: slot pairs that hold one pointer, {parameter: {argument slot, None for
-    anything else}} over every call, and {result: the same} over every return."""
-    starts = {seg: {a for a, _ in f} for seg, f in funcs.items()}
-    equal, sites, returns = set(), defaultdict(set), defaultdict(set)
-
-    def source(v):
-        return () if v == NULL else (_origin(v),)
+def _runs(world, imgs, funcs):
+    """Each routine run, with the states of its delay slots."""
     for segment, img in imgs.items():
         for addr, size in funcs[segment]:
             start = (addr - img.base) // 4
@@ -152,26 +146,56 @@ def _edges(world, imgs, funcs, arity):
             for i in sorted(run.states):
                 if _transfers(img.words[i]) and i + 1 < end and i + 1 not in states:
                     states[i + 1] = run.step(i, run.states[i])
-            for i in sorted(states):
-                w = img.words[i]
-                op, rs, rt = w >> 26, (w >> 21) & 31, (w >> 16) & 31
-                if op == SW and rs != 29 and rt:
-                    held = _origin(states[i][0].get(rt))
-                    to = run.slot(i, states[i])
-                    if held and to:
-                        equal.add((held, to))
-                target = (((img.base + 4 * i) & 0xf0000000) | (w & 0x3ffffff) << 2) if op in (2, 3) else None
-                jr = op == 0 and w & 63 == 8 and rs == 31
-                if not (jr or target in starts[segment] and (op == 3 or not addr <= target < addr + size)):
-                    continue
-                after = run.step(i, states[i])
-                if i + 1 < end:
-                    after = run.step(i + 1, after)
-                if jr:
-                    returns[('r', segment, addr)].update(source(after[0].get(2)))
-                else:
-                    for k in range(arity.get((segment, target), 4)):
-                        sites[('p', segment, target, k)].update(source(after[0].get(4 + k)))
+            yield segment, addr, size, img, run, states, end
+
+
+def _mixed(world, imgs, funcs):
+    """{struct tag: {(offset, width): [instruction address]}} of the loads and stores through a typed pointer whose
+    width is not that of the field at the offset."""
+    out = defaultdict(lambda: defaultdict(list))
+    for _, _, _, img, _, states, _ in _runs(world, imgs, funcs):
+        for i in sorted(states):
+            w = img.words[i]
+            width, rs = LOADS.get(w >> 26) or STORES.get(w >> 26), (w >> 21) & 31
+            base = width and states[i][0].get(rs)
+            if not base or type(base[0]) is not tuple or base[0][0] != 'o':
+                continue
+            tag, offset = world.types.get(base[0][1]), _add(base, (None, _simm(w) & 0xffffffff, 0))[1]
+            for _, at, size, count in world.header.leaves(tag) or ():
+                if at <= offset < at + size * count and (width != size or (offset - at) % size):
+                    out[tag]['0x%x' % offset, width].append('0x%x' % (img.base + 4 * i))
+    return out
+
+
+def _edges(world, imgs, funcs, arity):
+    """(equal, sites, returns) of one pass: slot pairs that hold one pointer, {parameter: {argument slot, None for
+    anything else}} over every call, and {result: the same} over every return."""
+    starts = {seg: {a for a, _ in f} for seg, f in funcs.items()}
+    equal, sites, returns = set(), defaultdict(set), defaultdict(set)
+
+    def source(v):
+        return () if v == NULL else (_origin(v),)
+    for segment, addr, size, img, run, states, end in _runs(world, imgs, funcs):
+        for i in sorted(states):
+            w = img.words[i]
+            op, rs, rt = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+            if op == SW and rs != 29 and rt:
+                held = _origin(states[i][0].get(rt))
+                to = run.slot(i, states[i])
+                if held and to:
+                    equal.add((held, to))
+            target = (((img.base + 4 * i) & 0xf0000000) | (w & 0x3ffffff) << 2) if op in (2, 3) else None
+            jr = op == 0 and w & 63 == 8 and rs == 31
+            if not (jr or target in starts[segment] and (op == 3 or not addr <= target < addr + size)):
+                continue
+            after = run.step(i, states[i])
+            if i + 1 < end:
+                after = run.step(i + 1, after)
+            if jr:
+                returns[('r', segment, addr)].update(source(after[0].get(2)))
+            else:
+                for k in range(arity.get((segment, target), 4)):
+                    sites[('p', segment, target, k)].update(source(after[0].get(4 + k)))
     return equal, sites, returns
 
 
@@ -213,7 +237,7 @@ def images(an):
 
 
 def propagate(imgs, functions, data, header):
-    """(types, conflicts) for the prototypes of functions and the data list. conflicts is {slot: the types that reach
+    """(types, conflicts, mixed-width accesses) for the prototypes of functions and the data list. conflicts is {slot: the types that reach
     it}, and such a slot gets no type."""
     rows = defaultdict(list)
     for r in data:
@@ -239,7 +263,8 @@ def propagate(imgs, functions, data, header):
             break
         seen = got
     conflicts = {slot: sorted(tags) for slot, tags in reach.items() if len(tags) > 1}
-    return {slot: tag for slot, tag in world.types.items() if slot not in conflicts}, conflicts
+    world.types = {slot: tag for slot, tag in world.types.items() if slot not in conflicts}
+    return world.types, conflicts, _mixed(world, imgs, funcs)
 
 
 def _retype(text, header, types, key):
@@ -278,7 +303,11 @@ def apply(imgs, code, stats, held, header_text):
             if text:
                 bare[key] = f
                 f.update(prototype=text, prototype_basis='binary')
-    types, conflicts = propagate(imgs, code['functions'], code['data'], header)
+    types, conflicts, mixed = propagate(imgs, code['functions'], code['data'], header)
+    for row in code.get('types', ()):
+        got = mixed.get(row['type'].split()[-1])
+        if got:
+            row['mixed'] = [{'offset': o, 'width': w, 'at': sorted(set(at))} for (o, w), at in sorted(got.items(), key=lambda g: (int(g[0][0], 16), g[0][1]))]
     for f in code['functions']:
         if 'prototype' not in f:
             continue

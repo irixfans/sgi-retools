@@ -171,7 +171,10 @@
                     "properties": {"type": {"type": "string"}, "access": {"enum": ["device-read", "device-write", "device-read-write", "host"]},
                                    "grade": {"$ref": "#/$defs/grade"}, "why": {"type": "string"}, "size": {"$ref": "#/$defs/hex"},
                                    "fields": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["name", "offset", "width", "count"],
-                                              "properties": {"name": {"type": "string"}, "offset": {"$ref": "#/$defs/hex"}, "width": {"enum": [1, 2, 4, 8]}, "count": {"type": "integer"}}}}}}
+                                              "properties": {"name": {"type": "string"}, "offset": {"$ref": "#/$defs/hex"}, "width": {"enum": [1, 2, 4, 8]}, "count": {"type": "integer"}}}},
+                                   "mixed": {"type": "array", "description": "Loads and stores, found through typed pointers, whose width is not the field's at that offset: a byte-order rewrite has to handle these sites apart.",
+                                             "items": {"type": "object", "additionalProperties": false, "required": ["offset", "width", "at"],
+                                                       "properties": {"offset": {"$ref": "#/$defs/hex"}, "width": {"enum": [1, 2, 4, 8]}, "at": {"type": "array", "items": {"$ref": "#/$defs/hex"}}}}}}}
         },
         "data": {
           "description": "Strings, tables and globals the routines reference by address, each typed with a C type of the image's types header (a base type, or an array of one). writable is true when a store instruction resolves into the object, false when none does and no pointer to it escapes the scan or is held in the image's data, and absent when a write through such a pointer would be invisible.",

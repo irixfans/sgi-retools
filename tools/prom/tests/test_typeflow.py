@@ -36,7 +36,7 @@ def program(items, prototypes, rows=(), header=HEADER):
     functions = [{'address': {'segment': 'seg', 'address': '0x%x' % (BASE + at[n])}, 'size': '0x%x' % (end - at[n]), 'prototype': p}
                  for (n, p), end in zip(prototypes.items(), ends)]
     data_rows = [{'address': {'segment': 'seg', 'address': '0x%x' % a}, 'size': '0x4', 'type': t} for a, t in rows]
-    types, clashes = typeflow.propagate({'seg': img}, functions, data_rows, protos.Header(header))
+    types, clashes, _ = typeflow.propagate({'seg': img}, functions, data_rows, protos.Header(header))
     return types, clashes, lambda n, k: ('p', 'seg', BASE + at[n], k)
 
 
@@ -100,6 +100,15 @@ class Propagation(unittest.TestCase):
              addiu(T1, 0, 1), ('label', 'go'), ('jal', 'f'), lw(A0, 16), *pop(), ('label', 'f'), JR_RA, NOP],
             {'main': 'void main(void)', 'f': 'void f(void *a0)'}, [(0x80110000, 'struct unit *')])
         self.assertEqual(types[p('f', 0)], 'unit')
+
+    def test_a_word_loaded_over_byte_fields_is_recorded(self):
+        data, at = assemble([('label', 'main'), *push(), lui(T0, 0x8011), lw(A0, 0, T0), lw(T1, 4, A0), *pop()])
+        img = binary.Image(binary.Unit('seg', BASE, data, None))
+        code = {'functions': [{'address': {'segment': 'seg', 'address': '0x%x' % BASE}, 'size': '0x%x' % len(data), 'prototype': 'void main(void)'}],
+                'data': [{'address': {'segment': 'seg', 'address': '0x80110000'}, 'size': '0x4', 'type': 'struct flags *'}],
+                'types': [{'type': 'struct flags'}]}
+        typeflow.apply({'seg': img}, code, [], [], 'struct flags { unsigned int word; unsigned char byte[4]; };\n')
+        self.assertEqual(code['types'][0]['mixed'], [{'offset': '0x4', 'width': 4, 'at': ['0x%x' % (BASE + 16)]}])
 
 
 class Apply(unittest.TestCase):
