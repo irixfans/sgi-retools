@@ -75,14 +75,20 @@ class Stored(unittest.TestCase):
 
 
 class Copied(unittest.TestCase):
-    def test_a_use_seen_only_through_a_copy_does_not_contest_a_direct_one(self):
+    def types(self, direct, copied):
         here, copy = PROM + 0x20, ('h', 1)
         def run(flow):
-            flow.world.seen |= {(None, here, 0, 4), (copy, 0, 0, 2)}
+            flow.world.seen |= {(None, here, s, w) for s, w in direct} | {(copy, 0, 0, copied)}
             flow.world.copies.add((copy, 0, 8, None, here))
         with mock.patch.object(pointsto._Flow, 'run', run):
             uses, _ = pointsto.gather(img([0] * 16), [(PROM, 16, PROM)], PROM, [], set())
-        self.assertEqual(access.items(uses, PROM, PROM + 64, [], lambda a, w: False), {here: 4})
+        return access.items(uses, PROM + 0x20, PROM + 0x24, [PROM + 0x24], lambda a, w: False)
+
+    def test_a_use_seen_only_through_a_copy_does_not_contest_a_direct_one(self):
+        self.assertEqual(self.types([(0, 4)], 2), {PROM + 0x20: 4})
+
+    def test_a_word_seen_through_a_copy_still_outweighs_a_walk_by_bytes(self):
+        self.assertEqual(self.types([(1, 1)], 4), {PROM + 0x20: 4})
 
 
 class Stated(unittest.TestCase):

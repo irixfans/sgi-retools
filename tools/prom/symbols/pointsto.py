@@ -269,14 +269,19 @@ def gather(img, funcs, lo, edges, block):
             _Flow(world, addr, start, end).run()
         if before == (len(world.seen), sum(map(len, world.cells.values())), sum(map(len, world.args.values())), sum(map(len, world.returns.values()))):
             break
-    seen = {k: False for k in world.seen}        # place and width: True when only a copy was read that way
+    copied = set()
     for region, off, n, to_region, to_off in world.copies:
-        for r, o, s, w in world.seen:
-            if r == region and off <= o < off + n:
-                seen.setdefault((to_region, to_off + o - off, s, w), True)
+        copied |= {(to_region, to_off + o - off, s, w) for r, o, s, w in world.seen if r == region and off <= o < off + n}
+    # a block read one way after a copy says less than the word or halfword the code reads in place: leave it out there
+    held = defaultdict(set)
+    for r, o, s, w in world.seen:
+        if r is None and not s and w > 1:
+            for k in range(w):
+                held[o + k].add(w)
+    copied = {(r, o, s, w) for r, o, s, w in copied if s or w == 1 or not any(held.get(o + k, set()) - {w} for k in range(w))}
     inside = lambda o: lo <= o < img.base + img.size
     # a stride shorter than the access is an unknown index, which says nothing of the neighbours
-    uses = {(o, s if s >= w else 0, w, copy) for (r, o, s, w), copy in seen.items() if r is None and inside(o)}
+    uses = {(o, s if s >= w else 0, w, False) for r, o, s, w in world.seen | copied if r is None and inside(o)}
     targets = {o for o in world.targets if inside(o)}
     for have in (*world.args.values(), *world.cells.values()):
         targets |= {o for r, o, _ in have if r is None and inside(o)}
