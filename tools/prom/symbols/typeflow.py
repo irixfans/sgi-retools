@@ -19,6 +19,10 @@ def _origin(v):
     return v[0][1] if v is not None and type(v[0]) is tuple and v[0][0] == 'o' and v[1] == 0 and v[2] == 0 else None
 
 
+def _end(members):
+    return members[-1][1] + members[-1][2] * members[-1][3]
+
+
 class _Typed(_Routine):
     """One routine run with every value remembering which slot it came from."""
     sealed = True
@@ -52,6 +56,9 @@ class _Typed(_Routine):
             slot = self.slot(i, state)
             if slot:
                 regs[rt] = ('o', slot), 0, 0
+            elif self.world.past_end(state[0].get((w >> 21) & 31), w):
+                # An index that is still the constant of the path that never loads: nothing, so a later index can supply.
+                regs[rt] = NULL
         elif w >> 26 == 0 and w & 63 in (0x21, 0x2d):       # index + table base, which access.py forgets in this order
             a, b = state[0].get((w >> 21) & 31), state[0].get(rt)
             if a and b and a[0] == 'idx' and b[0] is None and b[2] == 0:
@@ -75,6 +82,14 @@ class _World:
             if lo <= address < lo + size:
                 return ('g', segment, lo)
         return None
+
+    def past_end(self, base, word):
+        """True when a load is at a constant offset beyond the struct its typed base points at."""
+        if base is None or type(base[0]) is not tuple or base[0][0] != 'o':
+            return False
+        at = _add(base, (None, _simm(word) & 0xffffffff, 0))
+        members = self.header.layout(self.types.get(at[0][1]))
+        return bool(members) and at[2] == 0 and at[1] >= _end(members)
 
     def member_at(self, slot, offset):
         tag = self.types.get(slot)

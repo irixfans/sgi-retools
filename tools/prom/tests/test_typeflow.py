@@ -10,9 +10,13 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom.symbols import binary, protos, typeflow  # noqa: E402
-from test_bounds import A0, A1, BASE, JR_RA, NOP, T0, T1, assemble, lui, lw, pop, push, sw  # noqa: E402
+from test_bounds import A0, A1, BASE, JR_RA, NOP, T0, T1, addiu, assemble, lui, lw, pop, push, sw  # noqa: E402
 
 V0, A2 = 2, 6
+
+
+def sll(rd, rt, n):
+    return rt << 16 | rd << 11 | n << 6
 
 
 def addu(rd, rs, rt):
@@ -71,6 +75,16 @@ class Propagation(unittest.TestCase):
     def test_a_function_pointer_parameter_keeps_its_own_commas(self):
         got = typeflow._retype('void h(void (*cb)(int, int), void *a1)', protos.Header(HEADER), {('p', 'seg', 0, 1): 'unit'}, ('seg', 0))
         self.assertEqual(got, 'void h(void (*cb)(int, int), struct unit *a1)')
+
+    def test_a_pointer_loaded_from_an_indexed_member_survives_the_path_that_skips_the_load(self):
+        types, _, p = program(
+            [('label', 'main'), *push(), lui(T0, 0x8011), lw(A1, 0, T0),
+             addiu(T1, 0, 255), ('bnez', A0, 'load'), NOP, ('b', 'go'), NOP,
+             ('label', 'load'), lui(T1, 0), ('label', 'go'), sll(T1, T1, 2), addu(T1, A1, T1), lw(A0, 4, T1),
+             ('jal', 'f'), NOP, *pop(), ('label', 'f'), JR_RA, NOP],
+            {'main': 'void main(unsigned int a0)', 'f': 'void f(void *a0)'}, [(0x80110000, 'struct table *')],
+            HEADER + 'struct table { unsigned int n; struct unit *units[4]; };\n')
+        self.assertEqual(types[p('f', 0)], 'unit')
 
 
 if __name__ == '__main__':
