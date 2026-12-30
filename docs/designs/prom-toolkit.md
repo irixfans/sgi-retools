@@ -364,11 +364,13 @@ retools/tools/re-run --ghidra-export IMAGE --sgi-prom MANIFEST [--program NAME] 
   nothing of the source is written.
   A shared tail (code the routine before it runs on into) that some routine calls or a sure pointer aims at is entered
   like a routine, so it is listed as one (`kind` function, not `tail`) and the build prints how many. A tail that only
-  jumps and branches enter stays a tail.
+  jumps and branches enter stays a tail. A sure pointer at an instruction inside a routine also makes an entry there, unless
+  it is a label of a routine with a computed jump. An entry at a delay slot overlaps the routine that owns it; elsewhere
+  that routine ends at the new entry and falls through into it.
   `<image>.pointers.json` lists the pointers the image stores in its data, for a link step that moves code: a sorted
   list of `{segment, address, width, target, target_kind, target_row, sure, in_code, why}` (the `pointer` definition
   of the schema). A word is listed when it is not an instruction, is spelled as an address of its unit's kind and lands
-  on a routine start (`routine`) or inside a data row of the code file (`data`). `sure` is true only for an entry of
+  on a routine start (`routine`), on an instruction inside a routine (`label`) or inside a data row of the code file (`data`). `sure` is true only for an entry of
   a table (three or more listed words of one kind a constant stride apart, at most 64 bytes), or one of three or more
   routine pointers outside any table that are each at most 64 bytes from the one before (records of mixed width), or a
   word that code loads from its constant address (or through a saved register that starts at a constant, also when the
@@ -376,7 +378,7 @@ retools/tools/re-run --ghidra-export IMAGE --sgi-prom MANIFEST [--program NAME] 
   the words from the first up to the first that is no pointer) and then calls or jumps through or reads or writes
   through, or a word that code loads from its constant address whose value is exactly a routine start; `why` says which, or what is missing. The build prints how many doubtful pointers aim at a routine
   start (a relink leaves those unrelocated) and whether each is alone or in a run of two. `in_code` marks a literal pool among a routine's instructions, listed only when code loads it. Not listed:
-  values that land inside a routine rather than on its start (except as below), pointers into another segment, and
+  values that land inside a routine at no instruction of it, pointers into another segment, and
   strings no data row covers. A switch table is found from its dispatch (`symbols/jumptables.py`): an index is compared with
   a limit (`sltiu`, `sltu` against a constant or an `andi` mask), shifted by the entry width, added to a table address built
   from constants, loaded and jumped through. The limit bounds the table; it is refused unless every entry lands on an

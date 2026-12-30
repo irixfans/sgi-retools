@@ -125,12 +125,25 @@ class Pointers(unittest.TestCase):
             self.assertIn('entry %d of 3 routine pointers in records at most 64 bytes apart from %s' % (k, hex(BASE + self.at['recs'])), r['why'])
 
     def test_values_that_are_not_pointers_are_not_listed(self):
-        for label in ('middle', 'plain'):
+        for label in ('plain',):
             for k in range(4):
                 self.assertNotIn(BASE + self.at[label] + 4 * k, self.by, label)
 
-    def test_a_value_inside_a_routine_is_counted_and_not_listed(self):
-        self.assertEqual(self.rep['pointers_left'], {'inside a routine': 1})
+    def test_a_doubtful_value_inside_a_routine_is_listed_as_a_label_of_it(self):
+        r = self.row('middle')
+        self.assertEqual((r['sure'], r['target'], r['target_kind'], r['target_row']),
+                         (False, hex(BASE + self.at['a_mid']), 'label', hex(BASE + self.at['a'])))
+
+    def test_sure_pointers_at_a_delay_slot_make_it_an_entry_that_overlaps_the_routine_owning_it(self):
+        items = [*main_calling('a', 'b'), ('label', 'a'), addiu(T0, T0, 1), JR_RA, ('label', 'slot'), addiu(T0, T0, 2),
+                 ('label', 'b'), *push(), addiu(T0, T0, 3), *pop(), *[NOP] * 8,
+                 ('label', 'table'), ('word', 'a'), ('word', 'slot'), ('word', 'b'), 0]
+        data, at = assemble(items)
+        out, _ = build.build(data, 'blob.img', None, [], None)
+        sizes = {int(f['address']['address'], 16) - BASE: int(f['size'], 16) for f in json.loads(out['blob.img.code.json'])['functions']}
+        self.assertEqual((sizes[at['a']], sizes[at['slot']]), (12, 4))
+        r = next(r for r in json.loads(out['blob.img.pointers.json']) if int(r['address'], 16) == BASE + at['table'] + 4)
+        self.assertEqual((r['sure'], r['target_kind'], r['target_row']), (True, 'routine', hex(BASE + at['slot'])))
 
     def test_no_instruction_is_listed_and_every_row_validates(self):
         validate_pointers(self.rows)

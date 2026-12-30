@@ -5,7 +5,8 @@ one) and lands on a routine start or inside a data row. It is sure only with evi
 table (three or more candidates a constant stride apart, aiming at the same kind of thing), or code loads it from its
 address, or through a pointer that steps along its table, and calls, jumps or loads and stores through the result, or code loads
 it from its address and its value is exactly a routine start. Everything else is listed as doubtful, with what is
-missing. A word inside a routine's range that no instruction reaches (a literal pool) is a candidate only when code
+missing. A value that lands on an instruction inside a routine is a candidate too, a label until the code map enters it.
+A word inside a routine's range that no instruction reaches (a literal pool) is a candidate only when code
 loads it."""
 from bisect import bisect
 from collections import defaultdict
@@ -212,16 +213,20 @@ def _records(order, cands, table):
     return out
 
 
-def find(an, doc, alone=False, fresh=None, tables=None, inside=None):
+def find(an, doc, alone=False, fresh=None, tables=None, only=None):
     """(rows, left) for an analysed image and its code document: the sorted pointer rows, and counts of the words left
-    out because they aim inside a routine rather than at its start ({'inside a routine': n}). With a list as fresh, a word
-    that aims at the unit's data outside every data row is a candidate too; the ones that are sure add (segment, address)
-    of their target to it, and the others are left out ({'at no data row': n}). The switch tables the routines index
-    and jump through (jumptables.py) give a sure row for each entry, aimed at a routine start or, as a label, inside the
+    out because they aim inside a routine but at no instruction of it ({'inside a routine': n}). only is one settled
+    Image to read instead of the image's units. With a list as fresh, a word that aims at the unit's data outside every data
+    row is a candidate too; the ones that are sure add (segment, address) of their target to it, and the others are left
+    out ({'at no data row': n}). The switch tables the routines index and jump through (jumptables.py) give a sure row for
+    each entry, aimed at a routine start or, as a label, inside the
     routine; with a list as tables, each one's (segment, address, size, width) is added to it."""
     rows, left = [], defaultdict(int)
-    ready = [(unit, prepare(unit, None, alone)) for unit, _ in units(an, alone)]
-    settle([img for _, img in ready if img])
+    if only:
+        ready = [(only.unit, only)]
+    else:
+        ready = [(unit, prepare(unit, None, alone)) for unit, _ in units(an, alone)]
+        settle([img for _, img in ready if img])
     for unit, img in ready:
         if img is None:
             continue
@@ -268,11 +273,13 @@ def find(an, doc, alone=False, fresh=None, tables=None, inside=None):
             if hit is None:
                 v = _value(img, i, wide)
                 off = img.locate(v) if v > 0x10000 and _spelled(img, v, wide) else None
-                home = next((s for s, z in funcs if s < (off or 0) < s + z), None) if off is not None else None
-                left['inside a routine'] += home is not None
-                if home is not None and inside is not None:
-                    inside.append((seg, img.base + 4 * i, img.base + off, img.base + home))
-            elif not pool[i] or img.base + 4 * i in loads:      # a word among the instructions counts only when code loads it
+                if off is None or not any(s < off < s + z for s, z in funcs):
+                    continue
+                if off % 4 or off // 4 not in executed:
+                    left['inside a routine'] += 1
+                    continue
+                hit = 'routine', img.base + off, img.base + off, False
+            if not pool[i] or img.base + 4 * i in loads:      # a word among the instructions counts only when code loads it
                 cands[4 * i] = (_value(img, i, wide), *hit[:3], hit[3])
         order = sorted(cands)
         table = _tables(order, cands, width)
@@ -304,7 +311,7 @@ def find(an, doc, alone=False, fresh=None, tables=None, inside=None):
                 (kind_, at_), first, d = walked[off]
                 facts.append('code at %s loads it through a pointer that starts at %s and steps %d bytes, and %s' % (
                     at_, _hex(first), d, {'call': 'calls through it', 'jump': 'jumps through it', 'base': 'reads or writes through it'}[kind_]))
-            if not ev and not facts and tk == 'routine' and addr in loads:
+            if not ev and not facts and tk == 'routine' and row - img.base in starts and addr in loads:
                 facts.append('code at %s loads it and its value is a routine start' % loads[addr][0])
             proof[off] = facts
         for off in order:       # a slot beside a sure one, in a table of three or more, shares its evidence
@@ -319,7 +326,9 @@ def find(an, doc, alone=False, fresh=None, tables=None, inside=None):
                 left['at no data row'] += 1
                 continue
             near = (off - width in cands) + (off + width in cands)
-            what = 'a routine start' if tk == 'routine' else 'inside a data row'
+            what = 'inside a data row'
+            if tk == 'routine':
+                what = 'a routine start' if row - img.base in starts else 'inside a routine'
             if facts:
                 why = '; '.join(facts)
             elif pool[off // 4]:
@@ -330,6 +339,8 @@ def find(an, doc, alone=False, fresh=None, tables=None, inside=None):
                 why = 'value is %s; no table around it and no code loads it' % what
             if new:
                 fresh.append((seg, row))
+            if tk == 'routine' and row - img.base not in starts:
+                tk, row = 'label', img.base + max(s for s, z in funcs if s < row - img.base < s + z)
             rows.append({'segment': seg, 'address': _hex(addr), 'width': width, 'target': _hex(v), 'target_kind': tk, 'target_row': _hex(row),
                          'sure': bool(facts), 'in_code': bool(pool[off // 4]), 'why': why})
         order_ = sorted(starts)
