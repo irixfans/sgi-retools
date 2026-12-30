@@ -42,7 +42,7 @@ def _add(a, b, sign=1):
     """a + b, or a - b with sign -1, or None."""
     if a[0] == 'idx' and b[0] == 'idx':
         return ('idx', a[1], a[2] + sign * b[2]) if a[1] == b[1] else ('idx', a[1], gcd(a[2], b[2]))
-    if b[0] is None and b[2] == 0:
+    if b[0] is None and b[2] == 0 and not (sign > 0 and a[0] == 'idx'):      # an index plus a base is below
         return None if a[0] == 'idx' else (a[0], (a[1] + sign * b[1]) & 0xffffffff if a[0] is None else a[1] + sign * _signed(b[1]), a[2])
     if sign > 0 and a[0] is None and a[2] == 0 and b[0] != 'idx':
         return _add(b, a)

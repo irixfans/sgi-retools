@@ -45,6 +45,13 @@ class Kseg0(unittest.TestCase):
         self.assertIn(PROM + 0x20, refs.access)
 
 
+class Flows(unittest.TestCase):
+    def test_an_index_plus_a_base_walks_from_the_base_in_either_order(self):
+        base, index = (None, 0x100, 0), ('idx', 1, 20)
+        self.assertEqual(access._add(index, base), (None, 0x100, 20))
+        self.assertEqual(access._add(base, index), (None, 0x100, 20))
+
+
 class Carve(unittest.TestCase):
     def test_a_sure_pointer_cuts_a_byte_row_but_not_a_typed_one(self):
         sure = [{'segment': 'seg', 'sure': True, 'width': 4, 'address': '0x%x' % (PROM + a)} for a in (4, 16)]
