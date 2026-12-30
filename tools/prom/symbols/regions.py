@@ -255,8 +255,8 @@ def gather(img, funcs, sites=False):
         seen, built, stores, escapes = scan(img, a, a + f.size // 4, got)
         refs.sites += [(k, img.base + 4 * i, lo, hi) for k, i, lo, hi in got or ()]
         for addr, widths in seen.items():
-            refs.access[addr] |= widths
-        refs.taken |= set(built.values())
+            refs.access[img.canon(addr)] |= widths
+        refs.taken |= {img.canon(v) for v in built.values()}
         refs.stores += stores
         refs.escapes |= escapes
     return refs

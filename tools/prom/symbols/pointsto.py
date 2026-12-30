@@ -67,7 +67,7 @@ class _Flow(_Routine):
             out = ('i', b[1], b[2] << sa) if b and b[0] == 'i' else ('i', i, 1 << sa) if sa else None
         elif (op in LOADS or op in STORES) and a and a[0] == 'p':
             width = LOADS.get(op) or STORES[op]
-            places = [(r, o + imm if r else (o + imm) & 0xffffffff, s) for r, o, s in a[1]]
+            places = [(r, o + imm if r else img.canon((o + imm) & 0xffffffff), s) for r, o, s in a[1]]
             for r, o, s in places:
                 world.access(self.addr, r, o, s, width)
             if op == 0x2b and b and b[0] == 'p':
@@ -207,9 +207,10 @@ class _World:
         for o in offs:
             got |= self.cells.get((region, o), set())
             k = (o - self.img.base) // 4 if region is None else -1
-            if 0 <= k < len(self.img.words) and not o % 4 and self.pointer(self.img.words[k]):
-                got.add((None, self.img.words[k], 0))
-                self.targets.add(self.img.words[k])
+            v = self.img.canon(self.img.words[k]) if 0 <= k < len(self.img.words) and not o % 4 else None
+            if v is not None and self.pointer(v):
+                got.add((None, v, 0))
+                self.targets.add(v)
         return got
 
     def call(self, site, targets, args):

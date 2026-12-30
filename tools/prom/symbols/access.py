@@ -257,14 +257,14 @@ def gather(img, funcs, declared=None):
                 return
             sym, off = copy[0][0], copy[0][1] + off
         if sym is None:
-            uses.add((off & 0xffffffff, stride, width, weak))
+            uses.add((img.canon(off & 0xffffffff), stride, width, weak))
         elif sym != 'sp' and sym[0] == 'a' and -FAR < off < FAR:
             summary[owner].add((sym[1], off, stride, width, weak))
     for addr, args in (declared or {}).items():
         summary[addr] |= {(k, off, 0, width, False) for k, fields in args.items() for off, width in fields}
     facts = {addr: r.facts() for addr, r in runs.items()}
     for addr, r in runs.items():
-        bases |= r.bases
+        bases |= {img.canon(a) for a in r.bases}
         for (sym, off, stride), width, weak in facts[addr]:
             note(addr, (sym, off), stride, width, weak)
     for _ in range(ROUNDS):

@@ -69,6 +69,12 @@ class Image:
         off = (phys(value) - phys(self.base)) & 0x1fffffff
         return off if off < self.size else None
 
+    def canon(self, value):
+        """value spelled at the unit's own base when it names the unit through another segment (kseg0 for a kseg1
+        PROM), else value."""
+        off = None if self.base >> 32 or value >> 32 else self.offset(value)
+        return value if off is None else self.base + off
+
     def locate(self, value):
         """Byte offset in the unit of an address value: where the unit sits, else where a block whose link address the
         unit built as a constant sits in it."""
