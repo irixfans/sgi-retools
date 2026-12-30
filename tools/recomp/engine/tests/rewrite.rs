@@ -383,3 +383,10 @@ fn a_pointer_in_device_memory_and_c2rusts_own_volatile_calls_go_through_it_too()
     has(&t, "rt::bus::write32(__at, rt::bus::read32(__at) + __value)");
     assert!(!t.contains("volatile"), "{t}");
 }
+
+#[test]
+fn an_array_in_a_structure_reached_by_pointer_is_not_bounds_checked() {
+    let (t, _) = ring("(*p).tag[a1 as usize] as uint");
+    has(&t, "rt::bus::read8(");
+    has(&t, "as *mut u8).offset(");
+}

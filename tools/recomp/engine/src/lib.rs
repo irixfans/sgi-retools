@@ -138,7 +138,7 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     tidy::parameters(&mut function);
     // the parameters have their new names by now
     let renamed = environment(&file, &function, rules.pointer_bits);
-    tidy::Unchecked.visit_block_mut(&mut function.block);
+    tidy::Unchecked(&renamed).visit_block_mut(&mut function.block);
     let mut volatile =
         volatile::Volatile { env: &renamed, access64: rules.access64.as_ref(), device: rules.device_memory.as_ref(), left: BTreeSet::new() };
     volatile.visit_block_mut(&mut function.block);

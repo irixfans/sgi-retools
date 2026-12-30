@@ -312,10 +312,30 @@ pub fn declaration(signature: &mut syn::Signature) {
     syn::visit_mut::VisitMut::visit_signature_mut(&mut renames(signature), signature);
 }
 
-/// Indexes an array found at an address from its first element: the C it came from checks no bounds.
-pub struct Unchecked;
+/// A literal, however c2rust cast it.
+fn constant(e: &Expr) -> bool {
+    match e {
+        Expr::Cast(c) => constant(&c.expr),
+        Expr::Paren(p) => constant(&p.expr),
+        other => is_literal(other),
+    }
+}
 
-impl VisitMut for Unchecked {
+fn through_deref(e: &Expr) -> bool {
+    match e {
+        Expr::Unary(u) => matches!(u.op, UnOp::Deref(_)),
+        Expr::Field(f) => through_deref(&f.base),
+        Expr::Index(i) => through_deref(&i.expr),
+        Expr::Paren(p) => through_deref(&p.expr),
+        _ => false,
+    }
+}
+
+/// Indexes an array found at an address, or inside a structure reached by pointer, from its first element: the C
+/// it came from checks no bounds.
+pub struct Unchecked<'a>(pub &'a Env);
+
+impl VisitMut for Unchecked<'_> {
     fn visit_expr_mut(&mut self, e: &mut Expr) {
         visit_mut::visit_expr_mut(self, e);
         let Expr::Index(i) = e else { return };
@@ -326,6 +346,16 @@ impl VisitMut for Unchecked {
         if let Some((bytes, element)) = literal_array(base) {
             let index = &i.index;
             *e = parse_quote!(*(#bytes.as_ptr() as *const #element).offset((#index) as isize));
+            return;
+        }
+        if let Expr::Field(f) = base
+            && !constant(&i.index)
+            && through_deref(&f.base)
+            && let Some(Ty::Array(element, _)) = self.0.type_of(base)
+            && let Ok(element) = syn::parse_str::<syn::Type>(&element.spell())
+        {
+            let index = &i.index;
+            *e = parse_quote!(*((&raw const #base) as *mut #element).offset((#index) as isize));
             return;
         }
         let Expr::Unary(u) = base else { return };
