@@ -656,6 +656,14 @@ class Publish(unittest.TestCase):
         self.assertEqual([(x['name'], x['offset'], x['width'], x['count']) for x in got['fields']],
                          [('op', '0x0', 1, 1), ('pad', '0x1', 1, 2), ('addr', '0x4', 4, 1), ('len', '0x8', 2, 1)])
 
+    def test_a_host_only_type_lists_the_fields_of_the_structs_nested_in_it(self):
+        header = protos.Header('struct in { unsigned int a; unsigned char b; };\n'
+                               'struct out { unsigned char tag; struct in one; struct in *next; };\n')
+        got, = protos.typed([{'type': 'struct out', 'access': 'host', 'grade': 'inferred', 'why': 'w'}], header)
+        self.assertEqual(got['size'], '0x10')
+        self.assertEqual([(x['name'], x['offset'], x['width']) for x in got['fields']],
+                         [('tag', '0x0', 1), ('one.a', '0x4', 4), ('one.b', '0x8', 1), ('next', '0xc', 4)])
+
     def test_a_type_row_that_cannot_be_laid_out_or_has_an_unknown_access_is_refused(self):
         rows = [{'type': 'struct gone', 'access': 'device-read', 'grade': 'inferred', 'why': 'w'}]
         with self.assertRaises(protos.FactsError):

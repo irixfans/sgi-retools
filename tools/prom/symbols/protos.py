@@ -1,7 +1,7 @@
 """Prototypes for an image's routines: parse them, check them against the calling-convention evidence of abi.py,
 derive one from the evidence alone, and write the code-file fields. The facts file (one TOML per image, keyed by its
 sha256) holds [[routine]] and [[data]] rows settled by hand or from source, and [[type]] rows that mark which types of
-the header a device reads or writes by DMA; "source" prototypes are held out when their address hashes into the held-out tenth. A [[routine]] row whose name is "" withdraws the map's name. A prototype the instructions contradict is an error and publish refuses it."""
+the header the code file lays out, DMA ones and their host-side containers; "source" prototypes are held out when their address hashes into the held-out tenth. A [[routine]] row whose name is "" withdraws the map's name. A prototype the instructions contradict is an error and publish refuses it."""
 import hashlib
 import json
 import re
@@ -15,7 +15,7 @@ BASE = {'void': 0, 'char': 1, 'short': 1, 'int': 1, 'long': 1, 'float': 1, 'doub
 UNDEFINED = {'undefined4': 'unsigned int', 'undefined8': 'unsigned long long'}
 QUALS = frozenset({'const', 'volatile', 'signed', 'unsigned', 'short', 'long', 'static', 'extern', 'register'}) | set(BASE)
 MAX_STACK_ARGS = 6      # more stack argument slots than this is a fragment reading its parent's frame
-ACCESS = ('device-read', 'device-write', 'device-read-write')
+ACCESS = ('device-read', 'device-write', 'device-read-write', 'host')     # host: only the CPU touches it
 HELD_OUT = 10           # one routine in this many, chosen by a hash of its address
 _TOKEN = re.compile(r'\.\.\.|[A-Za-z_]\w*|\d+|[*(),\[\]]')
 _STRIP = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
@@ -76,13 +76,12 @@ def typed(rows, header):
     """The code file's "types": each marked type with its members' offsets and widths as the header lays them out."""
     out = []
     for r in rows:
-        members = header.members(tokens(r['type']))
+        tag = (header.flat(tokens(r['type'])) or [None])[-1]
+        members = header.leaves(tag)
         if not members:
             raise FactsError('[[type]] %s: the header does not lay it out in base types and pointers' % r['type'])
         fields = [{'name': n, 'offset': '0x%x' % at, 'width': w, 'count': c} for n, at, w, c in members]
-        widest = max(w for _, _, w, _ in members)
-        end = members[-1][1] + members[-1][2] * members[-1][3]
-        out.append(dict(r, size='0x%x' % (-(-end // widest) * widest), fields=fields))
+        out.append(dict(r, size='0x%x' % header.size(tag), fields=fields))
     return out
 
 
@@ -201,7 +200,7 @@ class Header:
                 if not inner:
                     return None
                 align = self.alignment(base[1])
-                width = -(-(inner[-1][1] + inner[-1][2] * inner[-1][3]) // align) * align
+                width = self.size(base[1])
             elif 'union' in base:
                 return None
             else:
@@ -210,6 +209,26 @@ class Header:
             out.append((m.group(3), at, width, int(m.group(4) or 1), (base, stars)))
             at += width * out[-1][3]
         return out
+
+    def leaves(self, tag):
+        """[(name, offset, width, count)] of struct tag with its nested structs opened out, as outer.inner, or None."""
+        members = self.layout(tag)
+        if members is None:
+            return None
+        out = []
+        for name, at, width, count, (base, stars) in members:
+            if stars or base[0] != 'struct':
+                out.append((name, at, width, count))
+                continue
+            for i in range(count):
+                outer = name if count == 1 else '%s[%d]' % (name, i)
+                out += [('%s.%s' % (outer, n), at + i * width + a, w, c) for n, a, w, c in self.leaves(base[1])]
+        return out
+
+    def size(self, tag):
+        _, at, width, count, _ = self.layout(tag)[-1]
+        align = self.alignment(tag)
+        return -(-(at + width * count) // align) * align
 
     def alignment(self, tag):
         return max(self.alignment(base[1]) if not stars and base[0] == 'struct' else width
