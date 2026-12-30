@@ -1,4 +1,4 @@
-"""promkit identify IMAGE..., unpack IMAGE, build IMAGE, measure IMAGE CODE_FILE, facts IMAGE, assets IMAGE, audio IMAGE, render IMAGE, symbols IMAGE --source TREE, bounds IMAGE, abi IMAGE, protos IMAGE, publish --target REPO --source TREE, layouts and validate FILE.... Exit 0 clean, 1 a check failed, 2 a usage or setup problem."""
+"""promkit identify IMAGE..., unpack IMAGE, build IMAGE, measure IMAGE CODE_FILE, facts IMAGE, assets IMAGE, audio IMAGE, render IMAGE, symbols IMAGE --source TREE, bounds IMAGE, abi IMAGE, protos IMAGE, consts IMAGE --value N, publish --target REPO --source TREE, layouts and validate FILE.... Exit 0 clean, 1 a check failed, 2 a usage or setup problem."""
 import argparse
 import hashlib
 import json
@@ -243,6 +243,20 @@ def protos(args, index):
     return 1 if counts['error'] else status
 
 
+def consts(args, index):
+    """One line per instruction that takes --value or stores into a --store range (symbols/consts.py)."""
+    from .symbols import consts as query
+    value = int(args.value, 0) if args.value else None
+    ranges = [tuple(int(x, 0) for x in r.split('-')) for r in args.store or ()]
+    if value is None and not ranges:
+        raise ValueError('give --value, --store or both')
+    an = analyze(_read(args.image))
+    for segment, img, entries, _, names in _units(args, an):
+        for at, routine, kind, detail in query.sites(img, [(img.base + s, z) for s, z in entries], value, ranges):
+            print('%s 0x%x %s 0x%x %s%s' % (segment, at, kind, routine, names.get(routine - img.base, '-'), ' ' + detail if detail else ''))
+    return 0
+
+
 def dossier(args, index):
     """One text block per routine (symbols/dossier.py): the evidence, strings, neighbours and, with --disasm, the
     instructions, for whoever names it. --only takes a file of routine addresses, one per line."""
@@ -407,6 +421,14 @@ def main(argv=None):
     s.add_argument('--types', help='the types header the prototypes use')
     s.add_argument('--source', help='directory of C source to draft prototypes from (needs --map for the names)')
     s.add_argument('--draft', help='write the facts file with the drafted prototypes added to the routines it has no prototype for')
+    s = sub.add_parser('consts', help='list the instructions that take a constant or store into a range: who builds a bus address, who writes a buffer')
+    s.add_argument('image')
+    s.add_argument('--value', help='the constant, e.g. 0x40000000')
+    s.add_argument('--store', action='append', help='LOW-HIGH: stores whose address is built from constants in this range (repeatable)')
+    s.add_argument('--map', help='a code file to read the routines and their names from (default: the map promkit symbols would make)')
+    s.add_argument('--segment', help='only this segment')
+    s.add_argument('--load', help='load address of a flat segment that names none (default: voted from the calls)')
+    s.add_argument('--corrections', help='a corrections file the default map takes first')
     s = sub.add_parser('dossier', help='print a text block per routine for a reader that names it: evidence, strings, neighbours, instructions')
     s.add_argument('image')
     s.add_argument('--map', help='a code file to read the routines and their names from (default: the map promkit symbols would make)')
@@ -458,10 +480,10 @@ def main(argv=None):
         if args.cmd == 'publish':
             from . import publish
             return publish.command(args, catalog.rows(args.catalog, args.refresh, lambda m: print('promkit: ' + m, file=sys.stderr)))
-        index = None if args.cmd in ('validate', 'layouts', 'bounds', 'abi', 'protos', 'dossier') else catalog.load(
+        index = None if args.cmd in ('validate', 'layouts', 'bounds', 'abi', 'protos', 'dossier', 'consts') else catalog.load(
             args.catalog, args.refresh, lambda m: print('promkit: ' + m, file=sys.stderr), fetch=args.cmd == 'identify')
         return {'identify': identify, 'unpack': unpack, 'facts': fact_tables, 'assets': assets, 'audio': audio, 'render': render_screens,
-                'symbols': symbols, 'build': build, 'measure': measure, 'bounds': bounds, 'abi': abi, 'protos': protos, 'dossier': dossier, 'validate': check_files, 'layouts': layout_files}[args.cmd](args, index)
+                'symbols': symbols, 'build': build, 'measure': measure, 'bounds': bounds, 'abi': abi, 'protos': protos, 'consts': consts, 'dossier': dossier, 'validate': check_files, 'layouts': layout_files}[args.cmd](args, index)
     except (OSError, ValueError, ContainerError, SchemaError, AssetError, PublishError) as e:
         print('promkit: %s' % e, file=sys.stderr)
         return 2

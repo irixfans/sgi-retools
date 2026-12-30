@@ -161,6 +161,7 @@ class _Routine:
         entry = {29: ('sp', 0, 0)}
         entry.update({4 + k: (('a', k), 0, 0) for k in range(4)})
         states, changes = {self.start: (entry, {})}, defaultdict(int)
+        self.states = states
         todo, pending = [self.start], iter(range(self.start, self.end))
         while True:
             if not todo:        # code only a jump table reaches starts with nothing known but the frame
