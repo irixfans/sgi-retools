@@ -346,3 +346,40 @@ fn a_view_below_its_datum_is_reached_by_subtracting() {
     let t = rewrite(&unit, &rules, 0x8100_0000).unwrap().text.split_whitespace().collect::<Vec<_>>().join(" ");
     has(&t, "addr_of_mut!(g_a1060000) as usize - 0x1ffffffc");
 }
+
+const RING: &str = "[device_memory]\npath = \"rt::bus\"\ntypes = [\"ring\"]\n";
+
+fn ring(body: &str) -> (String, Vec<String>) {
+    let unit = format!(
+        "{HEAD}#[derive(Copy, Clone)] #[repr(C)] pub struct ring {{ pub head: uint, pub flags: ::core::ffi::c_short, pub tag: [::core::ffi::c_uchar; 4], pub next: *mut ring }}\n#[no_mangle]\npub unsafe extern \"C\" fn f(mut p: *mut ring, a1: uint) -> uint {{ {body} }}\n"
+    );
+    let mut rules = Rules::parse(RULES).unwrap();
+    rules.merge(&format!("format = 1\n{RING}")).unwrap();
+    let out = rewrite(&unit, &rules, 0x8100_0000).unwrap();
+    (out.text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" .", "."), out.left)
+}
+
+#[test]
+fn device_memory_is_reached_through_the_runtime_at_each_access_width() {
+    let (t, left) = ring("(*p).head = a1; (*p).tag[1 as ::core::ffi::c_int as usize] = 0 as ::core::ffi::c_uchar; (*p).flags as uint");
+    has(&t, "rt::bus::write32(&raw mut (*p).head, arg1)");
+    has(&t, "rt::bus::write8(&raw mut (*p).tag[1i32 as usize], 0)");
+    has(&t, "rt::bus::read16((&raw const (*p).flags).cast()) as i16");
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn an_access_narrower_or_wider_than_its_field_takes_its_own_width() {
+    let (t, _) = ring("*(&raw mut (*p).tag as *mut uint) = a1; *(&raw mut (*p).head as *mut ::core::ffi::c_uchar).offset(3 as ::core::ffi::c_int as isize) as uint");
+    has(&t, "rt::bus::write32(&raw mut (*p).tag as *mut u32, arg1)");
+    has(&t, "rt::bus::read8((&raw mut (*p).head as *mut u8).offset(3i32 as isize))");
+}
+
+#[test]
+fn a_pointer_in_device_memory_and_c2rusts_own_volatile_calls_go_through_it_too() {
+    let (t, _) = ring("p = (*p).next; ::core::ptr::write_volatile(&raw mut (*p).head, a1); (*p).head += a1; ::core::ptr::read_volatile(&raw const (*p).head)");
+    has(&t, "p = rt::bus::read32((&raw const (*p).next).cast()) as *mut ring;");
+    has(&t, "rt::bus::write32(&raw mut (*p).head, arg1)");
+    has(&t, "rt::bus::write32(__at, rt::bus::read32(__at) + __value)");
+    assert!(!t.contains("volatile"), "{t}");
+}

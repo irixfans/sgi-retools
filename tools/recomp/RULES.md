@@ -71,6 +71,10 @@ PRId = 15
 read = "recomp_rt::load64"           # fn(*const u64) -> u64
 write = "recomp_rt::store64"         # fn(*mut u64, u64)
 
+[device_memory]                      # structures a device reads by DMA; the runtime orders their bytes
+path = "prom_rt::bus"                # read8..read64(*const uN) -> uN, write8..write64(*mut uN, uN)
+types = ["ax_port"]                  # structure names as the types file declares them
+
 [[attributes]]                       # first entry whose range holds the routine's address wins; none means no attribute
 start = "0xc00000001fc00000"
 end = "0xc00000001fd00000"
@@ -90,6 +94,9 @@ lines = ['#[link_section = ".text.fn_{offset:05x}"]', '#[export_name = "rb_fn_{o
 - Every other load or store through a raw pointer becomes `core::ptr::read_volatile` or `write_volatile`, so rustc
   keeps its width and its place. On a 32-bit image rustc splits a 64-bit one in two, so with `[access64]` it
   calls the runtime instead; neither function swaps bytes.
+- With `[device_memory]`, an access reached through a pointer to a listed structure calls `read{bits}` or
+  `write{bits}` in `path`, for the width of that access, which can differ from the field's. A pointer loaded out
+  of such a structure does not carry the rule to what it points at. An access of unknown width is reported.
 - A `[[struct]]` rule does the same for `(*p).field` when `p` has that type.
 - A read or write of a static named in `[cp0.registers]` becomes the `[cp0]` call, and its `extern` declaration is
   dropped. The statics are all declared 64-bit, so the width comes from the routine's CP0 instructions, not the type.

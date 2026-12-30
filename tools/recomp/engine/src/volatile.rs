@@ -1,19 +1,31 @@
 //! Every access through a raw pointer is volatile: rustc otherwise splits, merges or drops device accesses.
 
+use std::collections::BTreeSet;
+
 use syn::visit_mut::{self, VisitMut};
 use syn::{BinOp, Expr, UnOp, parse_quote};
 
-use crate::rules::Access64;
+use crate::rules::{Access64, DeviceMemory};
 use crate::ty::{Env, Ty, unparen};
 
 pub struct Volatile<'a> {
     pub env: &'a Env,
     /// Used only where a 64-bit access would otherwise be split.
     pub access64: Option<&'a Access64>,
+    pub device: Option<&'a DeviceMemory>,
+    pub left: BTreeSet<String>,
 }
 
-fn is_load(call: &syn::ExprCall) -> bool {
-    matches!(&*call.func, Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "read_volatile"))
+/// The runtime's calls for one access, and the type of the value there.
+struct Via {
+    read: syn::Path,
+    write: syn::Path,
+    value: Ty,
+    bits: u32,
+}
+
+fn is_call(call: &syn::ExprCall, name: &str) -> bool {
+    matches!(&*call.func, Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == name))
 }
 
 /// Does this expression name memory reached through a pointer?
@@ -28,32 +40,103 @@ fn through_pointer(e: &Expr) -> bool {
 }
 
 impl Volatile<'_> {
-    /// The runtime's calls and whether the value is signed, when this access would be split.
-    fn wide(&self, pointer: &Expr) -> Option<(syn::Path, syn::Path, bool)> {
-        let Some(Ty::Ptr(to)) = self.env.type_of(pointer) else { return None };
-        let Ty::Int { bits: 64, signed } = *to else { return None };
-        let access = self.access64.filter(|_| self.env.pointer_bits == 32)?;
-        Some((syn::parse_str(&access.read).ok()?, syn::parse_str(&access.write).ok()?, signed))
+    fn listed(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Other(name) if self.device.is_some_and(|d| d.types.contains(name)))
     }
 
-    fn load(&self, from: &Expr) -> Expr {
-        match self.wide(from) {
-            Some((read, _, false)) => parse_quote!(#read(#from)),
-            Some((read, _, true)) => {
-                let from = atom(from);
-                parse_quote!(#read(#from.cast()) as i64)
+    /// Does this pointer reach into a listed structure? A pointer loaded out of one does not by itself.
+    fn device_pointer(&self, e: &Expr) -> bool {
+        if matches!(self.env.type_of(e), Some(Ty::Ptr(to)) if self.listed(&to)) {
+            return true;
+        }
+        match e {
+            Expr::Paren(p) => self.device_pointer(&p.expr),
+            Expr::Cast(c) => self.device_pointer(&c.expr),
+            Expr::RawAddr(r) => self.device_place(&r.expr),
+            Expr::Reference(r) => self.device_place(&r.expr),
+            Expr::MethodCall(m) => match m.method.to_string().as_str() {
+                "as_mut_ptr" | "as_ptr" => self.device_place(&m.receiver),
+                "offset" | "add" | "wrapping_offset" | "wrapping_add" => self.device_pointer(&m.receiver),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn device_place(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => self.device_pointer(&u.expr),
+            Expr::Field(f) => self.device_place(&f.base),
+            Expr::Index(i) if matches!(self.env.type_of(&i.expr), Some(Ty::Array(..))) => self.device_place(&i.expr),
+            Expr::Index(i) => self.device_pointer(&i.expr),
+            Expr::Paren(p) => self.device_place(&p.expr),
+            _ => false,
+        }
+    }
+
+    /// The calls this access goes through: a listed structure's, or the ones that keep a 64-bit access whole.
+    fn via(&mut self, pointer: &Expr) -> Option<Via> {
+        let to = match self.env.type_of(pointer) {
+            Some(Ty::Ptr(to)) => Some(*to),
+            _ => None,
+        };
+        let (read, write, bits) = match self.device.filter(|_| self.device_pointer(pointer)) {
+            Some(device) => {
+                let bits = match to {
+                    Some(Ty::Int { bits, .. }) => bits,
+                    Some(Ty::Ptr(_)) => self.env.pointer_bits,
+                    _ => {
+                        self.left.insert(format!("device access of unknown width: {}", quote::quote!(#pointer)));
+                        return None;
+                    }
+                };
+                (format!("{}::read{bits}", device.path), format!("{}::write{bits}", device.path), bits)
             }
+            None => {
+                let access = self.access64.filter(|_| self.env.pointer_bits == 32)?;
+                if !matches!(to, Some(Ty::Int { bits: 64, .. })) {
+                    return None;
+                }
+                (access.read.clone(), access.write.clone(), 64)
+            }
+        };
+        Some(Via { read: syn::parse_str(&read).ok()?, write: syn::parse_str(&write).ok()?, value: to?, bits })
+    }
+
+    /// `read(at)` as a value of the accessed type.
+    fn read(&self, via: &Via, at: &Expr) -> Expr {
+        let read = &via.read;
+        if matches!(via.value, Ty::Int { signed: false, .. }) {
+            return parse_quote!(#read(#at));
+        }
+        let at = atom(at);
+        let ty: syn::Type = syn::parse_str(&via.value.spell()).expect("a type c2rust wrote");
+        parse_quote!(#read(#at.cast()) as #ty)
+    }
+
+    fn write(&self, via: &Via, at: &Expr, value: &Expr) -> Expr {
+        let write = &via.write;
+        if matches!(via.value, Ty::Int { signed: false, .. }) {
+            return parse_quote!(#write(#at, #value));
+        }
+        let (at, value) = (atom(at), atom(value));
+        let unsigned = quote::format_ident!("u{}", via.bits);
+        match via.value {
+            Ty::Ptr(_) => parse_quote!(#write(#at.cast(), #value as usize as #unsigned)),
+            _ => parse_quote!(#write(#at.cast(), #value as #unsigned)),
+        }
+    }
+
+    fn load(&mut self, from: &Expr) -> Expr {
+        match self.via(from) {
+            Some(via) => self.read(&via, from),
             None => parse_quote!(::core::ptr::read_volatile(#from)),
         }
     }
 
-    fn store(&self, to: &Expr, value: &Expr) -> Expr {
-        match self.wide(to) {
-            Some((_, write, false)) => parse_quote!(#write(#to, #value)),
-            Some((_, write, true)) => {
-                let (to, value) = (atom(to), atom(value));
-                parse_quote!(#write(#to.cast(), #value as u64))
-            }
+    fn store(&mut self, to: &Expr, value: &Expr) -> Expr {
+        match self.via(to) {
+            Some(via) => self.write(&via, to, value),
             None => parse_quote!(::core::ptr::write_volatile(#to, #value)),
         }
     }
@@ -78,6 +161,15 @@ fn pointer(place: &Expr, mutable: bool) -> Expr {
         Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => unparen(&u.expr).clone(),
         other if mutable => parse_quote!(&raw mut #other),
         other => parse_quote!(&raw const #other),
+    }
+}
+
+/// A reference has no `cast`, so take it as the raw pointer it coerces to.
+fn raw(e: &Expr) -> Expr {
+    match e {
+        Expr::Reference(r) if r.mutability.is_some() => pointer(&r.expr, true),
+        Expr::Reference(r) => pointer(&r.expr, false),
+        other => other.clone(),
     }
 }
 
@@ -118,10 +210,12 @@ impl VisitMut for Volatile<'_> {
                 self.place(&mut b.left);
                 self.visit_expr_mut(&mut b.right);
                 let (at, value, op) = (pointer(&b.left, true), &b.right, operator(&b.op));
-                let update: Expr = match self.wide(&at) {
-                    Some((read, write, false)) => parse_quote!(#write(__at, #read(__at) #op __value)),
-                    Some((read, write, true)) => {
-                        parse_quote!(#write(__at.cast(), ((#read(__at.cast()) as i64) #op __value) as u64))
+                let update: Expr = match self.via(&at) {
+                    Some(via) => {
+                        let (held, value): (Expr, Expr) = (parse_quote!(__at), parse_quote!(__value));
+                        let read = self.read(&via, &held);
+                        let read = atom(&read);
+                        self.write(&via, &held, &parse_quote!(#read #op #value))
                     }
                     None => parse_quote!(::core::ptr::write_volatile(__at, ::core::ptr::read_volatile(__at) #op __value)),
                 };
@@ -142,15 +236,19 @@ impl VisitMut for Volatile<'_> {
                 self.place(e);
                 let mut from = pointer(e, false);
                 // the inner load would otherwise be inferred `*const`, which a `*mut` static or cast is not
-                if matches!(&from, Expr::Call(c) if is_load(c)) {
+                if matches!(&from, Expr::Call(c) if is_call(c, "read_volatile")) {
                     from = parse_quote!(#from.cast_const());
                 }
                 *e = self.load(&from);
             }
             // c2rust's own volatile accesses split the same way
-            Expr::Call(c) if (is_load(c) && c.args.len() == 1) && self.wide(&c.args[0]).is_some() => {
+            Expr::Call(c) if is_call(c, "read_volatile") && c.args.len() == 1 && self.via(&c.args[0]).is_some() => {
                 self.visit_expr_mut(&mut c.args[0]);
-                *e = self.load(&c.args[0]);
+                *e = self.load(&raw(&c.args[0]));
+            }
+            Expr::Call(c) if is_call(c, "write_volatile") && c.args.len() == 2 && self.via(&c.args[0]).is_some() => {
+                c.args.iter_mut().for_each(|a| self.visit_expr_mut(a));
+                *e = self.store(&raw(&c.args[0]), &c.args[1]);
             }
             _ => visit_mut::visit_expr_mut(self, e),
         }

@@ -226,19 +226,10 @@ impl Machine<'_> {
         if from == to {
             return value;
         }
-        match (to, syn::parse_str::<syn::Type>(&self.spell(to))) {
+        match (to, syn::parse_str::<syn::Type>(&to.spell())) {
             (Ty::Ptr(_), Ok(ty)) => parse_quote!((#value) as usize as #ty),
             (_, Ok(ty)) => parse_quote!((#value) as #ty),
             _ => value,
-        }
-    }
-
-    fn spell(&self, ty: &Ty) -> String {
-        match ty {
-            Ty::Int { signed, bits } => format!("{}{bits}", if *signed { "i" } else { "u" }),
-            Ty::Bool => "bool".into(),
-            Ty::Ptr(to) => format!("*mut {}", self.spell(to)),
-            Ty::Other(text) => text.clone(),
         }
     }
 
@@ -308,7 +299,7 @@ impl Machine<'_> {
         }) {
             return;
         }
-        let Ok(ty) = syn::parse_str::<syn::Type>(&self.spell(&to)) else { return };
+        let Ok(ty) = syn::parse_str::<syn::Type>(&to.spell()) else { return };
         let text = LitInt::new(&format!("{address:#x}usize"), Span::call_site());
         *pointer = parse_quote!(#text as *mut #ty);
         if self.rules.symbol(address).is_none() {
@@ -478,7 +469,7 @@ impl VisitMut for Symbols<'_, '_> {
         };
         *e = match self.machine.env.type_of(e) {
             Some(Ty::Other(t)) if t == "usize" => parse_quote!((#new)),
-            Some(ty) => match syn::parse_str::<syn::Type>(&self.machine.spell(&ty)) {
+            Some(ty) => match syn::parse_str::<syn::Type>(&ty.spell()) {
                 Ok(ty) => parse_quote!((#new) as #ty),
                 Err(_) => parse_quote!((#new) as _),
             },

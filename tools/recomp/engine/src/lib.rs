@@ -29,6 +29,13 @@ fn environment(file: &syn::File, function: &syn::ItemFn, pointer_bits: u32) -> E
     let mut env = Env { pointer_bits, ..Env::default() };
     let of = |t: &syn::Type| Ty::of(t, pointer_bits);
     for item in &file.items {
+        if let Item::Struct(s) = item {
+            for field in &s.fields {
+                if let Some(name) = &field.ident {
+                    env.fields.insert((s.ident.to_string(), name.to_string()), of(&field.ty));
+                }
+            }
+        }
         let Item::ForeignMod(block) = item else { continue };
         for foreign in &block.items {
             match foreign {
@@ -132,7 +139,10 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     // the parameters have their new names by now
     let renamed = environment(&file, &function, rules.pointer_bits);
     tidy::Unchecked.visit_block_mut(&mut function.block);
-    volatile::Volatile { env: &renamed, access64: rules.access64.as_ref() }.visit_block_mut(&mut function.block);
+    let mut volatile =
+        volatile::Volatile { env: &renamed, access64: rules.access64.as_ref(), device: rules.device_memory.as_ref(), left: BTreeSet::new() };
+    volatile.visit_block_mut(&mut function.block);
+    left.extend(volatile.left);
     for attributes in rules.attributes.iter().filter(|a| (a.start..a.end).contains(&address)).take(1) {
         for line in &attributes.lines {
             let line = line.replace("{offset:05x}", &format!("{:05x}", address - attributes.offset_from));

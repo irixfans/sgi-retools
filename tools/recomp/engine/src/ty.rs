@@ -10,14 +10,28 @@ pub enum Ty {
     Int { signed: bool, bits: u32 },
     Bool,
     Ptr(Box<Ty>),
+    /// Element and length.
+    Array(Box<Ty>, String),
     Other(String),
 }
 
 impl Ty {
+    /// The type as Rust writes it.
+    pub fn spell(&self) -> String {
+        match self {
+            Ty::Int { signed, bits } => format!("{}{bits}", if *signed { "i" } else { "u" }),
+            Ty::Bool => "bool".into(),
+            Ty::Ptr(to) => format!("*mut {}", to.spell()),
+            Ty::Array(of, length) => format!("[{}; {length}]", of.spell()),
+            Ty::Other(text) => text.clone(),
+        }
+    }
+
     pub fn of(ty: &Type, pointer_bits: u32) -> Ty {
         match ty {
             Type::Ptr(p) => Ty::Ptr(Box::new(Ty::of(&p.elem, pointer_bits))),
             Type::Paren(p) => Ty::of(&p.elem, pointer_bits),
+            Type::Array(a) => Ty::Array(Box::new(Ty::of(&a.elem, pointer_bits)), a.len.to_token_stream().to_string()),
             _ => {
                 let text = ty.to_token_stream().to_string();
                 Ty::named(&text).unwrap_or(Ty::Other(text))
@@ -50,6 +64,8 @@ pub struct Env {
     pub pointer_bits: u32,
     pub values: HashMap<String, Ty>,
     pub functions: HashMap<String, (Vec<Ty>, Option<Ty>)>,
+    /// The unit's structures, by structure and field name.
+    pub fields: HashMap<(String, String), Ty>,
 }
 
 pub fn path_name(expr: &Expr) -> Option<String> {
@@ -105,8 +121,24 @@ impl Env {
                 BinOp::Shl(_) | BinOp::Shr(_) => self.type_of(&b.left),
                 _ => self.type_of(&b.left).or_else(|| self.type_of(&b.right)),
             },
+            Expr::Field(f) => match (self.type_of(&f.base)?, &f.member) {
+                (Ty::Other(name), syn::Member::Named(field)) => self.fields.get(&(name, field.to_string())).cloned(),
+                _ => None,
+            },
+            Expr::Index(i) => match self.type_of(&i.expr)? {
+                Ty::Array(element, _) | Ty::Ptr(element) => Some(*element),
+                _ => None,
+            },
+            Expr::RawAddr(r) => Some(Ty::Ptr(Box::new(self.type_of(&r.expr)?))),
+            Expr::Reference(r) => Some(Ty::Ptr(Box::new(self.type_of(&r.expr)?))),
             Expr::MethodCall(m) => {
                 let method = m.method.to_string();
+                if method == "as_mut_ptr" || method == "as_ptr" {
+                    return match self.type_of(&m.receiver)? {
+                        Ty::Array(element, _) => Some(Ty::Ptr(element)),
+                        _ => None,
+                    };
+                }
                 if let Some(bits) = method.strip_prefix("read").and_then(|n| n.parse().ok()) {
                     return Some(Ty::Int { signed: false, bits });
                 }
@@ -115,5 +147,16 @@ impl Env {
             Expr::Call(c) => self.functions.get(&path_name(&c.func)?)?.1.clone(),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ty;
+
+    #[test]
+    fn a_pointer_to_an_array_keeps_its_length() {
+        let ty: syn::Type = syn::parse_quote!(*mut [u32; 3]);
+        assert_eq!(Ty::of(&ty, 32).spell(), "*mut [u32; 3]");
     }
 }

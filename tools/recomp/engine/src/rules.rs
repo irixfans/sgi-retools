@@ -1,6 +1,6 @@
 //! The rules file of RULES.md, format 1.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -22,6 +22,7 @@ pub struct Rules {
     pub privileged: BTreeMap<String, String>,
     pub cp0: Cp0,
     pub access64: Option<Access64>,
+    pub device_memory: Option<DeviceMemory>,
     pub attributes: Vec<Attributes>,
     /// `[[struct]]` rules are read but not applied yet.
     pub structs: usize,
@@ -58,6 +59,14 @@ pub struct Data {
 pub struct Access64 {
     pub read: String,
     pub write: String,
+}
+
+/// Structures a device reads, reached through `path::read8`..`write64` so the runtime can order their bytes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceMemory {
+    pub path: String,
+    pub types: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -99,6 +108,7 @@ struct File {
     privileged: BTreeMap<String, String>,
     cp0: Option<FileCp0>,
     access64: Option<Access64>,
+    device_memory: Option<DeviceMemory>,
     #[serde(default)]
     attributes: Vec<FileAttributes>,
 }
@@ -265,6 +275,7 @@ impl Rules {
         }
         self.privileged.extend(file.privileged);
         self.access64 = file.access64.or_else(|| self.access64.take());
+        self.device_memory = file.device_memory.or_else(|| self.device_memory.take());
         if let Some(cp0) = file.cp0 {
             for (key, call) in [("read32", cp0.read32), ("write32", cp0.write32), ("read64", cp0.read64), ("write64", cp0.write64)] {
                 if let Some(call) = call {
