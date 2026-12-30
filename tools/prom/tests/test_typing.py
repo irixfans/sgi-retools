@@ -11,7 +11,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
-from prom.symbols import binary, pointers, regions  # noqa: E402
+from prom.symbols import access, binary, datarows, pointers, regions  # noqa: E402
 from test_bounds import lw, T0  # noqa: E402
 
 PROM, KSEG0 = 0xbfc00000, 0x9fc00000
@@ -42,6 +42,25 @@ class Kseg0(unittest.TestCase):
         i = img([LUI_T0 | KSEG0 >> 16, LW, 0x03e00008, 0, 0, 0, 0, 0, 1])
         refs = regions.gather(i, [type('F', (), {'address': PROM, 'start': 0, 'size': 16})()])
         self.assertIn(PROM + 0x20, refs.access)
+
+
+class Strings(unittest.TestCase):
+    def test_a_short_string_a_pointer_names_is_char_unless_the_code_loads_it(self):
+        i = img([0x41000000])
+        self.assertEqual(datarows.infer(i, PROM, 4, set(), set()), 'char[4]')
+        self.assertEqual(datarows.infer(i, PROM, 4, {4}, set()), 'unsigned int')
+
+    def test_a_word_table_ends_where_text_no_load_reaches_begins(self):
+        i = img([1, 2, 0x68656c6c, 0x6f000000, PROM, PROM])
+        loads = {PROM: {4}, PROM + 4: {4}}
+        self.assertEqual(datarows.word_tables(i, [], loads, [PROM], PROM + 24), [(PROM, 8, 4)])
+
+    def test_zeros_do_not_end_a_run_of_strings(self):
+        i = img([0, 0x68656c6c, 0x6f000000, 0, 0x61006200])
+        doc = {'functions': [{'address': {'segment': 'seg', 'address': '0x%x' % PROM}, 'size': '0x4'}],
+               'data': [row(PROM + 4, 8, 'char[8]'), row(PROM + 12, 4, 'unsigned char[4]')]}
+        access.pad(doc, [(i.unit, i)], {})
+        self.assertEqual(shapes(doc['data'])[1:], [(12, 'char[4]'), (16, 'char[4]')])
 
 
 class Columns(unittest.TestCase):

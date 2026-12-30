@@ -390,7 +390,7 @@ def pad(doc, ready, refs, pointed=()):
                         fresh.append(row)
                     row.update(type='char[%d]' % (y - x), padding=True)
                     row.pop('accessed', None)
-                    text = False
+                    text = text and zero        # zeros do not end a run of strings
                 elif text and y <= img.base + img.size and _texts(img.data[x - img.base:y - img.base]):
                     if row is None:
                         row = {'address': {'segment': seg, 'address': '0x%x' % x}, 'size': '0x%x' % (y - x), 'name': 'str_%08x' % x,
@@ -401,7 +401,8 @@ def pad(doc, ready, refs, pointed=()):
                 else:
                     text = False
             if r:
-                text = r['type'].startswith('char[') and not r.get('padding')
+                read = r['type'].startswith('unsigned char') and r.get('accessed') and _texts(img.data[a - img.base:e - img.base])
+                text = read or r['type'].startswith('char[') and (text or not r.get('padding'))
                 at = max(at, e)
         doc['data'] += fresh
     doc['data'].sort(key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))

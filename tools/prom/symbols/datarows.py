@@ -31,6 +31,12 @@ def _text(b):
     return best >= MIN_TEXT
 
 
+def _short_text(b):
+    """True for a non-empty string that NULs pad to the end."""
+    text = b.rstrip(b'\0')
+    return 0 < len(text) < len(b) and all(c in PRINTABLE or 0 < c < 32 or c == 127 for c in text)
+
+
 def infer(img, addr, size, widths, ptrs):
     """The type of the bytes at [addr, addr + size) of the unit: char for text; a pointer, short, int or doubleword array
     when the address and size are aligned and the code accesses it at that width or the words are pointers; else bytes."""
@@ -42,6 +48,8 @@ def infer(img, addr, size, widths, ptrs):
     if not b:
         return bytes_
     if _text(b):
+        return 'char[%d]' % size
+    if not widths and size <= step and _short_text(b):      # a word a pointer names and no code reads as a number
         return 'char[%d]' % size
     if size == step and not addr % step and not (widths and max(widths) < 4):      # one aligned word
         return 'unsigned long long' if wide else 'unsigned int'
@@ -144,6 +152,7 @@ def word_tables(img, rows, access, bases, limit, over=None):
     for a in sorted(bases):
         e = next(x for x in edges if x > a)
         off = a - img.base
+        e = next((s for s, n in _strings(img, a, e, ()) if not any(s <= k < s + n for k in access)), e)   # text ends a table
         loads = {k: w for k, w in access.items() if a <= k < e}
         widths = {x for w in loads.values() for x in w}
         body = img.data[off:off + e - a]
@@ -337,11 +346,18 @@ def complete(an, doc, stats, tables, alone=False, header=None):
                 for r in hit:
                     mine.remove(r)
                 put(a, n, 'void *' if n == w else 'void *[%d]' % (n // w), 'data_%08x' % a, 'placeholder')
+        for (a, z), (b, _) in zip(sorted(funcs), sorted(funcs)[1:]):       # literal pools: text between two routines
+            x, y = a + z, b
+            body = img.data[x - img.base:y - img.base]
+            if x < y and access._texts(body) and _text(body) and not any(span(r)[0] < y and x < span(r)[1] for r in mine):
+                put(x, y - x, 'char[%d]' % (y - x), 'str_%08x' % x, 'placeholder')
         covered = sorted(span(r) for r in mine)
         at = max(lo, img.base)
         for x, y in covered + [(min(hi, img.base + img.size), 0)]:      # strings in the gaps
             if x > at:
                 for a, z in _strings(img, at, x, ()):
+                    if a % 4 and accessed[seg].get(a - a % 4, set()) & {4, 8}:     # the tail of a word the code loads
+                        continue
                     put(a, z, 'char[%d]' % z, 'str_%08x' % a, 'placeholder')
             at = max(at, y)
         starts = {a for s, a in fresh if s == seg} | {a for a in taken[seg] if lo <= a < min(hi, img.base + img.size)}
