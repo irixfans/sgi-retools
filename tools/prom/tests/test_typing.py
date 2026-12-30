@@ -74,6 +74,17 @@ class Stored(unittest.TestCase):
         self.assertIn((PROM + 0x46, 0, 2, False), uses)
 
 
+class Scaled(unittest.TestCase):
+    def test_an_index_times_twelve_made_by_shifts_keeps_the_fields_of_a_record_apart(self):
+        a0, t1, hi = 4, 9, PROM >> 16
+        code = [lui(T0, hi), addiu(T0, T0, 0x40), a0 << 16 | t1 << 11 | 2 << 6, t1 << 21 | a0 << 16 | t1 << 11 | 0x23,
+                t1 << 16 | t1 << 11 | 2 << 6, t1 << 21 | T0 << 16 | t1 << 11 | 0x21, lw(t1, 4, t1), i_type(0x24, t1, 2, 0), JR_RA, 0]
+        table = [PROM + 0x80, PROM + 0x90, 0, PROM + 0xa0, PROM + 0xb0, 0]
+        words = code + [0] * (16 - len(code)) + table + [0] * 26
+        uses, _ = pointsto.gather(img(words), [(PROM, 4 * len(code), PROM)], PROM + 0x40, [], set())
+        self.assertEqual({a - PROM for a, _, w, _ in uses if w == 1}, {0x90, 0xb0})
+
+
 class Copied(unittest.TestCase):
     def types(self, direct, copied):
         here, copy = PROM + 0x20, ('h', 1)

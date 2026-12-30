@@ -66,6 +66,8 @@ class _Flow(_Routine):
             dest, out = rd, self._sum(a, b, f in (0x23, 0x2f))
         elif op == 0 and f in (0, 0x38):
             dest, sa = rd, (w >> 6) & 31
+            if sa and (not b or b[0] == 'p' and all(r is None and o < 0x10000 for r, o, _ in b[1])):
+                b = regs[rt] = 'i', i, 1       # a number: x * 12 is (x << 2) - x, so the subtraction must know x
             out = ('i', b[1], b[2] << sa) if b and b[0] == 'i' else ('i', i, 1 << sa) if sa else None
         elif (op in LOADS or op in STORES) and a and a[0] == 'p':
             width = LOADS.get(op) or STORES[op]
