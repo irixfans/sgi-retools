@@ -134,6 +134,18 @@ class Pointers(unittest.TestCase):
         self.assertEqual((r['sure'], r['target'], r['target_kind'], r['target_row']),
                          (False, hex(BASE + self.at['a_mid']), 'label', hex(BASE + self.at['a'])))
 
+    def test_a_label_table_taking_one_record_leaves_the_others_sure(self):
+        items = [*main_calling('a', 'b', 'c'), ('label', 'a'), *push(), addiu(T0, T0, 1), ('label', 'a_mid'), addiu(T0, T0, 2), *pop(),
+                 ('label', 'b'), *push(), *pop(), ('label', 'c'), *push(), *pop(), *[NOP] * 8,
+                 ('label', 'recs'), ('word', 'a'), 0, ('word', 'b'), 0, 0, ('word', 'c'), ('word', 'a_mid'), ('word', 'a_mid'), 0]
+        data, at = assemble(items)
+        code = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.code.json'])
+        rows = {int(f['address']['address'], 16) - BASE: f for f in code['functions']}
+        rows[at['a']]['size'] = hex(at['b'] - at['a'])        # as if a_mid were a switch case: no entry there
+        code['functions'].remove(rows[at['a_mid']])
+        sure = {int(r['address'], 16) - BASE - at['recs']: r['sure'] for r in pointers.find(analyze(data), code)[0]}
+        self.assertEqual((sure[0], sure[8]), (True, True))
+
     def test_sure_pointers_at_a_delay_slot_make_it_an_entry_that_overlaps_the_routine_owning_it(self):
         items = [*main_calling('a', 'b'), ('label', 'a'), addiu(T0, T0, 1), JR_RA, ('label', 'slot'), addiu(T0, T0, 2),
                  ('label', 'b'), *push(), addiu(T0, T0, 3), *pop(), *[NOP] * 8,

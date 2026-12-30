@@ -282,7 +282,10 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None):
             if not pool[i] or img.base + 4 * i in loads:      # a word among the instructions counts only when code loads it
                 cands[4 * i] = (_value(img, i, wide), *hit[:3], hit[3])
         order = sorted(cands)
-        table = _tables(order, cands, width)
+        # labels only add evidence: what the routine starts alone show still holds
+        plain = {o: c for o, c in cands.items() if c[1] != 'routine' or c[2] - img.base in starts}
+        first_table = _tables(sorted(plain), plain, width)
+        table = {**first_table, **_tables(order, cands, width)}
         walked = {}     # a table walked by a stepping pointer: its entries from the first word up to the first that is no pointer
         for key, evs in used.items():
             if isinstance(key, tuple) and evs:
@@ -291,7 +294,7 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None):
                     if o not in cands:
                         break
                     walked.setdefault(o, (at, key[1], key[2]))
-        records = _records(order, cands, table)
+        records = {**_records(sorted(plain), plain, first_table), **_records(order, cands, table)}
         proof = {}
         for off in order:
             v, tk, row, _, new = cands[off]
