@@ -404,7 +404,12 @@ fn one_frame(c: &str) -> String {
     }
     // the last declaration lost its newline to the split
     let gap = if out.ends_with('\n') { "  \n" } else { "\n  \n" };
-    out + gap + statements
+    // such an array's name is already its address, and has none of its own
+    let mut statements = statements.to_owned();
+    for (_, name, ..) in locals.iter().filter(|l| l.2) {
+        statements = statements.replace(&format!("(char *)&{name} + "), &format!("(char *){name} + "));
+    }
+    out + gap + &statements
 }
 
 /// A PROM running in KSEG1 has KSEG0 addresses in its switch tables, and Ghidra labels the cases with the
@@ -867,6 +872,13 @@ mod tests {
         let types = "struct s {\n    void *op;\n    void *data;\n};\n";
         let out = nameable_structs(types, "(*p->op)(1); free(p->data);");
         assert!(out.contains("    code *op;\n    void *data;\n"), "{out}");
+    }
+
+    #[test]
+    fn a_piece_of_a_shared_stack_array_is_reached_from_its_name() {
+        let c = "void f(void)\n\n{\n  byte abStack_8 [8];\n  uint uStack_c;\n  \n  x = *(ushort *)((char *)&abStack_8 + 0) + *(uchar *)((char *)&uStack_c + 1);\n}\n";
+        let out = one_frame(c);
+        assert!(out.contains("((char *)abStack_8 + 0)") && out.contains("((char *)&uStack_c + 1)"), "{out}");
     }
 
     #[test]
