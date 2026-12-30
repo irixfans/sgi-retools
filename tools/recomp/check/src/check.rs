@@ -87,7 +87,8 @@ impl Extra {
         let registers = registers.map(|r| r.canonicalize().with_context(|| format!("cannot read {}", r.display()))).transpose()?;
         let Some(source) = runtime else { return Ok(Extra { runtime: None, registers, data: HashMap::new() }) };
         let rlib = dir.join("librecomp_rt.rlib");
-        tool(rustc(abi, little, false).args(["--crate-type", "rlib", "--crate-name", "recomp_rt", "-o"]).arg(&rlib).arg(source))?;
+        // its assembly saves and moves FPU registers, which the assembler refuses without one
+        tool(rustc(abi, little, true).args(["--crate-type", "rlib", "--crate-name", "recomp_rt", "-o"]).arg(&rlib).arg(source))?;
         Ok(Extra { runtime: Some(rlib), registers, data: HashMap::new() })
     }
 }
@@ -645,7 +646,9 @@ mod tests {
     fn a_rewritten_unit_can_use_the_runtime_crate_and_the_register_file() {
         let dir = std::env::temp_dir().join(format!("sgi-check-extra-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("rt.rs"), "pub fn two() -> i32 { 2 }\n").unwrap();
+        // a runtime saves and restores floating-point registers in assembly
+        let save = "core::arch::global_asm!(\".globl save_f0\\nsave_f0:\\n swc1 $f0, 0($4)\\n jr $31\");";
+        std::fs::write(dir.join("rt.rs"), format!("#![feature(asm_experimental_arch)]\n{save}\npub fn two() -> i32 {{ 2 }}\n")).unwrap();
         std::fs::write(dir.join("regs.rs"), "pub const ONE: i32 = 1;\n").unwrap();
         let extra = Extra::build(Some(&dir.join("rt.rs")), Some(&dir.join("regs.rs")), Abi::O32, false, &dir).unwrap();
         let body = "helper(x.wrapping_add(crate::registers::ONE)).wrapping_add(recomp_rt::two())";
