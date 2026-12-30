@@ -66,7 +66,8 @@ impl Volatile<'_> {
     fn device_place(&self, e: &Expr) -> bool {
         match e {
             Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => self.device_pointer(&u.expr),
-            Expr::Field(f) => self.device_place(&f.base),
+            // a listed structure embedded in one that is not
+            Expr::Field(f) => self.env.type_of(&f.base).is_some_and(|t| self.listed(&t)) || self.device_place(&f.base),
             Expr::Index(i) if matches!(self.env.type_of(&i.expr), Some(Ty::Array(..))) => self.device_place(&i.expr),
             Expr::Index(i) => self.device_pointer(&i.expr),
             Expr::Paren(p) => self.device_place(&p.expr),

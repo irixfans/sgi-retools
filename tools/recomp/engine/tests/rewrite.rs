@@ -390,3 +390,16 @@ fn an_array_in_a_structure_reached_by_pointer_is_not_bounds_checked() {
     has(&t, "rt::bus::read8(");
     has(&t, "as *mut u8).offset(");
 }
+
+#[test]
+fn a_device_structure_inside_another_is_still_device_memory() {
+    let unit = format!(
+        "{HEAD}#[repr(C)] pub struct ring {{ pub head: uint }}\n#[repr(C)] pub struct record {{ pub ring: ring, pub seen: uint }}\n#[no_mangle]\npub unsafe extern \"C\" fn f(p: *mut record, a1: uint) {{ (*p).ring.head = a1; (*p).seen = a1; }}\n"
+    );
+    let mut rules = Rules::parse(RULES).unwrap();
+    rules.merge(&format!("format = 1\n{RING}")).unwrap();
+    let text = rewrite(&unit, &rules, 0x8100_0000).unwrap().text;
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    has(&text, "rt::bus::write32(&raw mut (*p).ring.head, arg1)");
+    has(&text, "::core::ptr::write_volatile(&raw mut (*p).seen, arg1)");
+}
