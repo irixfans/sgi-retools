@@ -57,7 +57,7 @@ class _Flow(_Routine):
         elif op == 0xd:
             dest = rt
             if a and a[0] == 'p':
-                out = ('p', frozenset((r, o | w & 0xffff, s) for r, o, s in a[1]))
+                out = ('p', frozenset((r, o | w & 0xffff if r else img.canon(o | w & 0xffff), s) for r, o, s in a[1]))
         elif op == 0 and f in (0x21, 0x2d, 0x25) and (not rs or not rt):
             dest, out = rd, b if not rs else a
         elif op == 0 and f in (0x21, 0x2d, 0x23, 0x2f):
@@ -94,7 +94,7 @@ class _Flow(_Routine):
         r, o, s = place
         if stepping and not (r and r[0] == 's'):
             return (r, o, gcd(s, imm)) if imm > 0 else place
-        return r, o + imm if r else (o + imm) & 0xffffffff, s
+        return r, o + imm if r else self.img.canon((o + imm) & 0xffffffff), s
 
     def _sum(self, a, b, subtract):
         if a and b and a[0] == 'i' and b[0] == 'i':

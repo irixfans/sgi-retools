@@ -51,6 +51,11 @@ class Flows(unittest.TestCase):
         self.assertEqual(access._add(index, base), (None, 0x100, 20))
         self.assertEqual(access._add(base, index), (None, 0x100, 20))
 
+    def test_an_address_built_across_the_end_of_the_alias_names_the_prom(self):
+        i = img([0] * 4)
+        flow = pointsto._Flow(pointsto._World(i, [], PROM, [], set()), PROM, 0, 4)
+        self.assertEqual(flow._moved((None, KSEG0 + 0x1000, 0), -0x1000 + 8, False), (None, PROM + 8, 0))
+
 
 class Carve(unittest.TestCase):
     def test_a_sure_pointer_cuts_a_byte_row_but_not_a_typed_one(self):
