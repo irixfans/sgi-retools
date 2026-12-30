@@ -287,7 +287,8 @@ fn called_data(c: &str, data: &BTreeSet<&str>) -> String {
             None => tail,
         };
         let parameter = [",", ")"].iter().any(|next| c.contains(&format!("void *{name}{next}")));
-        if after.starts_with(")(") && (data.contains(name) || parameter) {
+        let called = after.strip_prefix(')').is_some_and(|rest| rest.trim_start().starts_with('('));
+        if called && (data.contains(name) || parameter) {
             let index = &tail[..tail.len() - after.len()];
             out.push_str(&format!("(*(code *){name}{index}{after}"));
         } else {
@@ -832,9 +833,9 @@ mod tests {
         let signatures = BTreeMap::new();
         let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 4 };
         let globals = [global("table", "0x81000000", "pointer[8]", 32), global("hook", "0x81000100", "undefined *", 4)];
-        let c = "void me(void *a1) { (*a1)(1); (*hook)(); x = (*table[i + 1])(); (*(code *)b)(); (*other)(); }";
+        let c = "void me(void *a1) { (*a1)(1); (*hook)(); x = (*table[i + 1])(); (*(code *)b)(); (*other)(); (*table[0xe])\n      (1); }";
         let unit = build(&ctx, "me", c, &globals, &[]);
-        assert!(unit.contains("(*(code *)a1)(1); (*(code *)hook)(); x = (*(code *)table[i + 1])(); (*(code *)b)(); (*other)();"));
+        assert!(unit.contains("(*(code *)a1)(1); (*(code *)hook)(); x = (*(code *)table[i + 1])(); (*(code *)b)(); (*other)(); (*(code *)table[0xe])\n      (1);"));
     }
 
     #[test]
