@@ -12,7 +12,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
-from prom.symbols import access, binary, datarows, pointers, regions  # noqa: E402
+from prom.symbols import access, binary, datarows, formats, pointers, regions  # noqa: E402
 from test_bounds import lw, T0  # noqa: E402
 
 PROM, KSEG0 = 0xbfc00000, 0x9fc00000
@@ -80,6 +80,27 @@ class Walks(unittest.TestCase):
                 mock.patch('prom.symbols.pointsto.gather', return_value=(set(), set())) as walk:
             access.apply(doc, [(i.unit, i)], {}, {('seg', PROM + 8)}, follow=True)
         self.assertNotIn(PROM + 8, walk.call_args.args[3])
+
+
+class Formats(unittest.TestCase):
+    def test_a_decoded_object_replaces_byte_rows_and_leaves_typed_ones(self):
+        i = img([0] * 8)
+        doc = {'data': [row(PROM, 16, 'unsigned char[16]'), row(PROM + 16, 4, 'unsigned int')]}
+        with mock.patch.object(formats, 'spans', return_value=[(4, 'unsigned short', 4), (16, 'unsigned short', 2)]):
+            formats.apply(doc, [(i.unit, i)], {})
+        self.assertEqual(shapes(doc['data']),
+                         [(0, 'unsigned char[4]'), (4, 'unsigned short[4]'), (12, 'unsigned char[4]'), (16, 'unsigned int')])
+
+    def test_a_timing_descriptor_is_found_by_its_table_counts(self):
+        short, byte, frame, line = 0x10, 0x18, 0x20, 0x28        # 4 frame and 2 line halfwords
+        at = line + 4
+        data = bytearray(at + 40)
+        struct.pack_into('>12xIH2xIH2x2I', data, at, PROM + frame, 4, PROM + line, 2, PROM + short, PROM + byte)
+        found = formats._timings(bytes(data), PROM)
+        self.assertIn((frame, 'unsigned short', 4), found)
+        self.assertIn((line, 'unsigned short', 2), found)
+        struct.pack_into('>H', data, at + 16, 6)
+        self.assertEqual(formats._timings(bytes(data), PROM), [])
 
 
 if __name__ == '__main__':

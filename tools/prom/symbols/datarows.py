@@ -8,7 +8,7 @@ from bisect import bisect
 from collections import defaultdict
 
 from .. import layouts
-from . import access, data_span, pointers, prepare, protos, regions, settle, units
+from . import access, data_span, formats, pointers, prepare, protos, regions, settle, units
 
 CAP = 0x100             # bytes a row at a pointer target takes when nothing after it says where it ends
 MIN_TEXT = 4            # characters of a string a gap is searched for
@@ -398,6 +398,8 @@ def complete(an, doc, stats, tables, alone=False, header=None):
     # after the pointers, so that what a pointer reaches never decides what is a pointer
     words = {(r['segment'], int(r['address'], 16)) for r in rows}
     access.apply(doc, ready, refs, words, follow=True)
+    if alone:
+        formats.apply(doc, ready, refs)
     retarget(doc, rows)
     access.pad(doc, ready, refs, {(r['segment'], int(r[k], 16)) for r in rows for k in ('address', 'target')})
     final = dict(final, **{k: v for k, v in left.items() if k == 'at no data row'})
