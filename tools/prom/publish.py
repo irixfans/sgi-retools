@@ -117,6 +117,8 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     validate(prom)
     parsed = (protos.load(given[0], an.sha256), protos.Header(given[1])) if given else None
     alone = derived and not parsed      # map as build does: text and tables are not code, data rows are completed
+    if not alone and any(k == 'data' for k, _ in fixes):
+        raise PublishError('%s: [[data]] corrections are for a map made from the image alone; a parsed map states them in its facts' % name)
     types = protos.typed(protos.load_types(given[0]), parsed[1]) if parsed else []
     code, stats = code_document(an, name, idx, '', None, row['board'], fixes, parsed[0] if parsed else ({}, []) if alone else None, alone)
     layout.apply(prom, kinds_by_segment(stats), {s.name for s in an.segments if s.default_regions})
@@ -138,7 +140,7 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     protos.name_unnamed(code)
     validate_routines(code)
     validate(code)
-    ptrs, _ = datarows.complete(an, code, stats, prom['tables'], alone, parsed[1] if parsed else None) if parsed or alone else pointers.find(an, code)
+    ptrs, _ = datarows.complete(an, code, stats, prom['tables'], alone, parsed[1] if parsed else None, fixes) if parsed or alone else pointers.find(an, code)
     header_text = None
     if parsed:
         header_text, clashes = typeflow.apply(typeflow.images(an), code, stats, held, given[1])

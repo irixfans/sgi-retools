@@ -12,18 +12,23 @@ short `why`. The kinds, applied in this order:
   [[split]]   address         cut the entry that holds this address in two
   [[tail]]    address         the entry is code several routines share, not a routine of its own
   [[rename]]  address, name   the entry is called name; names() reads these, so the matcher's guess is replaced
+  [[data]]    address, size, type, grade [, name]  a data row of a map made from the image alone, for what the code
+                          does not show; type and name read as in a facts file, grade is one of GRADES
 
 A correction that does not fit the map it meets (no entry there, a different size) is an error, so a change in
 the generator shows up as a refusal rather than a silent miss. So is one that contradicts the unit's vector table: the
 table's jump targets are routines the CPU enters, and a merge, remove or trim of one, or a split at one, is refused."""
+import re
 import tomllib
 
 from . import binary, bounds
 
-KINDS = ('add', 'merge', 'trim', 'cut', 'remove', 'split', 'tail', 'rename')
+KINDS = ('add', 'merge', 'trim', 'cut', 'remove', 'split', 'tail', 'rename', 'data')
+GRADES = ('established', 'inferred', 'unknown')
+WIDTHS = {'char': 1, 'unsigned char': 1, 'unsigned short': 2, 'unsigned int': 4, 'void *': 4, 'unsigned long long': 8}
 FIELDS = {'add': {'segment', 'address', 'size', 'why'}, 'merge': {'segment', 'address', 'into', 'why'}, 'trim': {'segment', 'address', 'to', 'why'}, 'cut': {'segment', 'address', 'to', 'why'},
           'remove': {'segment', 'address', 'why'}, 'split': {'segment', 'address', 'why'}, 'tail': {'segment', 'address', 'why'},
-          'rename': {'segment', 'address', 'name', 'why'}}
+          'rename': {'segment', 'address', 'name', 'why'}, 'data': {'segment', 'address', 'size', 'type', 'name', 'grade', 'why'}}
 
 
 class CorrectionError(ValueError):
@@ -45,8 +50,20 @@ def load(text, sha256=None):
             bad = set(r) - FIELDS[kind]
             if bad or not {'segment', 'address'} <= set(r) or kind == 'merge' and 'into' not in r or kind in ('trim', 'cut') and 'to' not in r or kind == 'rename' and 'name' not in r:
                 raise CorrectionError('[[%s]] %s: fields %s' % (kind, r, 'unknown ' + ', '.join(sorted(bad)) if bad else 'missing'))
+            if kind == 'data':
+                _check_data(r)
             out.append((kind, r))
     return out
+
+
+def _check_data(r):
+    missing = {'size', 'type', 'why', 'grade'} - set(r)
+    if missing:
+        raise CorrectionError('[[data]] %s: fields missing %s' % (r, ', '.join(sorted(missing))))
+    m = re.fullmatch(r'(.*?)(?:\[(\d+)\])?', r['type'])
+    width = WIDTHS.get(m[1])
+    if width is None or width * int(m[2] or 1) != int(r['size'], 16) or int(r['address'], 16) % width or r['grade'] not in GRADES:
+        raise CorrectionError('[[data]] %s: the type, size, address or grade does not fit' % r)
 
 
 def dump(sha256, found):
@@ -54,7 +71,7 @@ def dump(sha256, found):
     lines = ['sha256 = "%s"' % sha256]
     for kind in KINDS:
         for r in sorted((r for k, r in found if k == kind), key=lambda r: (r['segment'], int(r['address'], 16))):
-            lines += ['', '[[%s]]' % kind] + ['%s = "%s"' % (f, r[f].replace('"', "'")) for f in ('segment', 'address', 'size', 'into', 'to', 'why') if f in r]
+            lines += ['', '[[%s]]' % kind] + ['%s = "%s"' % (f, r[f].replace('"', "'")) for f in ('segment', 'address', 'size', 'type', 'name', 'into', 'to', 'grade', 'why') if f in r]
     return '\n'.join(lines) + '\n'
 
 
@@ -95,7 +112,7 @@ def apply(img, funcs, found, segment, own=False):
     def rescan(a, b, tail=False):
         funcs[a] = binary._scan(img, a // 4, b // 4)._replace(tail=tail)
 
-    mine = [(k, r) for k, r in found if r['segment'] == segment]
+    mine = [(k, r) for k, r in found if r['segment'] == segment and k != 'data']
     for kind in KINDS:
         for _, r in (x for x in mine if x[0] == kind):
             if kind == 'add':

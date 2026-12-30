@@ -12,7 +12,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
-from prom.symbols import access, binary, datarows, formats, pointers, pointsto, regions  # noqa: E402
+from prom.symbols import access, binary, corrections, datarows, formats, pointers, pointsto, regions  # noqa: E402
 from test_bounds import lw, T0  # noqa: E402
 
 PROM, KSEG0 = 0xbfc00000, 0x9fc00000
@@ -74,6 +74,21 @@ class Copied(unittest.TestCase):
         with mock.patch.object(pointsto._Flow, 'run', run):
             uses, _ = pointsto.gather(img([0] * 16), [(PROM, 16, PROM)], PROM, [], set())
         self.assertEqual(access.items(uses, PROM, PROM + 64, [], lambda a, w: False), {here: 4})
+
+
+class Stated(unittest.TestCase):
+    def test_a_data_correction_replaces_the_placeholders_it_overlaps(self):
+        text = 'sha256 = "x"\n[[data]]\nsegment = "seg"\naddress = "0x%x"\nsize = "0x8"\ntype = "unsigned int[2]"\ngrade = "inferred"\nwhy = "w"\n' % (PROM + 4)
+        fixes = corrections.load(text, 'x')
+        self.assertEqual(corrections.load(corrections.dump('x', fixes)), fixes)
+        self.assertEqual(corrections.apply(img([0]), [], fixes, 'seg'), [])
+        doc = {'data': [row(PROM, 16, 'unsigned char[16]')]}
+        datarows.state(doc, fixes, {})
+        self.assertEqual(shapes(doc['data']), [(0, 'unsigned char[4]'), (4, 'unsigned int[2]'), (12, 'unsigned char[4]')])
+        with self.assertRaises(corrections.CorrectionError):
+            datarows.state(doc, fixes, {})
+        with self.assertRaises(corrections.CorrectionError):
+            corrections.load(text.replace('0x8', '0x6'))
 
 
 class Carve(unittest.TestCase):

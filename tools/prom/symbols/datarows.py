@@ -8,7 +8,7 @@ from bisect import bisect
 from collections import defaultdict
 
 from .. import layouts
-from . import access, data_span, formats, pointers, prepare, protos, regions, settle, units
+from . import access, corrections, data_span, formats, pointers, prepare, protos, regions, settle, units
 
 CAP = 0x100             # bytes a row at a pointer target takes when nothing after it says where it ends
 MIN_TEXT = 4            # characters of a string a gap is searched for
@@ -300,7 +300,36 @@ def retarget(doc, rows):
                 r['target_row'] = '0x%x' % mine[k - 1]
 
 
-def complete(an, doc, stats, tables, alone=False, header=None):
+def state(doc, fixes, refs):
+    """Put the corrections' data rows in place of the placeholders they overlap."""
+    for r in (r for k, r in fixes if k == 'data'):
+        seg, a = r['segment'], int(r['address'], 16)
+        z = a + int(r['size'], 16)
+        out = []
+        for old in doc['data']:
+            x = int(old['address']['address'], 16)
+            y = x + int(old['size'], 16)
+            if old['address']['segment'] != seg or y <= a or z <= x:
+                out.append(old)
+                continue
+            if old['name_kind'] != 'placeholder':
+                raise corrections.CorrectionError('[[data]] %s: overlaps %s' % (r['address'], old['name']))
+            base = old['type'].partition('[')[0]
+            width = corrections.WIDTHS.get(base, 1)
+            for p, q in ((x, a), (z, y)):
+                if p < q:
+                    typ = base if width == 1 or not (p % width or q % width) else 'unsigned char'
+                    n = (q - p) // corrections.WIDTHS.get(typ, 1)
+                    out.append(dict(old, address={'segment': seg, 'address': '0x%x' % p}, size='0x%x' % (q - p),
+                                    type=typ if n == 1 and typ != 'unsigned char' else '%s[%d]' % (typ, n), name='data_%08x' % p))
+        row = {'address': {'segment': seg, 'address': '0x%x' % a}, 'size': '0x%x' % (z - a), 'type': r['type'],
+               'name': r.get('name', 'data_%08x' % a), 'name_kind': 'own', 'why': r['why']}
+        flag = refs[seg].writable(a, z - a, False) if seg in refs else None
+        out.append(row if flag is None else dict(row, writable=flag))
+        doc['data'] = sorted(out, key=lambda o: (o['address']['segment'], int(o['address']['address'], 16)))
+
+
+def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
     """(pointer rows, left) for the code document, whose data list it extends in place: rows at the targets of the pointers the
     image stores to its data, typed rows for the tables, strings in the gaps and element types. tables is the prom
     file's. The pointers are found again against the final rows."""
@@ -419,6 +448,7 @@ def complete(an, doc, stats, tables, alone=False, header=None):
                 if typ != r['type']:
                     r['type'] = typ
     doc['data'] = sorted((r for rs in rows.values() for r in rs), key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
+    state(doc, fixes, refs)
     access.apply(doc, ready, refs, set(fresh), protos.declared(doc['functions'], header) if header else None)
     rows, final = pointers.find(an, doc, alone)
     while refit(doc, ready, refs, rows):
