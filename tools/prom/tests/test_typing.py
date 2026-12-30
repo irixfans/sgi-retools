@@ -20,7 +20,9 @@ LUI_T0, LW = 0x3c080000, lw(9, 0x20, T0)
 
 
 def img(words, base=PROM):
-    return binary.Image(binary.Unit('seg', base, struct.pack('>%dI' % len(words), *words), None))
+    got = binary.Image(binary.Unit('seg', base, struct.pack('>%dI' % len(words), *words), None))
+    got.derived = True
+    return got
 
 
 def row(at, size, typ, **kw):
@@ -93,6 +95,13 @@ class Strings(unittest.TestCase):
                'data': [row(PROM + 4, 8, 'char[8]'), row(PROM + 12, 4, 'unsigned char[4]')]}
         access.pad(doc, [(i.unit, i)], {})
         self.assertEqual(shapes(doc['data'])[1:], [(12, 'char[4]'), (16, 'char[4]')])
+
+
+class Parsed(unittest.TestCase):
+    def test_a_map_with_facts_is_not_guessed_at(self):
+        i = img([0xe7000000, 0x1b5b4400])
+        i.derived = False
+        self.assertEqual(datarows.infer(i, PROM, 8, set(), set()), 'unsigned char[8]')
 
 
 class Columns(unittest.TestCase):

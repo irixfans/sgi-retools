@@ -399,8 +399,8 @@ def pad(doc, ready, refs, pointed=()):
                         fresh.append(row)
                     row.update(type='char[%d]' % (y - x), padding=True)
                     row.pop('accessed', None)
-                    text = text and zero        # zeros do not end a run of strings
-                elif text and y <= img.base + img.size and (_texts(img.data[x - img.base:y - img.base]) or _slots(x, img.data[x - img.base:y - img.base])):
+                    text = img.derived and text and zero        # zeros do not end a run of strings
+                elif text and y <= img.base + img.size and (_texts(img.data[x - img.base:y - img.base]) or img.derived and _slots(x, img.data[x - img.base:y - img.base])):
                     if row is None:
                         row = {'address': {'segment': seg, 'address': '0x%x' % x}, 'size': '0x%x' % (y - x), 'name': 'str_%08x' % x,
                                'name_kind': 'placeholder'}
@@ -410,8 +410,8 @@ def pad(doc, ready, refs, pointed=()):
                 else:
                     text = False
             if r:
-                read = r['type'].startswith('unsigned char') and r.get('accessed') and _texts(img.data[a - img.base:e - img.base])
-                text = read or r['type'].startswith('char[') and (text or not r.get('padding'))
+                read = img.derived and r['type'].startswith('unsigned char') and r.get('accessed') and _texts(img.data[a - img.base:e - img.base])
+                text = read or r['type'].startswith('char[') and (img.derived and text or not r.get('padding'))
                 at = max(at, e)
         doc['data'] += fresh
     doc['data'].sort(key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
@@ -438,7 +438,7 @@ def apply(doc, ready, refs, pointed=(), declared=None, follow=False):
         span = lambda r: (int(r['address']['address'], 16), int(r['address']['address'], 16) + int(r['size'], 16))
         lo, hi = max(a + z for a, z, _ in funcs), img.base + img.size
         # with follow, pointed are the pointer words: fields of records a walk runs across, not where objects start
-        edges = sorted(bases | {a for s, a in pointed if s == seg and not follow} | {span(r)[0] for r in mine if r['name_kind'] != 'placeholder'} | {hi})
+        edges = sorted(bases | {a for s, a in pointed if s == seg and not (follow and img.derived)} | {span(r)[0] for r in mine if r['name_kind'] != 'placeholder'} | {hi})
         shut = set()
         edges = sorted(set(edges) | {span(r)[0] for r in mine if r['type'].startswith('char[')})        # a walk ends at text
         for r in mine:

@@ -43,7 +43,7 @@ def infer(img, addr, size, widths, ptrs):
         return bytes_
     if _text(b):
         return 'char[%d]' % size
-    if not widths and access._slots(addr, b):      # words no code reads as numbers, each a short string
+    if img.derived and not widths and access._slots(addr, b):      # words no code reads as numbers, each a short string
         return 'char[%d]' % size
     if size == step and not addr % step and not (widths and max(widths) < 4):      # one aligned word
         return 'unsigned long long' if wide else 'unsigned int'
@@ -146,7 +146,8 @@ def word_tables(img, rows, access, bases, limit, over=None):
     for a in sorted(bases):
         e = next(x for x in edges if x > a)
         off = a - img.base
-        e = next((s for s, n in _strings(img, a, e, ()) if not any(s <= k < s + n for k in access)), e)   # text ends a table
+        if img.derived:     # text no load reaches ends a table
+            e = next((s for s, n in _strings(img, a, e, ()) if not any(s <= k < s + n for k in access)), e)
         loads = {k: w for k, w in access.items() if a <= k < e}
         widths = {x for w in loads.values() for x in w}
         body = img.data[off:off + e - a]
@@ -313,6 +314,9 @@ def complete(an, doc, stats, tables, alone=False, header=None):
     cut, over = [], []         # what a size limit leaves without a row, for the report
     ready = [(unit, prepare(unit, None, alone)) for unit, _ in units(an, alone)]
     settle([img for _, img in ready if img])
+    for _, img in ready:
+        if img:
+            img.derived = alone
     refs = {}
     for s in stats:
         refs.setdefault(s['segment'], regions.Refs()).pool(s['refs'])
@@ -370,7 +374,7 @@ def complete(an, doc, stats, tables, alone=False, header=None):
                 for r in hit:
                     mine.remove(r)
                 put(a, n, 'void *' if n == w else 'void *[%d]' % (n // w), 'data_%08x' % a, 'placeholder')
-        for (a, z), (b, _) in zip(sorted(funcs), sorted(funcs)[1:]):       # literal pools: text between two routines
+        for (a, z), (b, _) in zip(sorted(funcs), sorted(funcs)[1:]) if img.derived else ():     # text between two routines
             x, y = a + z, b
             body = img.data[x - img.base:y - img.base]
             if x < y and access._texts(body) and _text(body) and not any(span(r)[0] < y and x < span(r)[1] for r in mine):
@@ -380,7 +384,7 @@ def complete(an, doc, stats, tables, alone=False, header=None):
         for x, y in covered + [(min(hi, img.base + img.size), 0)]:      # strings in the gaps
             if x > at:
                 for a, z in _strings(img, at, x, ()):
-                    if a % 4 and accessed[seg].get(a - a % 4, set()) & {4, 8}:     # the tail of a word the code loads
+                    if img.derived and a % 4 and accessed[seg].get(a - a % 4, set()) & {4, 8}:     # the tail of a word the code loads
                         continue
                     put(a, z, 'char[%d]' % z, 'str_%08x' % a, 'placeholder')
             at = max(at, y)

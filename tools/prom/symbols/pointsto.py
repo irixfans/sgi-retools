@@ -243,7 +243,8 @@ class _World:
             for q in y:
                 for to, frm in ((p, q), (q, p)):
                     # the other side is a frame, an allocation or memory outside the image
-                    if to[0] is not None or not self.img.base <= to[1] < self.img.base + self.img.size:
+                    below = self.img.derived and to[1] < self.img.base
+                    if to[0] is not None or below or to[1] >= self.img.base + self.img.size:
                         self.copies.add((to[0], to[1], n, frm[0], frm[1]))
                         for k in range(0, n, 4):
                             held = self.load((frm[0], frm[1] + k, 0))

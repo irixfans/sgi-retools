@@ -69,6 +69,8 @@ class Image:
         off = (phys(value) - phys(self.base)) & 0x1fffffff
         return off if off < self.size else None
 
+    derived = False     # the instructions alone give the map, so the typing may guess at strings and walks
+
     def canon(self, value):
         """value spelled at the unit's own base when it names the unit through another segment (kseg0 for a kseg1
         PROM), else value."""
