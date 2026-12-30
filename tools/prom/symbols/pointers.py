@@ -175,6 +175,8 @@ def _tables(order, cands, width):
         """True when a + d is the next entry of a's column: any candidates of its kind between them abut a or a + d,
         as the other pointer fields of the two records do."""
         kind = cands[a][1]
+        if kind == 'routine':       # _records groups what tables leave, so a routine column takes no more than it must
+            return nxt[a] == a + d and a + d not in out
         same = lambda o: cands.get(o, (0, None))[1] == kind
         if not same(a + d):
             return False
