@@ -65,6 +65,8 @@ def _signed(v):
 
 
 class _Routine:
+    sealed = False      # code nothing reaches does not join back into code something does
+
     def __init__(self, img, start, end):
         self.img, self.start, self.end = img, start, end
         self.accesses = {}      # instruction index: (value, width, stored register or loaded register, is store)
@@ -157,22 +159,28 @@ class _Routine:
         regs[2] = ('r', i), 0, 0
         return regs, state[1]
 
+    def entry(self):
+        return {4 + k: (('a', k), 0, 0) for k in range(4)}
+
     def run(self):
         entry = {29: ('sp', 0, 0)}
-        entry.update({4 + k: (('a', k), 0, 0) for k in range(4)})
+        entry.update(self.entry())
         states, changes = {self.start: (entry, {})}, defaultdict(int)
         self.states = states
         todo, pending = [self.start], iter(range(self.start, self.end))
+        reached = ()
         while True:
             if not todo:        # code only a jump table reaches starts with nothing known but the frame
                 i = next((i for i in pending if i not in states and not (i > self.start and _transfers(self.img.words[i - 1]))), None)
                 if i is None:
                     return self
+                if self.sealed:
+                    reached = set(states)
                 states[i] = ({}, {})
                 todo.append(i)
             i = todo.pop()
             for j, s in self._successors(i, states[i]):
-                if not self.start <= j < self.end:
+                if not self.start <= j < self.end or j in reached:
                     continue
                 if j in states:
                     new = _merge(states[j], s, changes[j] > WIDEN)

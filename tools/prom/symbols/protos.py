@@ -181,6 +181,40 @@ class Header:
             at += width * count
         return out
 
+    def layout(self, tag, inside=()):
+        """[(name, offset, element size, count, (base tokens, stars))] of struct tag, nested structs included, or None."""
+        if tag not in self.bodies or tag in inside:
+            return None
+        out, at = [], 0
+        for decl in filter(str.strip, self.bodies[tag].split(';')):
+            m = re.fullmatch(r'\s*((?:\w+\s+)*?\w+)([\s*]+)(\w+)\s*(?:\[\s*(\d+)\s*\])?\s*', decl)
+            base = m and self.flat(m.group(1).split())
+            if not base:
+                return None
+            stars = m.group(2).count('*')
+            align = None
+            if stars or '*' in base:
+                width, stars = 4, stars + base.count('*')
+                base = [t for t in base if t != '*']
+            elif base[0] == 'struct':
+                inner = self.layout(base[1], inside + (tag,))
+                if not inner:
+                    return None
+                align = self.alignment(base[1])
+                width = -(-(inner[-1][1] + inner[-1][2] * inner[-1][3]) // align) * align
+            elif 'union' in base:
+                return None
+            else:
+                width = 1 if 'char' in base else 2 if 'short' in base else 8 if base.count('long') == 2 or 'double' in base else 4
+            at = -(-at // (align or width)) * (align or width)
+            out.append((m.group(3), at, width, int(m.group(4) or 1), (base, stars)))
+            at += width * out[-1][3]
+        return out
+
+    def alignment(self, tag):
+        return max(self.alignment(base[1]) if not stars and base[0] == 'struct' else width
+                   for _, _, width, _, (base, stars) in self.layout(tag))
+
     def slots(self, spec, abi):
         """Argument slots a value of the specifier tokens takes: 1, or 2 for a doubleword in o32; None when it cannot be
         sized (a struct passed by value)."""

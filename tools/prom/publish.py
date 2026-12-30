@@ -15,7 +15,7 @@ import urllib.request
 from . import analyze, catalog, facts
 from .model import ContainerError, document, tool_revision
 from .schema import SchemaError, validate, validate_pointers, validate_routines
-from .symbols import code_document, corrections, datarows, kinds_by_segment, layout, linked_regions, pointers, promote_pointed_tails, protos, provenance, source
+from .symbols import code_document, corrections, datarows, kinds_by_segment, layout, linked_regions, pointers, promote_pointed_tails, protos, provenance, source, typeflow
 
 ROOT = os.path.join('software', 'firmware')
 INDEX = 'generated-index.json'
@@ -139,6 +139,13 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     validate_routines(code)
     validate(code)
     ptrs, _ = datarows.complete(an, code, stats, prom['tables'], alone, parsed[1] if parsed else None) if parsed or alone else pointers.find(an, code)
+    header_text = None
+    if parsed:
+        header_text, clashes = typeflow.apply(an, code, stats, held, given[1])
+        for slot in clashes:
+            print('%s: two struct types reach %s' % (name, ' '.join(map(str, slot))), file=sys.stderr)
+        parsed = (parsed[0], protos.Header(header_text))
+        validate(code)
     promote_pointed_tails(code, ptrs)
     validate_pointers(ptrs)
     out = {name + '.prom.json': line_json(prom), name + '.code.json': line_json(code),
@@ -149,7 +156,7 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     if parsed:
         if report['overrides']:
             out[name + '.prototype-findings.json'] = '[\n%s\n]\n' % ',\n'.join(one(e) for e in sorted(report['overrides'], key=lambda e: int(e['address'], 16)))
-        out[name + '.types.h'] = TYPES_BANNER + given[1].rstrip('\n') + '\n' + protos.undefined_typedefs(used, parsed[1])
+        out[name + '.types.h'] = TYPES_BANNER + header_text.rstrip('\n') + '\n' + protos.undefined_typedefs(used, parsed[1])
         out[name + '.heldout.json'] = '[\n%s\n]\n' % ',\n'.join(one(e) for e in sorted(held, key=lambda e: int(e['address'], 16)))
     for fname, text in out.items():
         scan(text, paths, names if fname.endswith(('.code.json', '.heldout.json', '.pointers.json', '.types.h')) else (), fname)

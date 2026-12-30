@@ -114,6 +114,7 @@ jobs:
           python3 tools/prom/tests/test_publish.py
           python3 tools/prom/tests/test_protos.py
           python3 tools/prom/tests/test_consts.py
+          python3 tools/prom/tests/test_typeflow.py
       - name: Run the IA-64 processor table tests
         run: |
           python3 ghidra/processors/ia64/tests/synthetic.py
