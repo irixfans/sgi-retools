@@ -511,6 +511,10 @@ fn format_reads(name: &str, args: &[Value]) -> Option<(usize, Vec<u64>)> {
                     _ if longs > 1 => u64::MAX,
                     _ => u32::MAX.into(),
                 });
+                // and then the table that names the bits
+                if b"rRb".contains(&c) {
+                    read.push(u32::MAX.into());
+                }
                 open = false;
             }
             _ => {}
@@ -1173,6 +1177,9 @@ mod tests {
         assert!(format_reads("printf_init", &args).is_none());
         let mixed = [Value::Text(b"%c %d %llx".to_vec())];
         assert_eq!(format_reads("printf", &mixed).unwrap().1, [0xff, 0xffff_ffff, u64::MAX]);
+        // the PROM's %r, %R and %b each take a value and the table that names its bits
+        let bits = [Value::Text(b"%r %8R %b %d".to_vec())];
+        assert_eq!(format_reads("printf", &bits).unwrap().1.len(), 7);
     }
 
     #[test]

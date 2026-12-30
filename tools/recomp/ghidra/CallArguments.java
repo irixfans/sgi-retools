@@ -131,7 +131,6 @@ public class CallArguments extends GhidraScript {
                     }
                     FunctionDefinitionDataType signature = new FunctionDefinitionDataType("format" + at);
                     signature.setArguments(parameters);
-                    // the callee may be void while its stored type is not, so no result is invented here
                     signature.setReturnType(call.getOutput() == null ? VoidDataType.dataType : callee.getReturnType());
                     HighFunctionDBUtil.writeOverride(owner, at, signature);
                     given++;
@@ -189,6 +188,10 @@ public class CallArguments extends GhidraScript {
                 continue;
             }
             count += 1 + (m.group().length() - m.group().replace("*", "").length());
+            // the PROM's %r, %R and %b each take a value and the table that names its bits
+            if ("rRb".indexOf(m.group().charAt(m.group().length() - 1)) >= 0) {
+                count++;
+            }
         }
         return count;
     }
