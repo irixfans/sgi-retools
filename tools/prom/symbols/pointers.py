@@ -170,15 +170,24 @@ def _tables(order, cands, width):
     for off in reversed(order):
         nxt[off] = last.get(cands[off][1])
         last[cands[off][1]] = off
+
+    def follows(a, d):
+        """True when a + d is the next entry of a's column: the next candidate of its kind, or one past the other
+        pointer fields that abut a in its record."""
+        b = nxt[a]
+        while b is not None and b < a + d and b - a < d and all(cands.get(o, (0, None))[1] == cands[a][1] for o in range(a, b, width)):
+            b = nxt[b]
+        return b == a + d
     for d in range(width, MAX_STRIDE + 1, width):      # the smallest stride claims an entry first
         for off in order:
             if off in out:
                 continue
             chain = [off]
-            while nxt[chain[-1]] == chain[-1] + d and chain[-1] + d not in out:
+            while follows(chain[-1], d):
                 chain.append(chain[-1] + d)
-            if len(chain) >= MIN_TABLE:
-                out.update((a, (n + 1, len(chain), d, off)) for n, a in enumerate(chain))
+            if len(chain) >= MIN_TABLE:     # a column may cross a run a smaller stride claimed
+                for n, a in enumerate(chain):
+                    out.setdefault(a, (n + 1, len(chain), d, off))
     return out
 
 
