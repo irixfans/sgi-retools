@@ -262,6 +262,36 @@ def refit(doc, ready, refs, found):
     return changed
 
 
+def carve(doc, pointers_):
+    """A sure pointer wins over byte and string placeholders in its slot: they are cut around a pointer row."""
+    out, rows = [], defaultdict(list)
+    for r in doc['data']:
+        rows[r['address']['segment']].append((int(r['address']['address'], 16), int(r['size'], 16), r))
+    for seg, mine in rows.items():
+        slots = sorted({int(p['address'], 16) for p in pointers_ if p['sure'] and p['segment'] == seg and p['width'] == 4})
+        weak = lambda r: r['name_kind'] == 'placeholder' and r['type'].partition('[')[0] in ('char', 'unsigned char')
+        cut = set()
+        for p in slots:
+            hit = [(a, z, r) for a, z, r in mine if a < p + 4 and p < a + z]
+            if hit and all(weak(r) for _, _, r in hit):
+                cut.add(p)
+        for a, z, r in mine:
+            inside = [p for p in slots[bisect(slots, a - 4):bisect(slots, a + z - 1)] if p in cut]
+            if not inside:
+                out.append(r)
+                continue
+            at = a
+            for p in inside + [a + z]:
+                if p > at:
+                    base = r['type'].partition('[')[0]
+                    out.append(dict(r, address={'segment': seg, 'address': '0x%x' % at}, size='0x%x' % (p - at),
+                                    type='%s[%d]' % (base, p - at), name='data_%08x' % at))
+                at = max(at, p + 4)
+        out += [{'address': {'segment': seg, 'address': '0x%x' % p}, 'size': '0x4', 'type': 'void *', 'name': 'data_%08x' % p,
+                 'name_kind': 'placeholder'} for p in sorted(cut)]
+    doc['data'] = sorted(out, key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
+
+
 def retarget(doc, rows):
     """Point each pointer row's target_row at the data row that now holds its target."""
     starts = defaultdict(list)
@@ -400,6 +430,7 @@ def complete(an, doc, stats, tables, alone=False, header=None):
     access.apply(doc, ready, refs, words, follow=True)
     if alone:
         formats.apply(doc, ready, refs)
+        carve(doc, rows)
     retarget(doc, rows)
     access.pad(doc, ready, refs, {(r['segment'], int(r[k], 16)) for r in rows for k in ('address', 'target')})
     final = dict(final, **{k: v for k, v in left.items() if k == 'at no data row'})

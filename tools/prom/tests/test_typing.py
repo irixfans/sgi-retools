@@ -45,6 +45,14 @@ class Kseg0(unittest.TestCase):
         self.assertIn(PROM + 0x20, refs.access)
 
 
+class Carve(unittest.TestCase):
+    def test_a_sure_pointer_cuts_a_byte_row_but_not_a_typed_one(self):
+        sure = [{'segment': 'seg', 'sure': True, 'width': 4, 'address': '0x%x' % (PROM + a)} for a in (4, 16)]
+        doc = {'data': [row(PROM, 12, 'unsigned char[12]'), row(PROM + 16, 4, 'unsigned int')]}
+        datarows.carve(doc, sure)
+        self.assertEqual(shapes(doc['data']), [(0, 'unsigned char[4]'), (4, 'void *'), (8, 'unsigned char[4]'), (16, 'unsigned int')])
+
+
 class Strings(unittest.TestCase):
     def test_a_short_string_a_pointer_names_is_char_unless_the_code_loads_it(self):
         i = img([0x41000000])
