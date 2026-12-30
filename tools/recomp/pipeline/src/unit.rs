@@ -217,19 +217,31 @@ fn is_volatile(address: u64, volatile: &[(u64, u64)]) -> bool {
     volatile.iter().any(|&(lo, hi)| lo <= address && address < hi)
 }
 
-/// Ghidra takes a struct without fields for a single byte, and casts, compares and indexes it as one.
-fn without_opaque_structs(types: &str) -> String {
-    let bodies: BTreeSet<&str> = types.lines().filter_map(|l| l.strip_prefix("struct ")?.split_once('{')).map(|(tag, _)| tag.trim()).collect();
-    types
+/// Ghidra prints a struct by its tag or its typedef, so both must name a type. It takes one without fields for a
+/// single byte, and casts, compares and indexes it as that.
+fn nameable_structs(types: &str) -> String {
+    let typedefs: Vec<(&str, &str)> = types
         .lines()
-        .map(|line| {
-            let opaque = line.strip_prefix("typedef struct ").and_then(|l| l.strip_suffix(';')).and_then(|l| l.split_once(' '));
-            match opaque {
-                Some((tag, name)) if !bodies.contains(tag) && !name.contains(['{', '*', ' ']) => format!("typedef unsigned char {name};\n"),
-                _ => format!("{line}\n"),
-            }
-        })
-        .collect()
+        .filter_map(|l| l.strip_prefix("typedef struct ")?.strip_suffix(';')?.split_once(' '))
+        .filter(|(_, name)| !name.contains(['{', '*', ' ']))
+        .collect();
+    let bodies: BTreeSet<&str> = types.lines().filter_map(|l| l.strip_prefix("struct ")?.split_once('{')).map(|(tag, _)| tag.trim()).collect();
+    let opaque: BTreeSet<&str> = types.lines().filter_map(|l| l.strip_prefix("struct ")?.strip_suffix(';')).collect();
+    let mut out = String::new();
+    for line in types.lines() {
+        match typedefs.iter().find(|(tag, name)| *line == format!("typedef struct {tag} {name};")) {
+            Some((tag, name)) if !bodies.contains(tag) => out.push_str(&format!("typedef unsigned char {name};\n")),
+            _ => out.push_str(&format!("{line}\n")),
+        }
+    }
+    let named: BTreeSet<&str> = typedefs.iter().map(|(_, name)| *name).collect();
+    for tag in bodies.iter().filter(|t| !named.contains(*t)) {
+        out.push_str(&format!("typedef struct {tag} {tag};\n"));
+    }
+    for tag in opaque.iter().filter(|t| !bodies.contains(*t) && !named.contains(*t)) {
+        out.push_str(&format!("typedef unsigned char {tag};\n"));
+    }
+    out
 }
 
 /// A typedef for Ghidra's types of 3, 5, 6 or 7 bytes, which C lacks.
@@ -599,7 +611,7 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     let used = identifiers(c);
     let mut out = String::from(PRELUDE);
     if let Some(types) = ctx.types {
-        out.push_str(&without_opaque_structs(types));
+        out.push_str(&nameable_structs(types));
     }
     for id in &used {
         if let Some(define) = odd_width(id).filter(|_| !c.contains(&format!("{id} *"))) {
@@ -944,5 +956,14 @@ mod tests {
     fn a_tlb_read_is_one_instruction() {
         let c = "  EntryHi = TLB_read_indexed_entryHi(Index);\n  TLB_read_indexed_entryHi(Index);\n  EntryLo0 = TLB_read_indexed_entryLo0(Index);\n  PageMask = TLB_read_indexed_entryPageMask(Index);\n  x = TLB_read_indexed_entryLo1(Index);\n";
         assert_eq!(whole_tlb_reads(c), "  TLB_read_indexed_entry(Index);\n  TLB_read_indexed_entry(Index);\n  x = TLB_read_indexed_entryLo1(Index);\n");
+    }
+
+    #[test]
+    fn every_struct_tag_names_a_type() {
+        let types = "struct _C {\n    int a;\n};\ntypedef struct _C C;\nstruct unit {\n    int b;\n};\nstruct _M;\ntypedef struct _M M;\n";
+        let out = nameable_structs(types);
+        for line in ["typedef struct _C C;", "typedef struct _C _C;", "typedef struct unit unit;", "typedef unsigned char M;", "typedef unsigned char _M;"] {
+            assert!(out.lines().any(|l| l == line), "missing {line:?} in\n{out}");
+        }
     }
 }
