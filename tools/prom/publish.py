@@ -142,8 +142,8 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     header_text = None
     if parsed:
         header_text, clashes = typeflow.apply(an, code, stats, held, given[1])
-        for slot in clashes:
-            print('%s: two struct types reach %s' % (name, ' '.join(map(str, slot))), file=sys.stderr)
+        for slot, tags in sorted(clashes.items(), key=repr):
+            print('%s: struct %s all reach %s, left untyped' % (name, ', '.join(tags), ' '.join(map(str, slot))), file=sys.stderr)
         parsed = (parsed[0], protos.Header(header_text))
         validate(code)
     promote_pointed_tails(code, ptrs)

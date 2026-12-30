@@ -159,42 +159,35 @@ def _edges(world, imgs, funcs, arity):
     return equal, sites, returns
 
 
-def _solve(anchors, fixed, equal, sites, returns):
-    """(types, conflicts) closed over one pass's edges."""
-    banned = set()
-    while True:
-        types, clash = dict(anchors), None
-        changed = True
+def _solve(anchors, fixed, equal, sites, returns, reach):
+    """Grow reach, {slot: the types that arrive at it}, along one pass's edges until nothing more does."""
+    for slot, tag in anchors.items():
+        reach[slot].add(tag)
+    links = {pair for a, b in equal for pair in ((a, b), (b, a))}
+    slots = {s for e in equal for s in e} | {s for c in (sites, returns) for f in c.values() for s in f if s}
+    results = [(('r', s[1], s[4]), s) for s in sorted(slots, key=repr) if s[0] == 'c']
+    grew = True
 
-        def give(slot, tag):
-            nonlocal changed, clash
-            if slot in fixed or slot in banned:
-                return
-            if slot not in types:
-                types[slot], changed = tag, True
-            elif types[slot] != tag and slot not in anchors:
-                clash = slot
-        while changed and not clash:
-            changed = False
-            for a, b in sorted(equal):
-                for x, y in ((a, b), (b, a)):
-                    if x in types:
-                        give(y, types[x])
-            for consensus in (sites, returns):
-                for slot, from_ in sorted(consensus.items()):
-                    got = {types.get(s) for s in from_}
-                    if len(got) == 1 and None not in got and slot not in types:
-                        give(slot, got.pop())
-            for slot, from_ in sorted(sites.items()):
-                if slot in types:
-                    for s in sorted(x for x in from_ if x):
-                        give(s, types[slot])
-            for s in sorted({s for e in equal for s in e} | {s for f in sites.values() for s in f if s}):
-                if s[0] == 'c' and ('r', s[1], s[4]) in types:
-                    give(s, types[('r', s[1], s[4])])
-        if not clash:
-            return types, banned
-        banned.add(clash)
+    def flow(a, b):
+        nonlocal grew
+        if b not in fixed and not reach.get(a, set()) <= reach.get(b, set()):
+            reach[b] |= reach[a]
+            grew = True
+    while grew:
+        grew = False
+        for a, b in sorted(links, key=repr) + results:
+            flow(a, b)
+        if grew:
+            continue
+        # A parameter or result is one pointer with its sources once it has a type, or they all agree on one.
+        for consensus in (sites, returns):
+            for slot, from_ in sorted(consensus.items()):
+                got = [reach.get(s) for s in from_]
+                if slot not in fixed and (reach.get(slot) or got and all(got) and len(set().union(*got)) == 1):
+                    for s in from_:
+                        if s and (slot, s) not in links:
+                            links |= {(slot, s), (s, slot)}
+                            grew = True
 
 
 def images(an):
@@ -204,7 +197,8 @@ def images(an):
 
 
 def propagate(imgs, functions, data, header):
-    """(types, conflicting slots) for the prototypes of functions and the data list."""
+    """(types, conflicts) for the prototypes of functions and the data list. conflicts is {slot: the types that reach
+    it}, and such a slot gets no type."""
     rows = defaultdict(list)
     for r in data:
         rows[r['address']['segment']].append((int(r['address']['address'], 16), int(r['size'], 16), r))
@@ -219,13 +213,17 @@ def propagate(imgs, functions, data, header):
     arity = {k: min(len(p.params), 4) for k, p in protos_.items() if not p.variadic}
     imgs = {s: img for s, img in imgs.items() if s in funcs}
     world = _World(header, rows)
-    world.types, banned = dict(anchors), set()
+    world.types, reach, seen = dict(anchors), defaultdict(set), None
     for _ in range(ROUNDS):
-        types, banned = _solve(anchors, fixed, *_edges(world, imgs, funcs, arity))
-        if types == world.types:
+        _solve(anchors, fixed, *_edges(world, imgs, funcs, arity), reach)
+        world.types = {slot: min(tags) for slot, tags in reach.items() if len(tags) == 1}
+        world.types.update(anchors)
+        got = {slot: len(tags) for slot, tags in reach.items() if tags}
+        if got == seen:
             break
-        world.types = types
-    return world.types, banned
+        seen = got
+    conflicts = {slot: sorted(tags) for slot, tags in reach.items() if len(tags) > 1}
+    return {slot: tag for slot, tag in world.types.items() if slot not in conflicts}, conflicts
 
 
 def _retype(text, header, types, key):
@@ -244,7 +242,7 @@ def _retype(text, header, types, key):
 
 
 def apply(an, code, stats, held, header_text):
-    """Narrow the code document's prototypes and data in place; returns (header text, conflicting slots). A held-out
+    """Narrow the code document's prototypes and data in place; returns (header text, conflicts). A held-out
     routine that gets a type is given the prototype its instructions say, never the withheld one."""
     header = protos.Header(header_text)
     evidence = {(s['segment'], a): (e, s['abi']) for s in stats for a, e in s['evidence'].items()}
@@ -257,7 +255,7 @@ def apply(an, code, stats, held, header_text):
             if text:
                 bare[key] = f
                 f.update(prototype=text, prototype_basis='binary')
-    types, banned = propagate(images(an), code['functions'], code['data'], header)
+    types, conflicts = propagate(images(an), code['functions'], code['data'], header)
     for f in code['functions']:
         if 'prototype' not in f:
             continue
@@ -278,4 +276,4 @@ def apply(an, code, stats, held, header_text):
             if tag and stars == 1 and spec == ['void']:
                 header_text = re.sub(r'(struct\s+%s\s*\{[^{}]*?)\bvoid\s*\*\s*(%s)\b' % (name, member),
                                      r'\1struct %s *\2' % tag, header_text, count=1)
-    return header_text, sorted(banned, key=repr)
+    return header_text, conflicts

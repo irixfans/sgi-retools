@@ -10,9 +10,9 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom.symbols import binary, protos, typeflow  # noqa: E402
-from test_bounds import A0, A1, BASE, JR_RA, NOP, T0, assemble, lui, lw, pop, push, sw  # noqa: E402
+from test_bounds import A0, A1, BASE, JR_RA, NOP, T0, T1, assemble, lui, lw, pop, push, sw  # noqa: E402
 
-V0 = 2
+V0, A2 = 2, 6
 
 
 def addu(rd, rs, rt):
@@ -42,7 +42,7 @@ class Propagation(unittest.TestCase):
             [('label', 'main'), *push(), lui(T0, 0x8011), lw(A0, 0, T0), lw(A1, 4, A0), ('jal', 'f'), NOP, *pop(),
              ('label', 'f'), sw(A1, 8, A0), *pop(0)],
             {'main': 'void main(void)', 'f': 'void f(void *a0, void *a1)'}, [(0x80110000, 'struct unit *')])
-        self.assertEqual((types[p('f', 0)], types[p('f', 1)], types[('f', 'unit', 8)], list(clashes)), ('unit', 'sg', 'sg', []))
+        self.assertEqual((types[p('f', 0)], types[p('f', 1)], types[('f', 'unit', 8)], clashes), ('unit', 'sg', 'sg', {}))
 
     def test_a_declared_result_reaches_the_parameter_it_is_passed_to(self):
         types, _, p = program(
@@ -50,6 +50,23 @@ class Propagation(unittest.TestCase):
              ('label', 'g'), JR_RA, NOP, ('label', 'f'), JR_RA, NOP],
             {'main': 'void main(void)', 'g': 'struct unit *g(void)', 'f': 'void f(void *a0)'})
         self.assertEqual(types[p('f', 0)], 'unit')
+
+    def test_two_types_joined_through_untyped_members_leave_every_slot_between_them_untyped(self):
+        types, clashes, _ = program(   # x -> pair.m -> pair.n <- y
+            [('label', 'main'), *push(), lui(T0, 0x8011), lw(A0, 0, T0), lw(A1, 4, T0), lw(A2, 8, T0),
+             sw(A0, 0, A2), lw(T1, 0, A2), sw(T1, 4, A2), sw(A1, 4, A2), *pop()],
+            {'main': 'void main(void)'}, [(0x80110000, 'struct sg *'), (0x80110004, 'struct unit *'), (0x80110008, 'struct pair *')],
+            HEADER + 'struct pair { void *m; void *n; };\n')
+        both = ['sg', 'unit']
+        self.assertEqual((clashes[('f', 'pair', 0)], clashes[('f', 'pair', 4)]), (both, both))
+        self.assertNotIn(('f', 'pair', 0), types)
+        self.assertNotIn(('f', 'pair', 4), types)
+
+    def test_two_declared_slots_that_hold_one_pointer_are_reported(self):
+        _, clashes, _ = program(
+            [('label', 'main'), *push(), lui(T0, 0x8011), lw(A0, 0, T0), sw(A0, 4, T0), *pop()],
+            {'main': 'void main(void)'}, [(0x80110000, 'struct sg *'), (0x80110004, 'struct unit *')])
+        self.assertEqual(sorted(clashes.values()), [['sg', 'unit'], ['sg', 'unit']])
 
 
 if __name__ == '__main__':
