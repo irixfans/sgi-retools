@@ -457,7 +457,10 @@ def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
     words = {(r['segment'], int(r['address'], 16)) for r in rows}
     access.apply(doc, ready, refs, words, follow=True)
     if alone:
-        formats.apply(doc, ready, refs)
+        fields = formats.apply(doc, ready, refs)
+        for r in rows:
+            if not r['sure'] and (r['segment'], int(r['address'], 16)) in fields:
+                r.update(sure=True, why='a pointer field of a table printf decodes')
         carve(doc, rows)
     retarget(doc, rows)
     access.pad(doc, ready, refs, {(r['segment'], int(r[k], 16)) for r in rows for k in ('address', 'target')})

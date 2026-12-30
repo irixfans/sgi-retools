@@ -61,18 +61,71 @@ def _timings(data, base):
     return out
 
 
+def register_tables(data, base):
+    """[(offset, element type, count)] of the tables printf's %R decodes: records {mask, shift, name, format, values},
+    ended by a zero record, and the {value, name} lists their values fields point at. base is the image's address."""
+    def word(at):
+        return struct.unpack_from('>I', data, at)[0]
+
+    def inside(p):
+        at = (p & 0x1fffffff) - (base & 0x1fffffff)
+        return at if p >> 30 == 2 and 0 <= at < len(data) else None
+
+    def text(p, need=b''):
+        at = inside(p)
+        end = -1 if at is None else data.find(0, at, at + 80)
+        got = data[at:end] if end > 0 else b''
+        return bool(got) and need in got and all(32 <= c < 127 or c in (9, 10) for c in got)
+
+    def values(at):
+        found = []
+        while at + 8 <= len(data) and text(word(at + 4)):
+            found += [(at, 'unsigned int', 1), (at + 4, 'void *', 1)]
+            at += 8
+        return found + [(at, 'unsigned int', 2)] if found and data[at:at + 8] == bytes(8) else None
+
+    out, at = [], 0
+    while at + 40 <= len(data):
+        found, k = [], at
+        while k + 20 <= len(data):
+            mask, shift, name, fmt, more = struct.unpack_from('>IiIII', data, k)
+            if not (mask and -32 < shift < 32 and (name or fmt or more) and (not name or text(name)) and (not fmt or text(fmt, b'%'))):
+                break
+            listed = [] if not more else None if inside(more) is None or more % 4 else values(inside(more))
+            if listed is None:
+                break
+            found += [(k, 'unsigned int', 2), (k + 8, 'void *', 3)] + listed
+            k += 20
+        if found and data[k:k + 20] == bytes(20):
+            out += found + [(k, 'unsigned int', 5)]
+            at = k + 20
+        else:
+            at += 4
+    return out
+
+
 def apply(doc, ready, refs):
     """Lay the decoded objects over the data list. A row the code's accesses or a pointer pass typed stays; a byte or
-    string placeholder the format covers gives way."""
+    string placeholder the format covers gives way. Returns {(segment, address)} of the register tables' pointer fields."""
+    fields = set()
     for unit, img in ready:
         if img is None or img.base >> 32:
             continue
         seg = unit.segment
         mine = [r for r in doc['data'] if r['address']['segment'] == seg]
         rest = [r for r in doc['data'] if r['address']['segment'] != seg]
-        found = [(img.base + off, t, n) for off, t, n in spans(img.data) if off + SIZES[t] * n <= img.size]
+        tables = register_tables(img.data, img.base)
+        fields |= {(seg, img.base + off + 4 * k) for off, t, n in tables if t == 'void *' for k in range(n)}
+        decoded = spans(img.data) + tables
+        found = [(img.base + off, t, n) for off, t, n in decoded if off + SIZES[t] * n <= img.size]
         if not found:
             continue
+        words = {a + k for a, t, n in found if SIZES[t] == 4 for k in range(0, 4 * n, 4)}
+        for r in mine:        # a table named from the text holds words the readers prove: keep its name, give it a type
+            a, z = int(r['address']['address'], 16), int(r['size'], 16)
+            if r['name_kind'] == 'working-label' and r['type'].startswith('unsigned char[') and not (a % 4 or z % 4) \
+                    and all(x in words for x in range(a, a + z, 4)):
+                r['type'] = 'unsigned int' if z == 4 else 'unsigned int[%d]' % (z // 4)
 
         def solid(r):
             return r['name_kind'] != 'placeholder' or r.get('accessed') or not r['type'].startswith(KEPT_TYPES)
@@ -121,3 +174,4 @@ def apply(doc, ready, refs):
                 k = e
         out += [row(a, z, typ, not typ.startswith('void')) for a, z, typ in new]
         doc['data'] = sorted(rest + out, key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
+    return fields

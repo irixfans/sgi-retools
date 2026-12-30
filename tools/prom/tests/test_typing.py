@@ -91,6 +91,17 @@ class Stated(unittest.TestCase):
             corrections.load(text.replace('0x8', '0x6'))
 
 
+class RegisterTables(unittest.TestCase):
+    def test_a_table_printf_decodes_gives_its_records_and_value_lists(self):
+        name = PROM + 60
+        words = ([0xf0, 4, name, 0, PROM + 40] + [0] * 5 +        # one record and the zero record
+                 [1, name, 0, 0, 0] +                             # its value list
+                 [0x6f6e0000])                                    # "on"
+        got = formats.register_tables(struct.pack('>%dI' % len(words), *words), PROM)
+        self.assertEqual(got, [(0, 'unsigned int', 2), (8, 'void *', 3), (40, 'unsigned int', 1), (44, 'void *', 1),
+                               (48, 'unsigned int', 2), (20, 'unsigned int', 5)])
+
+
 class Carve(unittest.TestCase):
     def test_a_sure_pointer_cuts_a_byte_row_but_not_a_typed_one(self):
         sure = [{'segment': 'seg', 'sure': True, 'width': 4, 'address': '0x%x' % (PROM + a)} for a in (4, 16)]
