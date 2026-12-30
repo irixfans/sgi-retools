@@ -1,6 +1,7 @@
 """Pointer-to-struct types carried from the few places the facts declare one. A parameter, result, call result,
 global or struct member that holds the same pointer gets the same type, and void * or unknown-word slots are narrowed
-to it. A parameter takes a type from its callers only when every call passes that type."""
+to it. A parameter takes a type from its callers only when every direct call (jal or tail j) passes that type; calls
+through a register are not followed."""
 import re
 from collections import defaultdict
 
