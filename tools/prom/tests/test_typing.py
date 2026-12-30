@@ -12,7 +12,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
-from prom.symbols import access, binary, datarows, formats, pointers, regions  # noqa: E402
+from prom.symbols import access, binary, datarows, formats, pointers, pointsto, regions  # noqa: E402
 from test_bounds import lw, T0  # noqa: E402
 
 PROM, KSEG0 = 0xbfc00000, 0x9fc00000
@@ -61,6 +61,11 @@ class Carve(unittest.TestCase):
 
 
 class Strings(unittest.TestCase):
+    def test_slots_of_latin_1_strings_are_char_and_a_word_with_a_hole_is_not(self):
+        i = img([0xe7000000, 0x1b5b4400])
+        self.assertEqual(datarows.infer(i, PROM, 8, set(), set()), 'char[8]')
+        self.assertFalse(access._slots(PROM, bytes.fromhex('41004200')))
+
     def test_a_short_string_a_pointer_names_is_char_unless_the_code_loads_it(self):
         i = img([0x41000000])
         self.assertEqual(datarows.infer(i, PROM, 4, set(), set()), 'char[4]')

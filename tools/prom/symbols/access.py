@@ -360,6 +360,15 @@ def _texts(data):
     return data[-1:] == b'\0' and all(c == 0 or 32 <= c < 127 or c in (9, 10, 13, 27) for c in data)
 
 
+def _slots(addr, data):
+    """Whether data, from its first word boundary, is 4-byte slots that are each zero or a NUL-padded string of any
+    Latin-1 characters, the first a string. Bytes before the boundary must be zero."""
+    head = -addr % 4
+    words = [data[i:i + 4] for i in range(head, len(data), 4)]
+    short = lambda w: not w[-1] and all(c < 128 or c >= 0xa0 for c in w) and b'\0' not in w.rstrip(b'\0')
+    return bool(words) and not any(data[:head]) and not (len(data) - head) % 4 and any(words[0]) and all(map(short, words))
+
+
 def pad(doc, ready, refs, pointed=()):
     """Mark the bytes that need no swap: all zeros, the tail a string leaves before a word boundary, and the strings too
     short to have a row that follow another string.
@@ -391,7 +400,7 @@ def pad(doc, ready, refs, pointed=()):
                     row.update(type='char[%d]' % (y - x), padding=True)
                     row.pop('accessed', None)
                     text = text and zero        # zeros do not end a run of strings
-                elif text and y <= img.base + img.size and _texts(img.data[x - img.base:y - img.base]):
+                elif text and y <= img.base + img.size and (_texts(img.data[x - img.base:y - img.base]) or _slots(x, img.data[x - img.base:y - img.base])):
                     if row is None:
                         row = {'address': {'segment': seg, 'address': '0x%x' % x}, 'size': '0x%x' % (y - x), 'name': 'str_%08x' % x,
                                'name_kind': 'placeholder'}

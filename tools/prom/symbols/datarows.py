@@ -31,12 +31,6 @@ def _text(b):
     return best >= MIN_TEXT
 
 
-def _short_text(b):
-    """True for a non-empty string that NULs pad to the end."""
-    text = b.rstrip(b'\0')
-    return 0 < len(text) < len(b) and all(c in PRINTABLE or 0 < c < 32 or c == 127 for c in text)
-
-
 def infer(img, addr, size, widths, ptrs):
     """The type of the bytes at [addr, addr + size) of the unit: char for text; a pointer, short, int or doubleword array
     when the address and size are aligned and the code accesses it at that width or the words are pointers; else bytes."""
@@ -49,7 +43,7 @@ def infer(img, addr, size, widths, ptrs):
         return bytes_
     if _text(b):
         return 'char[%d]' % size
-    if not widths and size <= step and _short_text(b):      # a word a pointer names and no code reads as a number
+    if not widths and access._slots(addr, b):      # words no code reads as numbers, each a short string
         return 'char[%d]' % size
     if size == step and not addr % step and not (widths and max(widths) < 4):      # one aligned word
         return 'unsigned long long' if wide else 'unsigned int'
