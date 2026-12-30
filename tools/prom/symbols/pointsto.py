@@ -1,7 +1,7 @@
 """What the pointers lead to. Registers and memory cells hold sets of places: image data, a routine's frame or a
 call's result. Pointers follow stores, loads, arguments, results, block copies and indirect calls, whatever the
 context, so an access through one says how each of its targets is read."""
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from math import gcd
 
@@ -180,6 +180,7 @@ class _World:
         self.cells, self.args, self.returns = defaultdict(set), defaultdict(set), defaultdict(set)
         self.stored = defaultdict(set)      # region: offsets a pointer was put at
         self.seen, self.copies, self.targets = set(), set(), set()
+        self.words = [img.base + 4 * k for k, w in enumerate(img.words) if self.pointer(img.canon(w))]
 
     def pointer(self, v):
         return self.img.base <= v < self.img.base + self.img.size + ZEROED
@@ -201,8 +202,10 @@ class _World:
             k = bisect_right(self.edges, off)
             end = self.edges[k] if region is None and k < len(self.edges) else off + 0x1000
             offs = [o for o in self.stored.get(region, ()) if off <= o < end and not (o - off) % stride]
-            if region is None:
-                offs = set(offs) | set(range(off, min(end, self.img.base + self.img.size), max(stride, 4)))
+            if region is None:        # of the image's words, only a pointer can add anything
+                step = max(stride, 4)
+                held = self.words[bisect_left(self.words, off):bisect_left(self.words, end)]
+                offs = set(offs) | {o for o in held if not (o - off) % step}
         got = set()
         for o in offs:
             got |= self.cells.get((region, o), set())
