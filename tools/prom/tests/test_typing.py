@@ -87,6 +87,13 @@ class Columns(unittest.TestCase):
         self.assertEqual([got[o][2] for o in (0, 12, 24)], [12] * 3)
 
 
+class Records(unittest.TestCase):
+    def test_every_pointer_field_of_a_record_with_gaps_has_its_column(self):
+        order = [0, 4, 20, 24, 40, 44]
+        got = pointers._tables(order, {o: (0, 'data') for o in order}, 4)
+        self.assertEqual([got[o][2] for o in (4, 24, 44)], [20] * 3)
+
+
 class Walks(unittest.TestCase):
     def test_pointer_words_do_not_end_a_walk_when_following(self):
         i = img([0] * 8)

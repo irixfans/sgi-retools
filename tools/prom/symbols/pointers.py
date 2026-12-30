@@ -172,12 +172,18 @@ def _tables(order, cands, width):
         last[cands[off][1]] = off
 
     def follows(a, d):
-        """True when a + d is the next entry of a's column: the next candidate of its kind, or one past the other
-        pointer fields that abut a in its record."""
-        b = nxt[a]
-        while b is not None and b < a + d and b - a < d and all(cands.get(o, (0, None))[1] == cands[a][1] for o in range(a, b, width)):
-            b = nxt[b]
-        return b == a + d
+        """True when a + d is the next entry of a's column: any candidates of its kind between them abut a or a + d,
+        as the other pointer fields of the two records do."""
+        kind = cands[a][1]
+        same = lambda o: cands.get(o, (0, None))[1] == kind
+        if not same(a + d):
+            return False
+        low, high = a + width, a + d - width
+        while low <= high and same(low):
+            low += width
+        while high >= low and same(high):
+            high -= width
+        return not any(same(o) for o in range(low, high + 1, width))
     for d in range(width, MAX_STRIDE + 1, width):      # the smallest stride claims an entry first
         for off in order:
             if off in out:
