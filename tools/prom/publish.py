@@ -141,7 +141,7 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     ptrs, _ = datarows.complete(an, code, stats, prom['tables'], alone, parsed[1] if parsed else None) if parsed or alone else pointers.find(an, code)
     header_text = None
     if parsed:
-        header_text, clashes = typeflow.apply(an, code, stats, held, given[1])
+        header_text, clashes = typeflow.apply(typeflow.images(an), code, stats, held, given[1])
         for slot, tags in sorted(clashes.items(), key=repr):
             print('%s: struct %s all reach %s, left untyped' % (name, ', '.join(tags), ' '.join(map(str, slot))), file=sys.stderr)
         parsed = (parsed[0], protos.Header(header_text))

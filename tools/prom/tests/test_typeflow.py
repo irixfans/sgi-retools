@@ -86,6 +86,42 @@ class Propagation(unittest.TestCase):
             HEADER + 'struct table { unsigned int n; struct unit *units[4]; };\n')
         self.assertEqual(types[p('f', 0)], 'unit')
 
+    def test_callers_that_disagree_give_a_parameter_nothing_and_no_conflict(self):
+        types, clashes, p = program(
+            [('label', 'main'), *push(), lui(T0, 0x8011), ('jal', 'f'), lw(A0, 0, T0), lui(T0, 0x8011), ('jal', 'f'), lw(A0, 4, T0), *pop(),
+             ('label', 'f'), JR_RA, NOP],
+            {'main': 'void main(void)', 'f': 'void f(void *a0)'}, [(0x80110000, 'struct sg *'), (0x80110004, 'struct unit *')])
+        self.assertNotIn(p('f', 0), types)
+        self.assertEqual(clashes, {})
+
+    def test_code_nothing_reaches_does_not_wipe_the_stack_of_the_code_after_it(self):
+        types, _, p = program(
+            [('label', 'main'), *push(), lui(T0, 0x8011), lw(A0, 0, T0), sw(A0, 16), ('b', 'go'), NOP,
+             addiu(T1, 0, 1), ('label', 'go'), ('jal', 'f'), lw(A0, 16), *pop(), ('label', 'f'), JR_RA, NOP],
+            {'main': 'void main(void)', 'f': 'void f(void *a0)'}, [(0x80110000, 'struct unit *')])
+        self.assertEqual(types[p('f', 0)], 'unit')
+
+
+class Apply(unittest.TestCase):
+    def test_a_held_out_routine_gets_its_derived_prototype_typed_and_the_header_member_is_narrowed(self):
+        data, at = assemble([('label', 'main'), *push(), lui(T0, 0x8011), lw(A0, 0, T0), lw(A1, 4, A0),
+                             ('jal', 'f'), NOP, ('jal', 'g'), NOP, *pop(),
+                             ('label', 'f'), JR_RA, sw(A1, 8, A0), ('label', 'g'), JR_RA, NOP])
+        ends = {'main': at['f'], 'f': at['g'], 'g': len(data)}
+        evidence = {'other_regs': [], 'returns': 'void', 'unresolved': False, 'stack_args': 0, 'args_used': 0, 'varargs': False}
+        code = {'functions': [{'address': {'segment': 'seg', 'address': '0x%x' % (BASE + at[n])}, 'size': '0x%x' % (ends[n] - at[n]),
+                               'name': n, **({'prototype': 'void main(void)'} if n == 'main' else {})} for n in ends],
+                'data': [{'address': {'segment': 'seg', 'address': '0x80110000'}, 'size': '0x4', 'type': 'struct unit *'}]}
+        stats = [{'segment': 'seg', 'abi': 'o32', 'evidence': {BASE + at['f']: dict(evidence, args_used=2), BASE + at['g']: evidence}}]
+        held = [{'address': '0x%x' % (BASE + at[n]), 'prototype': 'void %s(int secret)' % n} for n in 'fg']
+        img = binary.Image(binary.Unit('seg', BASE, data, None))
+        header, clashes = typeflow.apply({'seg': img}, code, stats, held, HEADER)
+        _, f, g = code['functions']
+        self.assertEqual((f['prototype'], f['prototype_basis']), ('void f(struct unit *a0, struct sg *a1)', 'binary'))
+        self.assertNotIn('prototype', g)        # nothing typed it, so it stays withheld
+        self.assertIn('struct sg *copy;', header)
+        self.assertEqual(clashes, {})
+
 
 if __name__ == '__main__':
     unittest.main()

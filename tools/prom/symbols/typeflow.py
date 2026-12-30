@@ -264,7 +264,7 @@ def _retype(text, header, types, key):
     return '%s(%s)' % (head, ', '.join(params))
 
 
-def apply(an, code, stats, held, header_text):
+def apply(imgs, code, stats, held, header_text):
     """Narrow the code document's prototypes and data in place; returns (header text, conflicts). A held-out
     routine that gets a type is given the prototype its instructions say, never the withheld one."""
     header = protos.Header(header_text)
@@ -278,7 +278,7 @@ def apply(an, code, stats, held, header_text):
             if text:
                 bare[key] = f
                 f.update(prototype=text, prototype_basis='binary')
-    types, conflicts = propagate(images(an), code['functions'], code['data'], header)
+    types, conflicts = propagate(imgs, code['functions'], code['data'], header)
     for f in code['functions']:
         if 'prototype' not in f:
             continue
