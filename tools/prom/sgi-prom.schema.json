@@ -165,10 +165,10 @@
         "vectors": {"type": "array", "items": {"$ref": "#/$defs/vector_slot"}, "description": "The slots of the vector table at the head of a unit, which is no routine; absent when there is none."},
         "memory": {"type": "array", "items": {"$ref": "#/$defs/memory_range"}, "description": "The memory the image's instructions use beyond its own bytes; absent when none is shown."},
         "types": {
-          "description": "Types of the image's types header that the image's facts mark; absent when none is. access is from the device's side, or host for one only the CPU touches. A nested struct's fields are listed as outer.inner. A field's offset and width are bytes in the memory image as the CPU addresses it; count above 1 is an array of that width.",
+          "description": "Types of the image's types header that the image's facts mark; absent when none is. access is from the device's side, or host for one only the CPU touches, or flash for one that lives in the flash part and keeps the part's byte order. A nested struct's fields are listed as outer.inner. A field's offset and width are bytes in the memory image as the CPU addresses it; count above 1 is an array of that width.",
           "type": "array",
           "items": {"type": "object", "additionalProperties": false, "required": ["type", "access", "grade", "why", "size", "fields"],
-                    "properties": {"type": {"type": "string"}, "access": {"enum": ["device-read", "device-write", "device-read-write", "host"]},
+                    "properties": {"type": {"type": "string"}, "access": {"enum": ["device-read", "device-write", "device-read-write", "host", "flash"]},
                                    "grade": {"$ref": "#/$defs/grade"}, "why": {"type": "string"}, "size": {"$ref": "#/$defs/hex"},
                                    "fields": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["name", "offset", "width", "count"],
                                               "properties": {"name": {"type": "string"}, "offset": {"$ref": "#/$defs/hex"}, "width": {"enum": [1, 2, 4, 8]}, "count": {"type": "integer"}}}},

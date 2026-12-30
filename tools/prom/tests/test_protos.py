@@ -664,6 +664,11 @@ class Publish(unittest.TestCase):
         self.assertEqual([(x['name'], x['offset'], x['width']) for x in got['fields']],
                          [('tag', '0x0', 1), ('one.a', '0x4', 4), ('one.b', '0x8', 1), ('next', '0xc', 4)])
 
+    def test_a_type_that_lives_in_the_flash_part_is_accepted(self):
+        row, = protos.load_types('[[type]]\ntype = "struct hdr"\naccess = "flash"\ngrade = "inferred"\nwhy = "w"\n')
+        got, = protos.typed([row], protos.Header('struct hdr { unsigned int magic; unsigned char name[4]; };\n'))
+        self.assertEqual((got['access'], [x['width'] for x in got['fields']]), ('flash', [4, 1]))
+
     def test_a_type_row_that_cannot_be_laid_out_or_has_an_unknown_access_is_refused(self):
         rows = [{'type': 'struct gone', 'access': 'device-read', 'grade': 'inferred', 'why': 'w'}]
         with self.assertRaises(protos.FactsError):

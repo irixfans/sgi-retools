@@ -15,7 +15,8 @@ BASE = {'void': 0, 'char': 1, 'short': 1, 'int': 1, 'long': 1, 'float': 1, 'doub
 UNDEFINED = {'undefined4': 'unsigned int', 'undefined8': 'unsigned long long'}
 QUALS = frozenset({'const', 'volatile', 'signed', 'unsigned', 'short', 'long', 'static', 'extern', 'register'}) | set(BASE)
 MAX_STACK_ARGS = 6      # more stack argument slots than this is a fragment reading its parent's frame
-ACCESS = ('device-read', 'device-write', 'device-read-write', 'host')     # host: only the CPU touches it
+# host: only the CPU touches it; flash: it lives in the flash part, in the part's byte order
+ACCESS = ('device-read', 'device-write', 'device-read-write', 'host', 'flash')
 HELD_OUT = 10           # one routine in this many, chosen by a hash of its address
 _TOKEN = re.compile(r'\.\.\.|[A-Za-z_]\w*|\d+|[*(),\[\]]')
 _STRIP = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
