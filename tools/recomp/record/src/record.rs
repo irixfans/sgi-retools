@@ -53,7 +53,9 @@ fn device(wide: bool, address: u64) -> bool {
         return address >> 62 == 0b10 && address >> 59 & 7 == 2 && address >> 57 & 3 != 3;
     }
     let physical = address & 0x1fff_ffff;
-    address >> 30 & 3 == 0b10 && (0x1000_0000..0x1fc0_0000).contains(&physical)
+    // Octane's HEART sits just below the window a 32-bit machine's devices start at
+    let low = if wide { 0x0ff0_0000 } else { 0x1000_0000 };
+    address >> 30 & 3 == 0b10 && (low..0x1fc0_0000).contains(&physical)
 }
 
 pub fn links(word: u32) -> bool {
@@ -246,6 +248,9 @@ mod tests {
         r.enter(0xffff_ffff_bfc0_0000, 0x40, &[0; 8], 0xa800_0000_0120_0000, 0);
         r.access(0xffff_ffff_bfc0_0000, false, IOC3, 4, 1);
         r.access(0xffff_ffff_bfc0_0000, false, IOC3, 4, 1);
-        assert_eq!(r.take(true).remove(0).reads.len(), 2);
+        for _ in 0..2 {
+            r.access(0xffff_ffff_bfc0_0000, false, 0xffff_ffff_aff2_0000, 8, 1);
+        }
+        assert_eq!(r.take(true).remove(0).reads.len(), 4);
     }
 }
