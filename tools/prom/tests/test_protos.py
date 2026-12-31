@@ -730,5 +730,10 @@ class Publish(unittest.TestCase):
                 corrections.apply(img, funcs, [('add', dict({'segment': 'seg'}, **bad))], 'seg')
 
 
+class Longs(unittest.TestCase):
+    def test_a_32_bit_arcs_long_is_reported_and_a_long_one_is_not(self):
+        self.assertEqual(protos.narrow_longs('typedef int LONG;\ntypedef unsigned int ULONG;\ntypedef unsigned int u_int;\n'), ['LONG', 'ULONG'])
+        self.assertEqual(protos.narrow_longs('typedef long LONG;\ntypedef unsigned long ULONG;\n'), [])
+
 if __name__ == '__main__':
     unittest.main()

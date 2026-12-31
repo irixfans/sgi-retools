@@ -119,6 +119,8 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     alone = derived and not parsed      # map as build does: text and tables are not code, data rows are completed
     if not alone and any(k == 'data' for k, _ in fixes):
         raise PublishError('%s: [[data]] corrections are for a map made from the image alone; a parsed map states them in its facts' % name)
+    if given and any(s.load and s.load >> 32 or s.data[:5] == b'\x7fELF\x02' for s in an.segments) and protos.narrow_longs(given[1]):
+        raise PublishError('%s: the types header makes %s 32 bits in a 64-bit image' % (name, ', '.join(protos.narrow_longs(given[1]))))
     types = protos.typed(protos.load_types(given[0]), parsed[1]) if parsed else []
     code, stats = code_document(an, name, idx, '', None, row['board'], fixes, parsed[0] if parsed else ({}, []) if alone else None, alone,
                                 roles=vector_roles(prom['tables']))

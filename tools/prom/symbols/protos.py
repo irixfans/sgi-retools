@@ -417,6 +417,11 @@ def _word(narrow):
     return 'undefined4' if narrow else 'undefined8'
 
 
+def narrow_longs(header):
+    """The ARCS long types the header text declares 32 bits wide: wrong in a 64-bit image, where they hold a pointer."""
+    return re.findall(r'^\s*typedef\s+(?:(?:un)?signed\s+)?int\s+\*?\s*(P?U?LONG)\s*;', header, re.M)
+
+
 def undefined_typedefs(prototypes, header=None):
     """Typedef lines for the undefined words the prototypes use and header does not already define."""
     text = '\n'.join(prototypes)
