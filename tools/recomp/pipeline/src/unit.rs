@@ -751,6 +751,33 @@ pub fn unsigned_halves(c: &str, code: &[u32]) -> String {
     out
 }
 
+/// Ghidra calls the 64 bits of two o32 stack parameters `_a4`, C has only the words `a4` and `a5`.
+pub fn parameter_pairs(c: &str) -> String {
+    let mut out = c.to_owned();
+    let names = identifiers(c);
+    for n in 4..16 {
+        let (whole, high, low) = (format!("_a{n}"), format!("a{n}"), format!("a{}", n + 1));
+        if ![&whole, &high, &low].iter().all(|name| names.contains(name.as_str())) {
+            continue;
+        }
+        let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+        for (at, _) in out.clone().rmatch_indices(&whole) {
+            let after = at + whole.len();
+            if out[..at].ends_with(word) || out[after..].starts_with(word) {
+                continue;
+            }
+            match (out[after..].starts_with(" = "), out[after..].find(';')) {
+                (true, Some(end)) => {
+                    out.insert_str(after + end + 1, &format!(" {high} = (uint)(pair >> 0x20); {low} = (uint)pair; }}"));
+                    out.replace_range(at..after, "{ ulonglong pair");
+                }
+                _ => out.replace_range(at..after, &format!("CONCAT44({high},{low})")),
+            }
+        }
+    }
+    out
+}
+
 /// How many bytes of `name` the pieces taken of it reach, as in `name._3_1_`.
 fn pieces_end(c: &str, name: &str) -> u64 {
     let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
@@ -1194,6 +1221,14 @@ mod tests {
         for extending in [0x8646_0000, 0x0006_3403, 0x0006_343f] {
             assert_eq!(unsigned_halves(c, &[extending]), c);
         }
+    }
+
+    #[test]
+    fn two_stack_parameters_used_as_one_are_two_words() {
+        let c = "void f(uint a4,uint a5)\n{\n  _a4 = g(a4,\n          a5);\n  x = _a4;\n  y = b_a4;\n}\n";
+        let want = "void f(uint a4,uint a5)\n{\n  { ulonglong pair = g(a4,\n          a5); a4 = (uint)(pair >> 0x20); a5 = (uint)pair; }\n  x = CONCAT44(a4,a5);\n  y = b_a4;\n}\n";
+        assert_eq!(parameter_pairs(c), want);
+        assert_eq!(parameter_pairs("x = _a4;"), "x = _a4;");
     }
 
     #[test]

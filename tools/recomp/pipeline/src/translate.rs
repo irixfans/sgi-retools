@@ -334,7 +334,8 @@ fn sources<'a>(functions: &'a [Function], words: &HashMap<&String, Vec<u32>>) ->
         .filter_map(|f| {
             let words = words.get(&f.address).map_or(&[][..], |w| w);
             let c = unit::negative_chars(&unit::signed_tests(f.c.as_deref()?));
-            Some((&f.address, unit::unsigned_halves(&unit::unsigned_chars(&c, words), words)))
+            let c = unit::unsigned_halves(&unit::unsigned_chars(&c, words), words);
+            Some((&f.address, unit::parameter_pairs(&c)))
         })
         .collect()
 }
