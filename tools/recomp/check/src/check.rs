@@ -247,6 +247,10 @@ fn case(unit: &Unit, abi: Abi, n: u64) -> Case {
             args.extend([word(plausible(r)), word(plausible(r >> 7))]);
         } else if pointer {
             args.push(word(0x8010_0000 + 0x1_0000 * i as u32));
+        } else if unit.signed[i] && mask < u32::MAX.into() {
+            // the ABI has the caller extend it
+            let sign = 32 - mask.count_ones();
+            args.push(word(((plausible(r) << sign) as i32 >> sign) as u32));
         } else {
             args.push(word(plausible(r) & mask as u32));
         }
@@ -485,6 +489,14 @@ mod tests {
         let checked = |flip, tag| verdict_of(None, &code, &[], &unit(flip), tag, &Extra::default());
         assert_eq!(checked(0, "same-store"), Verdict::Pass);
         assert!(matches!(checked(1, "new-store"), Verdict::Differs(c, _) if c == "memory writes"));
+    }
+
+    #[test]
+    fn a_narrow_signed_argument_arrives_sign_extended() {
+        // sll a0,a0,16; sra a0,a0,16; jr ra; slti v0,a0,10
+        let code = [0x0004_2400, 0x0004_2403, 0x03e0_0008, 0x2882_000a];
+        let unit = "#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i16) -> i32 { (x < 10) as i32 }\n";
+        assert_eq!(verdict_of(None, &code, &[], unit, "narrow", &Extra::default()), Verdict::Pass);
     }
 
     #[test]

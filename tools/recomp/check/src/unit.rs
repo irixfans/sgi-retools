@@ -12,6 +12,8 @@ pub struct Unit {
     pub signature: Signature,
     /// Which parameters are pointers.
     pub pointers: Vec<bool>,
+    /// Which parameters are signed integers narrower than a word.
+    pub signed: Vec<bool>,
     pub externs: HashMap<String, Signature>,
     /// The routine's parameter and result types as Rust compares them, and those it declares callees with.
     /// Variadic declarations are left out: they link by symbol.
@@ -147,10 +149,16 @@ pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
         })
         .context("unit defines no routine")?;
     let pointers = routine.sig.inputs.iter().map(|a| matches!(a, syn::FnArg::Typed(t) if matches!(*t.ty, syn::Type::Ptr(_)))).collect();
+    let signed = routine.sig.inputs.iter().filter_map(|a| match a {
+        syn::FnArg::Typed(t) => Some(matches!(spelled(&t.ty, &aliases).as_str(), "i8" | "i16")),
+        syn::FnArg::Receiver(_) => None,
+    });
+    let signed = signed.collect();
     Ok(Unit {
         name: routine.sig.ident.to_string(),
         signature: signature(&routine.sig, &aliases, abi),
         pointers,
+        signed,
         externs,
         defined: types(&routine.sig, &aliases),
         declared,
