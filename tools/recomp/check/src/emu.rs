@@ -584,11 +584,19 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             if side.little.is_some_and(|own| n >= own) {
                 s.native.extend(start..start + bytes.len() as u64);
             }
-            for page in (start & !(PAGE - 1)..start + bytes.len() as u64).step_by(PAGE as usize) {
-                if !s.pages.contains(&page) {
-                    uc.mem_map(page, PAGE, Prot::ALL).map_err(e)?;
-                    s.pages.push(page);
+            // one region per run of pages: each new region costs more the more there are
+            let end = start + bytes.len() as u64;
+            let mut page = start & !(PAGE - 1);
+            while page < end {
+                let mut next = page;
+                while next < end && !s.pages.contains(&next) {
+                    next += PAGE;
                 }
+                if next > page {
+                    uc.mem_map(page, next - page, Prot::ALL).map_err(e)?;
+                    s.pages.extend((page..next).step_by(PAGE as usize));
+                }
+                page = next.max(page + PAGE);
             }
             uc.mem_write(start, bytes).map_err(e)?;
             loaded.push(start..start + bytes.len() as u64);
