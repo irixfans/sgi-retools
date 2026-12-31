@@ -351,6 +351,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_read_of_address_zero_the_original_makes_type_checks() {
+        // deny by default, so -A warnings leaves it on
+        assert!(TYPECHECK_FILES.iter().any(|(_, text)| text.contains("-A deref_nullptr")));
+    }
+
+    #[test]
     fn a_new_image_replaces_the_older_content_tags_only() {
         let listed = "00000000000000aa\n00000000000000bb\ncheck\nkeep\n";
         assert_eq!(replaced(listed, "00000000000000bb"), ["00000000000000aa"]);
