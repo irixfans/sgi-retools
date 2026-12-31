@@ -358,6 +358,30 @@ fn called_data(c: &str, data: &BTreeSet<&str>) -> String {
     out
 }
 
+/// Ghidra types some byte pointers `code *` and steps through them, which only a byte pointer can do in Rust.
+fn byte_pointers(c: &str) -> String {
+    let names: Vec<&str> = c.lines().filter_map(|l| l.strip_prefix("  code *")?.strip_suffix(';').filter(|n| !n.contains(['*', ' ']))).collect();
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let stepped = |name: &&str| {
+        c.match_indices(name).any(|(at, _)| {
+            let (before, after) = (&c[..at], &c[at + name.len()..]);
+            let whole = !before.ends_with(word) && !after.starts_with(word);
+            let after = after.trim_start_matches(' ');
+            whole && (after.starts_with(['+', '-', '[']) || before.ends_with("+ "))
+        })
+    };
+    if !names.iter().any(stepped) {
+        return c.to_owned();
+    }
+    // a cast that is called keeps its type
+    let mut out = c.replace("(code *)", "(undefined *)").replace("(*(undefined *)", "(*(code *)");
+    for name in names {
+        out = out.replace(&format!("  code *{name};\n"), &format!("  undefined *{name};\n"));
+        out = out.replace(&format!("(*{name})("), &format!("(*(code *){name})("));
+    }
+    out
+}
+
 /// A stack local as Ghidra declares it: its type, name, whether it is an array, and its offset from the stack
 /// pointer at entry, which its name ends in.
 fn stack_local(line: &str) -> Option<(&str, &str, bool, i64)> {
@@ -678,7 +702,7 @@ pub struct Context<'a> {
 /// The translation unit for the routine `name` whose Ghidra C is `c`.
 pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &[Access]) -> String {
     let mut c = array_words(&whole_arrays(&whole_tlb_reads(&whole_registers(&respell(c, globals)))), globals);
-    c = aliased_cases(&one_frame(&c));
+    c = aliased_cases(&one_frame(&byte_pointers(&c)));
     let code_pointer = |g: &&Global| {
         let ty = c_type(&g.ty, g.size);
         ty.starts_with("undefined *") || ty.starts_with("void *")
@@ -777,6 +801,16 @@ mod tests {
     fn identifiers_skip_comments_and_literals() {
         let ids = identifiers("/* FUN_1 */ f(\"FUN_2 \\\" x\", 'y', 0x10u, a_1); // FUN_3\n");
         assert_eq!(ids.into_iter().collect::<Vec<_>>(), ["a_1", "f"]);
+    }
+
+    #[test]
+    fn a_code_pointer_that_is_stepped_through_is_a_byte_pointer() {
+        let c = "void f(void)\n\n{\n  code *p;\n  code *q;\n  \n  p = (code *)0x10;\n  q = p + 4;\n  (*(code *)p)();\n  (*q)(**(code **)p);\n}\n";
+        let want = "void f(void)\n\n{\n  undefined *p;\n  undefined *q;\n  \n  p = (undefined *)0x10;\n  q = p + 4;\n  (*(code *)p)();\n  (*(code *)q)(**(code **)p);\n}\n";
+        assert_eq!(byte_pointers(c), want);
+        // one that is only called keeps its type
+        let c = "void f(void)\n\n{\n  code *p;\n  int i;\n  \n  p = (code *)0x10;\n  i = i + 1;\n  (*p)(i);\n}\n";
+        assert_eq!(byte_pointers(c), c);
     }
 
     #[test]
