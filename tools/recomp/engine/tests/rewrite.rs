@@ -461,3 +461,18 @@ fn a_read_at_an_odd_offset_is_unaligned() {
     let t = rewrite(&unit, &Rules::parse(RULES).unwrap(), 0x8100_0000).unwrap().text;
     assert_eq!(t.matches("cast::<Unaligned<u16>>()").count(), 1, "{t}");
 }
+
+#[test]
+fn a_variadic_routine_reads_its_further_registers_from_the_list() {
+    let body = "let mut in_a1: ::core::ffi::c_ulonglong = 0; let mut in_a3: *mut uint = ::core::ptr::null_mut(); g(in_a1, in_a3);";
+    let unit = format!("#![feature(c_variadic)]\n{HEAD}extern \"C\" {{ fn g(a: ::core::ffi::c_ulonglong, b: *mut uint); }}\n#[no_mangle]\npub unsafe extern \"C\" fn f(a0: uint, mut args: ...) {{ {body} }}\n");
+    for bits in [32, 64] {
+        let rules = Rules::parse(&RULES.replace("pointer_bits = 32", &format!("pointer_bits = {bits}"))).unwrap();
+        let text = rewrite(&unit, &rules, 0x8100_0000).unwrap().text;
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" .", ".");
+        let list = format!("::core::mem::transmute_copy::<_, *const u{bits}>(&args).add");
+        has(&text, "mut args:...");
+        has(&text, &format!("let in_a1: u64 = *{list}(0usize) as u64;"));
+        has(&text, &format!("let in_a3: *mut u32 = *{list}(2usize) as *mut u32;"));
+    }
+}

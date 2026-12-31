@@ -1,5 +1,5 @@
-//! A variadic o32 routine reaches its list through the address of the first unnamed argument's home slot, which
-//! c2rust writes as an ordinary local. That address is where the `VaList` points.
+//! What a variadic routine reads of its further arguments. Ghidra writes an o32 home slot's address, or a
+//! register nothing assigns (`in_a1`), as an ordinary local; both are where the `VaList` points.
 
 use syn::visit_mut::{self, VisitMut};
 use syn::{Expr, FnArg, Pat, Stmt, parse_quote};
@@ -59,5 +59,31 @@ pub fn home_slots(function: &mut syn::ItemFn, pointer_bits: u32) {
     // a slot still read by name means the routine does more with them than start a list
     if !quote::quote!(#body).to_string().contains("StackX_") {
         *function.block = *body;
+    }
+}
+
+/// A local named for an argument register past the named ones starts as that word of the list, so callers pass
+/// only what they have.
+pub fn registers(function: &mut syn::ItemFn, pointer_bits: u32) {
+    let Some((pat, _)) = function.sig.variadic.as_ref().and_then(|v| v.pat.as_ref()) else { return };
+    let Pat::Ident(list) = &**pat else { return };
+    let list = &list.ident;
+    let named = function.sig.inputs.iter().filter(|a| matches!(a, FnArg::Typed(_))).count();
+    let (names, word): (&[&str], syn::Type) = match pointer_bits {
+        32 => (&["a0", "a1", "a2", "a3"], parse_quote!(u32)),
+        _ => (&["a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3"], parse_quote!(u64)),
+    };
+    for stmt in &mut function.block.stmts {
+        let Stmt::Local(local) = stmt else { continue };
+        let (Pat::Type(typed), Some(init)) = (&local.pat, &mut local.init) else { continue };
+        let Pat::Ident(name) = &*typed.pat else { continue };
+        let name = name.ident.to_string();
+        // o32 names a register after its low half too
+        let register = name.strip_prefix("in_").map(|r| r.strip_suffix("_lo").unwrap_or(r));
+        let slot = register.and_then(|r| names.iter().position(|n| *n == r)).and_then(|n| n.checked_sub(named));
+        if let Some(slot) = slot {
+            let ty = &typed.ty;
+            *init.expr = parse_quote!(*::core::mem::transmute_copy::<_, *const #word>(&#list).add(#slot) as #ty);
+        }
     }
 }

@@ -152,6 +152,8 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     volatile.visit_block_mut(&mut function.block);
     left.extend(volatile.left);
     let packed = volatile.packed;
+    // after the volatile pass: the list is the routine's own stack
+    variadic::registers(&mut function, rules.pointer_bits);
     for attributes in rules.attributes.iter().filter(|a| (a.start..a.end).contains(&address)).take(1) {
         for line in &attributes.lines {
             let line = line.replace("{offset:05x}", &format!("{:05x}", address - attributes.offset_from));
