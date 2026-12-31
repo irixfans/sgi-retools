@@ -470,6 +470,14 @@ mod tests {
     }
 
     #[test]
+    fn a_rewrite_that_takes_more_instructions_still_returns() {
+        // jr ra; li v0,0
+        let code = [0x03e0_0008, 0x2402_0000];
+        let unit = "#[no_mangle]\npub unsafe extern \"C\" fn caller() -> u32 { let mut i = 0u32; while i < 20_000 { i = core::hint::black_box(i + 1); } 0 }\n";
+        assert_eq!(verdict_of(None, &code, &[], unit, "slow", &Extra::default()), Verdict::Pass);
+    }
+
+    #[test]
     fn pointers_to_the_same_text_are_the_same_result() {
         // lui v0,0x8100; addiu v0,v0,24; sw v0,0(a0); jr ra; nop; nop; then "hello"
         let code = [0x3c02_8100, 0x2442_0018, 0xac82_0000, 0x03e0_0008, 0, 0];

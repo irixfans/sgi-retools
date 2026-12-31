@@ -14,6 +14,8 @@ pub const STOP: u32 = 0x8060_0000;
 pub const STACK_TOP: u32 = 0x8070_0000;
 const STACK: Range<u64> = 0x006f_0000..0x0071_0000;
 const INSTRUCTIONS: u64 = 20_000;
+/// A rewrite is built without the FPU, and each float operation is then a long routine.
+const REWRITE_INSTRUCTIONS: u64 = 50 * INSTRUCTIONS;
 /// Physical addresses from here up are the O2's devices; hooks do not see which segment an access used.
 const DEVICES: u64 = 0x1000_0000;
 /// Marks a physical address as an Origin's uncached I/O or HSPEC space, which its attribute bits say.
@@ -679,11 +681,12 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let fp_moves = side.fp_moves;
     let indirect = side.indirect.cloned();
     let recorded = case.recorded.clone();
+    let limit = if side.indirect.is_some() { INSTRUCTIONS } else { REWRITE_INSTRUCTIONS };
     let (callees, signatures) = (side.callees.clone(), side.signatures.clone());
     uc.add_code_hook(1, 0, move |uc, pc, _| {
         let mut s = s.borrow_mut();
         s.steps += 1;
-        if s.steps > INSTRUCTIONS {
+        if s.steps > limit {
             let _ = uc.emu_stop();
             return;
         }
