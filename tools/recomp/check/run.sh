@@ -11,9 +11,9 @@ root=${RECOMP_ROOT:-/scratch/origami/rerecomp}
 engine=${RE_ENGINE:-podman}
 image=localhost/recomp-check:$(cat "$here/Containerfile" "$here/../typecheck/sysroot.sh" | sha256sum | cut -c1-16)
 if ! "$engine" image exists "$image"; then
-    "$engine" build -t "$image" -f "$here/Containerfile" "$here/.."
-    # older recipes go, so that the shared store holds one; a tag in use stays
-    "$engine" images --format '{{.Tag}}' localhost/recomp-check | grep -Ex '[0-9a-f]{16}' | while read -r tag; do
+    "$engine" build --label recomp.tree="$here" -t "$image" -f "$here/Containerfile" "$here/.."
+    # only this tree's older recipes go: the store is shared, and other tags are other sessions'
+    "$engine" images --filter label=recomp.tree="$here" --filter reference=localhost/recomp-check --format '{{.Tag}}' | grep -Ex '[0-9a-f]{16}' | while read -r tag; do
         [ "localhost/recomp-check:$tag" = "$image" ] || "$engine" rmi "localhost/recomp-check:$tag" || :
     done
 fi
