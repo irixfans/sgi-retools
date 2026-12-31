@@ -3,8 +3,14 @@
 // @category recomp
 import java.io.File;
 import java.nio.file.Files;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.script.GhidraScript;
@@ -30,54 +36,62 @@ public class CallArguments extends GhidraScript {
         File calls = new File(getSourceFile().getParentFile().getAbsolutePath(), "calls.tsv");
         DecompInterface decompiler = new DecompInterface();
         decompiler.openProgram(currentProgram);
-        Function function = null;
-        HighFunction high = null;
-        int given = 0;
-        for (String line : Files.readAllLines(calls.toPath())) {
-            String[] field = line.split("\t");
-            Address at = toAddr(Long.parseUnsignedLong(field[0], 16));
-            Function owner = getFunctionContaining(at);
-            if (owner == null) {
-                continue;
-            }
-            if (!owner.equals(function)) {
-                function = owner;
-                high = decompiler.decompileFunction(function, 60, monitor).getHighFunction();
-            }
-            if (high == null) {
-                continue;
-            }
-            PcodeOp call = null;
-            for (var ops = high.getPcodeOps(at); ops.hasNext();) {
-                PcodeOp op = ops.next();
-                if (op.getOpcode() == PcodeOp.CALLIND) {
-                    call = op;
+        List<String[]> waiting = Files.readAllLines(calls.toPath()).stream().map(line -> line.split("\t")).collect(Collectors.toList());
+        // o32 addresses and arguments are both four bytes, n64 eight
+        DataType word = currentProgram.getDefaultPointerSize() == 8 ? Undefined8DataType.dataType : Undefined4DataType.dataType;
+        // the most arguments each call has shown: pinning one call can make Ghidra drop another's
+        Map<String, Integer> counts = new HashMap<>();
+        Set<String> pinned = new HashSet<>();
+        int before;
+        do {
+            before = pinned.size();
+            Function function = null;
+            HighFunction high = null;
+            for (String[] field : waiting) {
+                Address at = toAddr(Long.parseUnsignedLong(field[0], 16));
+                Function owner = getFunctionContaining(at);
+                if (owner == null || pinned.contains(field[0])) {
+                    continue;
                 }
+                if (!owner.equals(function)) {
+                    function = owner;
+                    high = decompiler.decompileFunction(function, 60, monitor).getHighFunction();
+                }
+                if (high == null) {
+                    continue;
+                }
+                PcodeOp call = null;
+                for (var ops = high.getPcodeOps(at); ops.hasNext();) {
+                    PcodeOp op = ops.next();
+                    if (op.getOpcode() == PcodeOp.CALLIND) {
+                        call = op;
+                    }
+                }
+                if (call == null) {
+                    continue;
+                }
+                int count = Math.max(counts.getOrDefault(field[0], Integer.parseInt(field[1])), call.getNumInputs() - 1);
+                counts.put(field[0], count);
+                // under o32 a later pass may still widen an argument, so every signature is pinned there
+                if (word.getLength() == 8 && count == call.getNumInputs() - 1) {
+                    continue;
+                }
+                ParameterDefinition[] parameters = new ParameterDefinition[count];
+                for (int i = 0; i < count; i++) {
+                    DataType type = i + 1 < call.getNumInputs() ? call.getInput(i + 1).getHigh().getDataType() : word;
+                    // an o32 register reads as eight bytes, but passes four
+                    type = type.getLength() > word.getLength() ? word : type;
+                    parameters[i] = new ParameterDefinitionImpl("a" + i, type, null);
+                }
+                FunctionDefinitionDataType signature = new FunctionDefinitionDataType("indirect" + field[0]);
+                signature.setArguments(parameters);
+                DataType result = call.getOutput() == null ? word : call.getOutput().getHigh().getDataType();
+                signature.setReturnType(result.getLength() > word.getLength() ? word : result);
+                HighFunctionDBUtil.writeOverride(function, at, signature);
+                pinned.add(field[0]);
             }
-            if (call == null) {
-                continue;
-            }
-            // o32 addresses and arguments are both four bytes, n64 eight
-            DataType word = currentProgram.getDefaultPointerSize() == 8 ? Undefined8DataType.dataType : Undefined4DataType.dataType;
-            int count = Math.max(Integer.parseInt(field[1]), call.getNumInputs() - 1);
-            // under o32 a later pass may still widen an argument, so every signature is pinned there
-            if (word.getLength() == 8 && count == call.getNumInputs() - 1) {
-                continue;
-            }
-            ParameterDefinition[] parameters = new ParameterDefinition[count];
-            for (int i = 0; i < count; i++) {
-                DataType type = i + 1 < call.getNumInputs() ? call.getInput(i + 1).getHigh().getDataType() : word;
-                // an o32 register reads as eight bytes, but passes four
-                type = type.getLength() > word.getLength() ? word : type;
-                parameters[i] = new ParameterDefinitionImpl("a" + i, type, null);
-            }
-            FunctionDefinitionDataType signature = new FunctionDefinitionDataType("indirect" + field[0]);
-            signature.setArguments(parameters);
-            DataType result = call.getOutput() == null ? word : call.getOutput().getHigh().getDataType();
-            signature.setReturnType(result.getLength() > word.getLength() ? word : result);
-            HighFunctionDBUtil.writeOverride(function, at, signature);
-            given++;
-        }
+        } while (pinned.size() > before);
+        int given = pinned.size();
         println("CallArguments: " + given + " indirect call signatures corrected");
         File variadics = new File(calls.getParentFile(), "variadics.tsv");
         println("CallArguments: " + formatted(decompiler, variadics) + " calls given the arguments their format names");
