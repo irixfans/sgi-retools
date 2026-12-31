@@ -1,0 +1,13 @@
+# MIPS64 big endian as an o32 program runs it (FR=0): 64-bit integer registers, doubles in FPR pairs.
+# The fp32 files are Ghidra's own, edited by Containerfile.ghidra.
+
+@define ENDIAN "big"
+@define MIPS64 ""
+@define ISA_VARIANT ""
+
+@include "mipsfp32.sinc"
+@include "mips32Instructions.sinc"
+@include "mips16.sinc"
+@include "mipsmicro.sinc"
+@include "mips64fp32.sinc"
+@include "mips_dsp.sinc"

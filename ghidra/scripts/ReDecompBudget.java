@@ -67,6 +67,8 @@ public final class ReDecompBudget {
         options.setMaxPayloadMBytes(maxPayloadMb);
         options.setMaxJumpTableEntries(maxJumpTableEntries);
         options.setMaxBadData(MAX_BAD_DATA);
+        // The o32 conventions for 64-bit values are ours, and their names are not C.
+        options.setConventionPrint(!program.getLanguage().getProcessor().toString().equals("MIPS"));
         di.setOptions(options);
         return di.openProgram(program) ? di : null;
     }

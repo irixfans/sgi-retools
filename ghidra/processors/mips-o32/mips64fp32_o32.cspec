@@ -1,0 +1,324 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- o32 (MIPSpro ABI Handbook, 007-2816) on 64-bit registers. Ghidra cannot give one register both a sign-extended
+     word and half of a 64-bit value, so routines with 64-bit arguments or results get a convention from the scripts. -->
+<compiler_spec>
+  <data_organization>
+     <absolute_max_alignment value="0" />
+     <machine_alignment value="2" />
+     <default_alignment value="1" />
+     <default_pointer_alignment value="4" />
+     <pointer_size value="4" />
+     <wchar_size value="2" />
+     <short_size value="2" />
+     <integer_size value="4" />
+     <long_size value="4" />
+     <long_long_size value="8" />
+     <float_size value="4" />
+     <double_size value="8" />
+     <long_double_size value="16" />
+     <size_alignment_map>
+          <entry size="1" alignment="1" />
+          <entry size="2" alignment="2" />
+          <entry size="4" alignment="4" />
+          <entry size="8" alignment="8" />
+     </size_alignment_map>
+  </data_organization>
+  <stackpointer register="sp" space="ram"/>
+  <funcptr align="2"/>
+  <global>
+    <range space="ram"/>
+    <range space="register" first="0x2000" last="0x2fff"/>
+  </global>
+  <returnaddress>
+    <register name="ra"/>
+  </returnaddress>
+  <aggressivetrim signext="true"/>
+  <default_proto>
+    <prototype name="__stdcall" extrapop="0" stackshift="0">
+      <input killedbycall="true">
+        <pentry minsize="1" maxsize="8" metatype="float">
+          <register name="f12_13"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" metatype="float">
+          <register name="f14_15"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="a0"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="a1"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="a2"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="a3"/>
+        </pentry>
+        <pentry minsize="1" maxsize="500" align="4">
+          <addr offset="16" space="stack"/>
+        </pentry>
+        <!-- Only leading floats use FPRs, and each also takes the word it would have had. -->
+        <rule>
+          <datatype name="float"/>
+          <varargs first="0"/>
+          <consume storage="general"/>
+        </rule>
+        <rule>
+          <datatype name="float" minsize="1" maxsize="8"/>
+          <position index="0"/>
+          <consume storage="float"/>
+          <consume_extra storage="general"/>
+        </rule>
+        <rule>
+          <datatype name="float" minsize="1" maxsize="8"/>
+          <position index="1"/>
+          <datatype_at index="0">
+            <datatype name="float" minsize="1" maxsize="8"/>
+          </datatype_at>
+          <consume storage="float"/>
+          <consume_extra storage="general"/>
+        </rule>
+        <rule>
+          <datatype name="float"/>
+          <consume storage="general"/>
+        </rule>
+      </input>
+      <output>
+        <pentry minsize="1" maxsize="8" metatype="float">
+          <register name="f0_1"/>
+        </pentry>
+        <pentry minsize="1" maxsize="8" extension="sign">
+          <register name="v0"/>
+        </pentry>
+      </output>
+      <unaffected>
+        <register name="s0"/>
+        <register name="s1"/>
+        <register name="s2"/>
+        <register name="s3"/>
+        <register name="s4"/>
+        <register name="s5"/>
+        <register name="s6"/>
+        <register name="s7"/>
+        <register name="s8"/>
+        <register name="sp"/>
+        <register name="gp"/>
+        <register name="f20_21"/>
+        <register name="f22_23"/>
+        <register name="f24_25"/>
+        <register name="f26_27"/>
+        <register name="f28_29"/>
+        <register name="f30_31"/>
+      </unaffected>
+      <localrange>
+        <range space="stack" first="0xfff0bdc0" last="0xffffffff"/>
+        <range space="stack" first="0" last="15"/>  <!-- the callee's save area for the register arguments -->
+      </localrange>
+    </prototype>
+  </default_proto>
+  <prototype name="__wideargs" extrapop="0" stackshift="0">
+    <input killedbycall="true">
+      <pentry minsize="1" maxsize="8" metatype="float">
+        <register name="f12_13"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8" metatype="float">
+        <register name="f14_15"/>
+      </pentry>
+      <pentry minsize="1" maxsize="4">
+        <register name="a0_lo"/>
+      </pentry>
+      <pentry minsize="1" maxsize="4">
+        <register name="a1_lo"/>
+      </pentry>
+      <pentry minsize="1" maxsize="4">
+        <register name="a2_lo"/>
+      </pentry>
+      <pentry minsize="1" maxsize="4">
+        <register name="a3_lo"/>
+      </pentry>
+      <pentry minsize="1" maxsize="500" align="4">
+        <addr offset="16" space="stack"/>
+      </pentry>
+      <rule>
+        <datatype name="float"/>
+        <varargs first="0"/>
+        <join align="true"/>
+      </rule>
+      <!-- a double after a float skips a word to its even pair -->
+      <rule>
+        <datatype name="float" minsize="1" maxsize="4"/>
+        <position index="0"/>
+        <datatype_at index="1">
+          <datatype name="float" minsize="5" maxsize="8"/>
+        </datatype_at>
+        <consume storage="float"/>
+        <consume_extra storage="general"/>
+        <consume_extra storage="general"/>
+      </rule>
+      <rule>
+        <datatype name="float" minsize="1" maxsize="8"/>
+        <position index="0"/>
+        <consume storage="float"/>
+        <consume_extra storage="general"/>
+      </rule>
+      <rule>
+        <datatype name="float" minsize="1" maxsize="8"/>
+        <position index="1"/>
+        <datatype_at index="0">
+          <datatype name="float" minsize="1" maxsize="8"/>
+        </datatype_at>
+        <consume storage="float"/>
+        <consume_extra storage="general"/>
+      </rule>
+      <rule>
+        <datatype name="any"/>
+        <join align="true"/>
+      </rule>
+    </input>
+    <output>
+      <pentry minsize="1" maxsize="8" metatype="float">
+        <register name="f0_1"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8" extension="sign">
+        <register name="v0"/>
+      </pentry>
+    </output>
+    <pcode inject="uponentry">
+      <body><![CDATA[
+        a0_hi = a0_lo s>> 31;
+        a1_hi = a1_lo s>> 31;
+        a2_hi = a2_lo s>> 31;
+        a3_hi = a3_lo s>> 31;
+      ]]></body>
+    </pcode>
+    <unaffected>
+      <register name="s0"/>
+      <register name="s1"/>
+      <register name="s2"/>
+      <register name="s3"/>
+      <register name="s4"/>
+      <register name="s5"/>
+      <register name="s6"/>
+      <register name="s7"/>
+      <register name="s8"/>
+      <register name="sp"/>
+      <register name="gp"/>
+      <register name="f20_21"/>
+      <register name="f22_23"/>
+      <register name="f24_25"/>
+      <register name="f26_27"/>
+      <register name="f28_29"/>
+      <register name="f30_31"/>
+    </unaffected>
+    <localrange>
+      <range space="stack" first="0xfff0bdc0" last="0xffffffff"/>
+      <range space="stack" first="0" last="15"/>  <!-- the callee's save area for the register arguments -->
+    </localrange>
+  </prototype>
+  <prototype name="__wideresult" extrapop="0" stackshift="0">
+    <input killedbycall="true">
+      <pentry minsize="1" maxsize="8" metatype="float">
+        <register name="f12_13"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8" metatype="float">
+        <register name="f14_15"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8" extension="sign">
+        <register name="a0"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8" extension="sign">
+        <register name="a1"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8" extension="sign">
+        <register name="a2"/>
+      </pentry>
+      <pentry minsize="1" maxsize="8" extension="sign">
+        <register name="a3"/>
+      </pentry>
+      <pentry minsize="1" maxsize="500" align="4">
+        <addr offset="16" space="stack"/>
+      </pentry>
+      <!-- Only leading floats use FPRs, and each also takes the word it would have had. -->
+      <rule>
+        <datatype name="float"/>
+        <varargs first="0"/>
+        <consume storage="general"/>
+      </rule>
+      <rule>
+        <datatype name="float" minsize="1" maxsize="8"/>
+        <position index="0"/>
+        <consume storage="float"/>
+        <consume_extra storage="general"/>
+      </rule>
+      <rule>
+        <datatype name="float" minsize="1" maxsize="8"/>
+        <position index="1"/>
+        <datatype_at index="0">
+          <datatype name="float" minsize="1" maxsize="8"/>
+        </datatype_at>
+        <consume storage="float"/>
+        <consume_extra storage="general"/>
+      </rule>
+      <rule>
+        <datatype name="float"/>
+        <consume storage="general"/>
+      </rule>
+    </input>
+    <output>
+      <pentry minsize="1" maxsize="8" metatype="float">
+        <register name="f0_1"/>
+      </pentry>
+      <pentry minsize="1" maxsize="4">
+        <register name="v0_lo"/>
+      </pentry>
+      <pentry minsize="1" maxsize="4">
+        <register name="v1_lo"/>
+      </pentry>
+      <rule>
+        <datatype name="float"/>
+        <consume storage="float"/>
+      </rule>
+      <rule>
+        <datatype name="any"/>
+        <join/>
+      </rule>
+    </output>
+    <pcode inject="uponreturn">
+      <body><![CDATA[
+        v0_hi = v0_lo s>> 31;
+        v1_hi = v1_lo s>> 31;
+      ]]></body>
+    </pcode>
+    <unaffected>
+      <register name="s0"/>
+      <register name="s1"/>
+      <register name="s2"/>
+      <register name="s3"/>
+      <register name="s4"/>
+      <register name="s5"/>
+      <register name="s6"/>
+      <register name="s7"/>
+      <register name="s8"/>
+      <register name="sp"/>
+      <register name="gp"/>
+      <register name="f20_21"/>
+      <register name="f22_23"/>
+      <register name="f24_25"/>
+      <register name="f26_27"/>
+      <register name="f28_29"/>
+      <register name="f30_31"/>
+    </unaffected>
+    <localrange>
+      <range space="stack" first="0xfff0bdc0" last="0xffffffff"/>
+      <range space="stack" first="0" last="15"/>  <!-- the callee's save area for the register arguments -->
+    </localrange>
+  </prototype>
+  <callotherfixup targetop="setISAMode">
+    <pcode incidentalcopy="true">
+      <input name="newMode"/>
+      <body><![CDATA[
+        v0 = v0;
+      ]]></body>
+    </pcode>
+  </callotherfixup>
+</compiler_spec>

@@ -9,7 +9,7 @@ from . import layouts
 from .facts.space import BOOT_ROM, phys
 from .schema import SchemaError, validate
 
-NARROW = 'MIPS:BE:64:64-32addr'
+NARROW = 'MIPS:BE:64:64-32addr-fp32'
 WIDE = 'MIPS:BE:64:default'
 PERMS = {'code': 'rx', 'vectors': 'rx', 'readonly': 'r', 'data': 'rw', 'zero': 'rw', 'unknown': 'rwx'}
 PER_SEGMENT = ('io4-flat', 'io4-segmented')   # each CPU payload is its own program

@@ -3,8 +3,8 @@
 `ghidra_scripts/SgiPromImport.java` lays out one program of a PROM image that `tools/prom/promkit` has unpacked
 and run the facts step on. The plan is made by `tools/prom/ghidra_plan.py`, which reads the image's `.prom.json`
 file and writes `blocks.tsv` and `labels.tsv`; the script runs as a pre-script on a `BinaryLoader` import of the
-first block and does the rest. The language is big-endian MIPS: `MIPS:BE:64:64-32addr` when every address is below
-4 GiB, else `MIPS:BE:64:default`, with the manifest's addresses used as they are (no window).
+first block and does the rest. The language is big-endian MIPS: `MIPS:BE:64:64-32addr-fp32`, our o32 language in
+`ghidra/processors/mips-o32`, when every address is below 4 GiB, else `MIPS:BE:64:default`, with the manifest's addresses used as they are (no window).
 
 ## Reaching it
 

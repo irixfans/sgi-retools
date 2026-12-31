@@ -3,6 +3,7 @@
 // @category recomp
 import java.io.File;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -18,6 +19,7 @@ import ghidra.program.model.address.Address;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.FunctionDefinitionDataType;
 import ghidra.program.model.data.LongDataType;
+import ghidra.program.model.data.LongLongDataType;
 import ghidra.program.model.data.ParameterDefinition;
 import ghidra.program.model.data.ParameterDefinitionImpl;
 import ghidra.program.model.data.Undefined4DataType;
@@ -126,7 +128,8 @@ public class CallArguments extends GhidraScript {
                         continue;
                     }
                     String format = text(call.getInput(fixed));
-                    int count = format == null ? 0 : fixed + conversions(format);
+                    List<DataType> converted = format == null ? List.of() : conversions(format);
+                    int count = format == null ? 0 : fixed + converted.size();
                     // pinned even when it has them all here: a later pass can drop one
                     boolean wide = currentProgram.getDefaultPointerSize() == 8;
                     if (count == 0 || !wide && call.getNumInputs() - 1 > count && !fixesCount(format)) {
@@ -136,15 +139,18 @@ public class CallArguments extends GhidraScript {
                     if (!fixesCount(format)) {
                         count = Math.max(count, call.getNumInputs() - 1);
                     }
-                    // signed and register-wide, or a sign-extended halfword is cut back to an unsigned load
-                    DataType word = wide ? LongDataType.dataType : Undefined4DataType.dataType;
                     ParameterDefinition[] parameters = new ParameterDefinition[count];
                     for (int i = 0; i < count; i++) {
-                        DataType type = i < Math.min(fixed, callee.getParameterCount()) ? callee.getParameter(i).getDataType() : word;
+                        DataType type = i < Math.min(fixed, callee.getParameterCount()) ? callee.getParameter(i).getDataType()
+                            : i - fixed < converted.size() ? converted.get(i - fixed) : word();
                         parameters[i] = new ParameterDefinitionImpl("a" + i, type, null);
                     }
-                    FunctionDefinitionDataType signature = new FunctionDefinitionDataType("format" + at);
+                    FunctionDefinitionDataType signature = new FunctionDefinitionDataType("format" + at, currentProgram.getDataTypeManager());
                     signature.setArguments(parameters);
+                    // o32 passes a 64-bit value in an even pair of registers
+                    if (!wide && converted.contains(LongLongDataType.dataType)) {
+                        signature.setCallingConvention("__wideargs");
+                    }
                     signature.setReturnType(call.getOutput() == null ? VoidDataType.dataType : callee.getReturnType());
                     HighFunctionDBUtil.writeOverride(owner, at, signature);
                     given++;
@@ -154,11 +160,13 @@ public class CallArguments extends GhidraScript {
         return given;
     }
 
-    // A format of known conversions fixes the arguments, except o32 %ll, which reads a merged 8-byte pair.
+    // signed and register-wide, or a sign-extended halfword is cut back to an unsigned load
+    private DataType word() {
+        return currentProgram.getDefaultPointerSize() == 8 ? LongDataType.dataType : Undefined4DataType.dataType;
+    }
+
+    /** Whether the format's conversions are all known, so that they fix the arguments. */
     private boolean fixesCount(String format) {
-        if (currentProgram.getDefaultPointerSize() == 4 && format.contains("ll")) {
-            return false;
-        }
         String rest = format.replace("%%", "");
         return rest.length() - rest.replace("%", "").length() == CONVERSION.matcher(rest).results().count();
     }
@@ -194,19 +202,22 @@ public class CallArguments extends GhidraScript {
 
     private static final Pattern CONVERSION = Pattern.compile("%%|%[-+ #0]*(\\*|\\d+)?(\\.(\\*|\\d+))?[hlL]*[diouxXcspbrR]");
 
-    private static int conversions(String format) {
+    /** The type of each argument the format converts. */
+    private List<DataType> conversions(String format) {
         Matcher m = CONVERSION.matcher(format);
-        int count = 0;
+        List<DataType> types = new ArrayList<>();
         while (m.find()) {
             if (m.group().equals("%%")) {
                 continue;
             }
-            count += 1 + (m.group().length() - m.group().replace("*", "").length());
+            m.group().chars().filter(c -> c == '*').forEach(c -> types.add(word()));
+            boolean pair = currentProgram.getDefaultPointerSize() == 4 && m.group().contains("ll");
+            types.add(pair ? LongLongDataType.dataType : word());
             // the PROM's %r, %R and %b each take a value and the table that names its bits
             if ("rRb".indexOf(m.group().charAt(m.group().length() - 1)) >= 0) {
-                count++;
+                types.add(word());
             }
         }
-        return count;
+        return types;
     }
 }

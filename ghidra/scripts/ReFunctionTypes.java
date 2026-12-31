@@ -133,7 +133,11 @@ public class ReFunctionTypes extends GhidraScript {
 			}
 			else if (f[0].equals("pair")) {
 				// The compiler spec has no register pair for a 64-bit result, so place it by hand.
+				boolean known = currentProgram.getCompilerSpec().getCallingConvention("__wideresult") != null;
 				for (Function function : functions) {
+					if (known) {
+						function.setCallingConvention("__wideresult");
+					}
 					function.setCustomVariableStorage(true);
 					function.setReturn(UnsignedLongLongDataType.dataType, new VariableStorage(currentProgram,
 						currentProgram.getRegister("v0_lo"), currentProgram.getRegister("v1_lo")),

@@ -62,6 +62,13 @@ COPY ghidra/scripts /opt/re-scripts
 COPY ghidra/processors/ia64/Module.manifest ghidra/processors/ia64/extension.properties /opt/ghidra/Ghidra/Processors/IA64/
 COPY ghidra/processors/ia64/data /opt/ghidra/Ghidra/Processors/IA64/data
 COPY --from=ia64-slaspec /ia64.slaspec /opt/ghidra/Ghidra/Processors/IA64/data/languages/ia64.slaspec
+# o32 code on a 64-bit MIPS: Ghidra's own language with 32-bit FPRs, and o32's calling conventions.
+COPY ghidra/processors/mips-o32 /opt/ghidra/Ghidra/Processors/MIPS/data/languages
+RUN cd /opt/ghidra/Ghidra/Processors/MIPS/data/languages \
+ && sed 's/^@define FREGSIZE "8"/@define FREGSIZE "4"/' mips.sinc > mipsfp32.sinc \
+ && sed '/^:dm[ft]c1/,/^}/s/\bfs\b/fsD/g' mips64Instructions.sinc > mips64fp32.sinc \
+ && /opt/ghidra/support/sleigh mips64fp32be.slaspec \
+ && chmod a+r mips*fp32*
 COPY ghidra/import/sn2-prom/ghidra_scripts/SN2PromImport.java /opt/re-scripts/
 COPY ghidra/import/sgi-prom/ghidra_scripts/SgiPromImport.java /opt/re-scripts/
 RUN /opt/ghidra/support/sleigh /opt/ghidra/Ghidra/Processors/IA64/data/languages/ia64.slaspec \

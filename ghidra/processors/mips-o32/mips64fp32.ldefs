@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<language_definitions>
+  <language processor="MIPS"
+            endian="big"
+            size="32"
+            variant="64-32addr-fp32"
+            version="1.0"
+            slafile="mips64fp32be.sla"
+            processorspec="mips64.pspec"
+            id="MIPS:BE:64:64-32addr-fp32">
+    <description>MIPS64 32-bit addresses, big endian, 32-bit FPRs, o32</description>
+    <truncate_space space="ram" size="4"/>
+    <compiler name="o32" spec="mips64fp32_o32.cspec" id="o32"/>
+  </language>
+</language_definitions>

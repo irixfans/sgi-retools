@@ -28,6 +28,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -322,6 +323,13 @@ public class ReDecompileExport extends GhidraScript {
         }
     }
 
+    /* The convention that places a declaration's 64-bit arguments, where the compiler spec has one for them. */
+    private String convention(FunctionDefinition definition) {
+        boolean wide = currentProgram.getCompilerSpec().getCallingConvention("__wideargs") != null
+            && Arrays.stream(definition.getArguments()).anyMatch(a -> a.getDataType().getLength() == 8);
+        return wide ? "__wideargs" : Function.DEFAULT_CALLING_CONVENTION_STRING;
+    }
+
     /* "prototypes": [{address, prototype}], each a C declaration of the function at that address, using the
      * headers' types. One that does not parse or has no function is noted and the rest are applied. */
     private void applyPrototypes(JsonObject spec, DataTypeManager dtm) {
@@ -348,7 +356,7 @@ public class ReDecompileExport extends GhidraScript {
                 FunctionDefinition definition = (FunctionDefinition) parser.getFunctions().values().iterator().next();
                 if (new ApplyFunctionSignatureCmd(address, definition, SourceType.USER_DEFINED).applyTo(currentProgram)) {
                     // The parsed declaration names no convention; without this every routine is warned about.
-                    function.setCallingConvention(Function.DEFAULT_CALLING_CONVENTION_STRING);
+                    function.setCallingConvention(convention(definition));
                     appliedFunctions.add(function.getName());
                 }
                 else {
