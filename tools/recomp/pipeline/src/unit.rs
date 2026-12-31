@@ -413,7 +413,13 @@ fn one_frame(c: &str) -> String {
     let variadic = declarations.contains("...)");
     let local = |line| stack_local(line).filter(|l| !(variadic && l.3 > 0));
     let locals: Vec<_> = declarations.lines().filter_map(local).collect();
-    if locals.len() < 2 || !locals.iter().any(|(_, _, array, offset)| *array || *offset > 0) {
+    // `_name` is Ghidra's access over a local and the ones after it, as wide as the piece it moves
+    let wide = |name: &str| {
+        let rest = statements.split_once(&format!(" _{name} = "))?.1;
+        let piece = rest.split_once(';')?.0.strip_suffix('_')?;
+        sized(piece.rsplit_once('_')?.1.parse().ok()?, false)
+    };
+    if locals.len() < 2 || !locals.iter().any(|(_, name, array, offset)| *array || *offset > 0 || wide(name).is_some()) {
         return c.to_owned();
     }
     let low = locals.iter().map(|l| l.3).min().unwrap_or(0).min(0).div_euclid(8) * 8;
@@ -432,6 +438,9 @@ fn one_frame(c: &str) -> String {
         let at = format!("({ty} *)((char *)stack_block + {})", offset - low);
         let value = if array { format!("({at})") } else { format!("(*{at})") };
         out.push_str(&format!("#define {name} {value}\n"));
+        if let Some(ty) = wide(name) {
+            out.push_str(&format!("#define _{name} (*({ty} *)((char *)stack_block + {}))\n", offset - low));
+        }
     }
     // the last declaration lost its newline to the split
     let gap = if out.ends_with('\n') { "  \n" } else { "\n  \n" };
@@ -1033,6 +1042,14 @@ mod tests {
         // one that reads none keeps its ellipsis
         let c = "void p(char *a0,...)\n\n{\n  return;\n}\n";
         assert_eq!(incoming_registers(c, 4), c);
+    }
+
+    #[test]
+    fn a_wider_write_over_a_stack_local_reaches_the_ones_after_it() {
+        let c = "void f(void)\n\n{\n  uint local_a08;\n  ushort uStack_a04;\n  \n  _local_a08 = str_130f67d0._8_8_;\n}\n";
+        let out = one_frame(c);
+        assert!(out.contains("#define _local_a08 (*(ulonglong *)((char *)stack_block + 0))\n"), "{out}");
+        assert!(out.contains("#define uStack_a04 (*(ushort *)((char *)stack_block + 4))\n"), "{out}");
     }
 
     #[test]
