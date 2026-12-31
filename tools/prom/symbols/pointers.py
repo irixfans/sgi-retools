@@ -226,14 +226,15 @@ def _records(order, cands, table):
     return out
 
 
-def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True):
+def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, entered=None):
     """(rows, left) for an analysed image and its code document: the sorted pointer rows, and counts of the words left
     out because they aim inside a routine but at no instruction of it ({'inside a routine': n}). only is one settled
     Image to read instead of the image's units. With a list as fresh, a word that aims at the unit's data outside every data
     row is a candidate too; the ones that are sure add (segment, address) of their target to it, and the others are left
     out ({'at no data row': n}); one into the zero-filled memory after the unit's bytes is listed as 'bss' either way, unless zeroed is False. The switch tables the routines index and jump through (jumptables.py) give a sure row for
     each entry, aimed at a routine start or, as a label, inside the
-    routine; with a list as tables, each one's (segment, address, size, width) is added to it."""
+    routine; with a list as tables, each one's (segment, address, size, width) is added to it. With a set as entered,
+    each value that code calls or jumps through is added to it."""
     rows, left = [], defaultdict(int)
     if only:
         ready = [(only.unit, only)]
@@ -312,6 +313,12 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True):
                         break
                     walked.setdefault(o, (at, key[1], key[2]))
         records = {**_records(sorted(plain), plain, first_table), **_records(order, cands, table)}
+        # a table's label still holds a record together: a start beside it stays sure though no routine begins there
+        computed = [(s, s + z) for s, z in funcs if any(w >> 26 == 0 and w & 63 == 8 and w >> 21 & 31 != 31 for w in img.words[s // 4:(s + z) // 4])]
+        held = {o: c for o, c in cands.items() if o in plain or o in table and c[1] == 'routine' and not any(s < c[2] - img.base < e for s, e in computed)}
+        for o, r in _records(sorted(held), held, _tables(sorted(held), held, width)).items():
+            if o in plain:
+                records.setdefault(o, r)
         proof = {}
         for off in order:
             v, tk, row, _, new = cands[off]
@@ -334,6 +341,8 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True):
             if not ev and not facts and tk == 'routine' and row - img.base in starts and addr in loads:
                 facts.append('code at %s loads it and its value is a routine start' % loads[addr][0])
             proof[off] = facts
+            if entered is not None and (ev and ev[0][0] != 'base' or not ev and off in walked and walked[off][0][0] != 'base'):
+                entered.add(v)
         for off in order:       # a slot beside a sure one, in a table of three or more, shares its evidence
             if not proof[off]:
                 side = next((o for o in (off - width, off + width) if proof.get(o) and cands[o][1] == cands[off][1] and o in table), None)
@@ -367,6 +376,8 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True):
         order_ = sorted(starts)
         for off, (k, t, home, v, to) in sorted(entry.items()):
             tk = 'routine' if to - img.base in starts else 'label'
+            if entered is not None:
+                entered.add(v)
             rows.append({'segment': seg, 'address': _hex(img.base + off), 'width': width, 'target': _hex(v), 'target_kind': tk,
                          'target_row': _hex(to if tk == 'routine' else img.base + order_[bisect(order_, to - img.base) - 1]), 'sure': True, 'in_code': bool(pool[off // 4]),
                          'why': 'entry %d of %d of the switch table at %s that code at %s indexes and jumps through' % (

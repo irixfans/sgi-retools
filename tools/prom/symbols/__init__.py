@@ -259,27 +259,31 @@ def _transfers(w):
 
 
 def enter_pointed(an, img, funcs, segment, alone=False):
-    """funcs with an entry at each instruction inside a routine that a sure pointer aims at. A delay slot stays in the
-    routine that owns it, so the two overlap; anywhere else the routine ends there and falls through."""
+    """funcs with an entry at each instruction inside a routine that a sure pointer aims at and code calls or jumps
+    through, since a table can hold look-alike words. A delay slot stays in the routine that owns it, so the two overlap,
+    and a routine's last one needs no call; anywhere else the routine ends there and falls through."""
     from . import pointers      # it imports this package
     doc = {'functions': [{'address': {'segment': segment, 'address': hexs(img.base + f.start)}, 'size': hexs(f.size),
                           'kind': 'tail' if f.tail else 'function'} for f in funcs if f.size], 'data': []}
     fresh = binary.Image(img.unit, img.alone)      # find marks switch tables on the Image it reads
     fresh.siblings, fresh.links = img.siblings, img.links
-    rows, _ = pointers.find(an, doc, alone, only=fresh)
+    entered = set()
+    rows, _ = pointers.find(an, doc, alone, only=fresh, entered=entered)
     out, words = {f.start: f for f in funcs}, img.words
+    called = {img.locate(v) for v in entered}
     for at in sorted({img.locate(int(r['target'], 16)) for r in rows if r['sure'] and r['target_kind'] == 'label'} - {None}):
         home = max((s for s, f in out.items() if s < at < s + f.size), default=None)
         if home is None:
             continue
         end = home + out[home].size
         slot = _transfers(words[at // 4 - 1])
+        last = slot and at + 4 == end
         # a computed jump's own labels are not entries
-        if not (slot and at + 4 == end) and any(w >> 26 == 0 and w & 63 == 8 and (w >> 21) & 31 != 31 for w in words[home // 4:end // 4]):
+        if not last and (at not in called or any(w >> 26 == 0 and w & 63 == 8 and (w >> 21) & 31 != 31 for w in words[home // 4:end // 4])):
             continue
         if not slot:
             out[home] = binary._scan(img, home // 4, at // 4)._replace(tail=out[home].tail)
-        elif at + 4 == end:
+        elif last:
             after = min((s for s in out if s > at), default=img.size)
             end = 4 * binary._end_of(img, at // 4, after // 4, {s // 4 for s in out})
         out[at] = binary._scan(img, at // 4, end // 4)

@@ -364,9 +364,10 @@ retools/tools/re-run --ghidra-export IMAGE --sgi-prom MANIFEST [--program NAME] 
   nothing of the source is written.
   A shared tail (code the routine before it runs on into) that some routine calls or a sure pointer aims at is entered
   like a routine, so it is listed as one (`kind` function, not `tail`) and the build prints how many. A tail that only
-  jumps and branches enter stays a tail. A sure pointer at an instruction inside a routine also makes an entry there, unless
-  it is a label of a routine with a computed jump. An entry at a delay slot overlaps the routine that owns it; elsewhere
-  that routine ends at the new entry and falls through into it.
+  jumps and branches enter stays a tail. A sure pointer at an instruction inside a routine also makes an entry there when
+  code calls or jumps through the value, unless it is a label of a routine with a computed jump: a table of words that
+  only look like pointers makes no routine. An entry at a delay slot overlaps the routine that owns it, and one at a
+  routine's last delay slot needs no call. Elsewhere that routine ends at the entry and falls through into it.
   `<image>.pointers.json` lists the pointers the image stores in its data, for a link step that moves code: a sorted
   list of `{segment, address, width, target, target_kind, target_row, sure, in_code, why}` (the `pointer` definition
   of the schema). A word is listed when it is not an instruction, is spelled as an address of its unit's kind and lands

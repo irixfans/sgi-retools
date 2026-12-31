@@ -158,9 +158,6 @@ class Pointers(unittest.TestCase):
                  ('label', 'recs'), ('word', 'a'), 0, ('word', 'b'), 0, 0, ('word', 'c'), ('word', 'a_mid'), ('word', 'a_mid'), 0]
         data, at = assemble(items)
         code = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.code.json'])
-        rows = {int(f['address']['address'], 16) - BASE: f for f in code['functions']}
-        rows[at['a']]['size'] = hex(at['b'] - at['a'])        # as if a_mid were a switch case: no entry there
-        code['functions'].remove(rows[at['a_mid']])
         sure = {int(r['address'], 16) - BASE - at['recs']: r['sure'] for r in pointers.find(analyze(data), code)[0]}
         self.assertEqual((sure[0], sure[8]), (True, True))
 
@@ -174,6 +171,26 @@ class Pointers(unittest.TestCase):
         self.assertEqual((sizes[at['a']], sizes[at['slot']]), (12, 4))
         r = next(r for r in json.loads(out['blob.img.pointers.json']) if int(r['address'], 16) == BASE + at['table'] + 4)
         self.assertEqual((r['sure'], r['target_kind'], r['target_row']), (True, 'routine', hex(BASE + at['slot'])))
+
+    def test_only_a_value_code_calls_through_cuts_a_routine_in_its_middle(self):
+        items = [*main_calling('a', 'b'),
+                 ('label', 'a'), *push(), ('label', 'loop'), addiu(T0, T0, 1), ('label', 'back'), ('bnez', T0, 'loop'), ('label', 'ds'), NOP, *pop(),
+                 ('label', 'b'), *push(), ('la', T0, 'slot'), lw(T9, 0, T0), JALR_T9, NOP, ('label', 'used'), addiu(T0, T0, 2), *pop(),
+                 *[NOP] * 8,
+                 ('label', 'table'), ('word', 'a'), ('word', 'back'), ('word', 'b'), ('word', 'ds'), *[0] * 17,
+                 ('label', 'slot'), ('word', 'used'), 0]
+        data, at = assemble(items)
+        code = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.code.json'])
+        starts = {int(f['address']['address'], 16) - BASE for f in code['functions']}
+        self.assertEqual((at['back'] in starts, at['ds'] in starts, at['used'] in starts), (False, False, True))
+
+    def test_a_start_in_a_record_with_a_table_label_is_still_sure(self):
+        items = [*main_calling('a', 'b', 's'), ('label', 'a'), *push(), addiu(T0, T0, 1), ('label', 'x'), addiu(T0, T0, 2), *pop(),
+                 ('label', 'b'), *push(), *pop(), ('label', 's'), ('bnez', T0, 'p'), NOP, T0 << 21 | 8, NOP, ('label', 'p'), addiu(T0, T0, 3), JR_RA, NOP, *[NOP] * 8,
+                 ('label', 'recs'), ('word', 'b'), *[0] * 7, ('word', 'p'), 0, ('word', 'x'), 0, ('word', 'p'), 0, ('word', 'p'), 0, ('word', 'b'), 0]
+        data, at = assemble(items)
+        rows = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.pointers.json'])
+        self.assertTrue(next(r for r in rows if int(r['address'], 16) == BASE + at['recs'])['sure'])
 
     def test_no_instruction_is_listed_and_every_row_validates(self):
         validate_pointers(self.rows)
