@@ -28,12 +28,23 @@ pub struct Access {
     pub signed: bool,
 }
 
-/// The CP0 registers Ghidra reads and writes as plain variables.
-const CP0: &[&str] = &[
-    "Index", "Random", "EntryLo0", "EntryLo1", "Context", "PageMask", "Wired", "BadVAddr", "Count", "EntryHi",
-    "Compare", "Status", "Cause", "EPC", "PRId", "Config", "LLAddr", "WatchLo", "WatchHi", "XContext", "ErrCtl",
-    "CacheErr", "TagLo", "TagHi", "ErrorEPC", "HWREna", "cop0_reg21", "cop0_reg22", "Debug", "DEPC", "PerfCnt", "DESAVE",
+/// The CP0 registers Ghidra reads and writes as plain variables, with their numbers.
+const CP0: &[(&str, u32)] = &[
+    ("Index", 0), ("Random", 1), ("EntryLo0", 2), ("EntryLo1", 3), ("Context", 4), ("PageMask", 5), ("Wired", 6), ("HWREna", 7),
+    ("BadVAddr", 8), ("Count", 9), ("EntryHi", 10), ("Compare", 11), ("Status", 12), ("Cause", 13), ("EPC", 14), ("PRId", 15),
+    ("Config", 16), ("LLAddr", 17), ("WatchLo", 18), ("WatchHi", 19), ("XContext", 20), ("cop0_reg21", 21), ("cop0_reg22", 22),
+    ("Debug", 23), ("DEPC", 24), ("PerfCnt", 25), ("ErrCtl", 26), ("CacheErr", 27), ("TagLo", 28), ("TagHi", 29), ("ErrorEPC", 30),
+    ("DESAVE", 31),
 ];
+
+/// Declares a register the routine only moves with `mfc0` and `mtc0` as a word, so it is not read as 64 bits.
+pub fn word_registers(unit: &str, code: &[u32]) -> String {
+    // mfc0 and mtc0 are COP0 moves 0 and 4, their doubleword forms 1 and 5
+    let moved = |number: u32, wide: u32| code.iter().any(|w| w >> 26 == 0x10 && (w >> 21 & 0x1f) & !4 == wide && w >> 11 & 0x1f == number);
+    CP0.iter().filter(|(name, n)| moved(*n, 0) && !moved(*n, 1) && !unit.contains(&format!("{name}._"))).fold(unit.to_owned(), |unit, (name, _)| {
+        unit.replace(&format!("extern volatile unsigned long long {name};"), &format!("extern volatile unsigned int {name};"))
+    })
+}
 
 /// Rewrites Ghidra's `name._offset_size_` as a cast, which is not C otherwise.
 fn subfields(c: &str, volatile: &BTreeSet<&str>) -> String {
@@ -764,7 +775,7 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
             out.push_str(";\n");
         }
     }
-    for id in CP0.iter().filter(|id| used.contains(*id) && !declared.contains(*id) && !ctx.signatures.contains_key(*id)) {
+    for id in CP0.iter().map(|(name, _)| name).filter(|id| used.contains(*id) && !declared.contains(*id) && !ctx.signatures.contains_key(*id)) {
         out.push_str(&format!("extern volatile unsigned long long {id};\n"));
     }
     let body = shared_arrays(subfields(&code_casts(&minimum_integers(&unsigned_bytes(c))), &volatiles.iter().map(String::as_str).collect()));
@@ -1092,6 +1103,16 @@ mod tests {
     fn a_code_pointer_is_cut_to_an_integer_through_long() {
         let c = "  code *pcVar7;\n  pcVar7 = (code *)(long)((int)pcVar7 + 1);\n  x = (uint)pcVar7 & (uint)pcVar70;\n";
         assert_eq!(code_casts(c), "  code *pcVar7;\n  pcVar7 = (code *)(long)((int)(long)pcVar7 + 1);\n  x = (uint)(long)pcVar7 & (uint)pcVar70;\n");
+    }
+
+    #[test]
+    fn a_register_moved_only_as_a_word_is_declared_as_one() {
+        let unit = "extern volatile unsigned long long TagLo;\nextern volatile unsigned long long TagHi;\nextern volatile unsigned long long Status;\nx = Status._4_4_;\n";
+        // mfc0 v0,TagLo; dmfc0 v1,TagHi; mtc0 a0,Status
+        let out = word_registers(unit, &[0x4002_e000, 0x4023_e800, 0x4084_6000]);
+        assert!(out.contains("extern volatile unsigned int TagLo;"), "{out}");
+        assert!(out.contains("extern volatile unsigned long long TagHi;"), "{out}");
+        assert!(out.contains("extern volatile unsigned long long Status;"), "a piece past the word is read: {out}");
     }
 
     #[test]

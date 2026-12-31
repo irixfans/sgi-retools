@@ -179,7 +179,8 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     let mut export: Export = serde_json::from_str(&std::fs::read_to_string(ghidra.join("decompile.json")).context("run the ghidra stage first")?)?;
     unit::widen(export.functions.iter_mut().filter_map(|f| Some((f.c.as_deref()?, &mut f.globals))).collect());
     let loaded = load_image(&work.join("unpack"), &image.image)?.0;
-    let sources = sources(&export.functions, |a| loaded.word(a))?;
+    let words = words(&export.functions, |a| loaded.word(a))?;
+    let sources = sources(&export.functions, &words);
     // The decompiled header can differ from the recorded prototype, and callers must match it.
     let headers: Vec<Option<String>> = export.functions.iter().map(|f| sources.get(&f.address).and_then(|c| header(c))).collect();
     let signatures: BTreeMap<&str, &str> = export
@@ -210,7 +211,12 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
         let f = by_address[&at];
         let c = sources.get(&f.address).context("an ok routine has no C")?;
         let file = format!("r_{}.c", &row.address[2..]);
-        std::fs::write(out.join(&file), unit::build(&context, &f.name, &unit::name_code_addresses(c, &code), &f.globals, &f.accesses))?;
+        let mut built = unit::build(&context, &f.name, &unit::name_code_addresses(c, &code), &f.globals, &f.accesses);
+        // a 32-bit image's rules move every register as a word already
+        if image.abi == "n64" {
+            built = unit::word_registers(&built, words.get(&f.address).map_or(&[][..], |w| w));
+        }
+        std::fs::write(out.join(&file), built)?;
         let db = out.join("db").join(&file);
         std::fs::create_dir_all(&db)?;
         std::fs::write(db.join("compile_commands.json"), compile_db(&file, &image.abi)?.to_string())?;
@@ -307,18 +313,27 @@ pub(crate) fn header(c: &str) -> Option<String> {
     Some(head.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-/// Each routine's C by address, `char` made unsigned where the routine never sign-extends one. Its own
-/// definition and the header its callers are declared with both come from this.
-fn sources<'a>(functions: &'a [Function], word: impl Fn(u64) -> Option<u32>) -> Result<HashMap<&'a String, String>> {
+/// Each routine's instructions by address, up to the next routine.
+fn words(functions: &[Function], word: impl Fn(u64) -> Option<u32>) -> Result<HashMap<&String, Vec<u32>>> {
     let starts: BTreeSet<u64> = functions.iter().map(|f| parse_hex(&f.address)).collect::<Result<_>>()?;
     functions
         .iter()
-        .filter_map(|f| Some((f, f.c.as_deref()?)))
-        .map(|(f, c)| {
+        .map(|f| {
             let at = parse_hex(&f.address)?;
             let end = starts.range(at + 1..).next().copied().unwrap_or(at + 0x1000);
-            let words: Vec<u32> = (at..end).step_by(4).map_while(&word).collect();
-            Ok((&f.address, unit::unsigned_halves(&unit::unsigned_chars(c, &words), &words)))
+            Ok((&f.address, (at..end).step_by(4).map_while(&word).collect()))
+        })
+        .collect()
+}
+
+/// Each routine's C by address, `char` made unsigned where the routine never sign-extends one. Its own
+/// definition and the header its callers are declared with both come from this.
+fn sources<'a>(functions: &'a [Function], words: &HashMap<&String, Vec<u32>>) -> HashMap<&'a String, String> {
+    functions
+        .iter()
+        .filter_map(|f| {
+            let words = words.get(&f.address).map_or(&[][..], |w| w);
+            Some((&f.address, unit::unsigned_halves(&unit::unsigned_chars(f.c.as_deref()?, words), words)))
         })
         .collect()
 }
@@ -352,7 +367,7 @@ mod tests {
     #[test]
     fn a_header_has_the_char_its_definition_gets() {
         let f: Function = serde_json::from_str(r#"{"name":"p","address":"0x10","c":"void p(char c)\n{\n}\n"}"#).unwrap();
-        let sources = sources(std::slice::from_ref(&f), |_| None).unwrap();
+        let sources = sources(std::slice::from_ref(&f), &HashMap::new());
         assert_eq!(header(&sources[&f.address]).unwrap(), "void p(byte c)");
     }
 
