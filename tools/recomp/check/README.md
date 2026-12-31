@@ -20,5 +20,5 @@ same bytes at two widths differs.
 `--calls` replays calls from [the recorder](../record/README.md) before the random ones.
 
 A pass means no difference on the inputs tried. A routine whose original never returns on them is
-reported as unchecked, as is one that needs privileged instructions. Big-endian images of either width work; give
-`--abi` as the image's `images/*.toml` has it.
+reported as unchecked, as is one that needs privileged instructions. One that faults on all of them is tried again with memory that
+is mostly pointers. Big-endian images of either width work; give `--abi` as the image's `images/*.toml` has it.

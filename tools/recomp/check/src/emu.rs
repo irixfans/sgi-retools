@@ -71,6 +71,8 @@ pub struct Case {
     pub args: Vec<u64>,
     /// Picks the contents of untouched memory and what callees return.
     pub seed: u64,
+    /// Makes most words the routine finds pointers into RAM.
+    pub pointers: bool,
     pub recorded: Option<Recorded>,
 }
 
@@ -235,12 +237,21 @@ pub fn plausible(r: u64) -> u32 {
     }
 }
 
+/// `plausible`, or mostly a pointer for a routine that faults on what it finds otherwise.
+fn found(pointers: bool, r: u64) -> u32 {
+    match pointers && r & 7 != 0 {
+        true => 0x8020_0000 | (r >> 8) as u32 & 0xfff8,
+        false => plausible(if pointers { r >> 3 } else { r }),
+    }
+}
+
 struct State {
     trace: Trace,
     pages: Vec<u64>,
     reads: u64,
     steps: u64,
     seed: u64,
+    pointers: bool,
     /// Physical ranges holding the image, which the boot ROM serves from among the devices.
     loaded: Vec<Range<u64>>,
     /// Callees made to return at once.
@@ -266,7 +277,7 @@ fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
     }
     // what a frame held before is unspecified, and Rust starts its locals at zero
     let bytes: Vec<u8> = (0..PAGE / 4)
-        .flat_map(|i| if STACK.contains(&page) { 0 } else { plausible(mix(state.seed, page + i * 4)) }.to_be_bytes())
+        .flat_map(|i| if STACK.contains(&page) { 0 } else { found(state.pointers, mix(state.seed, page + i * 4)) }.to_be_bytes())
         .collect();
     state.pages.push(page);
     uc.mem_write(page, &bytes).is_ok()
@@ -562,7 +573,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | if side.little.is_some() { Mode::LITTLE_ENDIAN } else { Mode::BIG_ENDIAN }).map_err(e)?;
     uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
     let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), device: Vec::new(), uncached: BTreeSet::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new(), before: BTreeMap::new() };
-    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new(), uncached: None }));
+    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, pointers: case.pointers, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new(), uncached: None }));
     let mut loaded = Vec::new();
     {
         let mut s = state.borrow_mut();
@@ -785,7 +796,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             for (i, reg) in CLOBBERED.iter().enumerate() {
                 let _ = uc.reg_write(*reg, extend(mix(r, i as u64) as u32));
             }
-            let _ = uc.reg_write(R::V0, extend(plausible(r)));
+            let _ = uc.reg_write(R::V0, extend(found(s.pointers, r)));
             if let Some(recorded) = &recorded {
                 let n = s.trace.calls.len();
                 if let Some(&(v0, v1)) = recorded.returns.get(n - 1) {
@@ -1003,7 +1014,7 @@ mod tests {
     const HIGH: u64 = 0xc000_0000_1fc0_0000;
 
     fn run(words: &[u32], a0: u32) -> Trace {
-        run_case(words, &Case { args: vec![extend(a0)], seed: 7, recorded: None })
+        run_case(words, &Case { args: vec![extend(a0)], seed: 7, pointers: false, recorded: None })
     }
 
     fn run_case(words: &[u32], case: &Case) -> Trace {
@@ -1015,7 +1026,7 @@ mod tests {
         let (callees, signatures) = (HashMap::new(), HashMap::new());
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
         let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect };
-        execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap()
+        execute(&side, &Case { args: vec![], seed: 7, pointers: false, recorded: None }).unwrap()
     }
 
     fn run_case_as(abi: Abi, words: &[u32], case: &Case) -> Trace {
@@ -1035,7 +1046,7 @@ mod tests {
         let (callees, signatures) = (HashMap::new(), HashMap::new());
         let on = |cpu| {
             let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body: extend(AT)..extend(AT) + 12, callees: &callees, signatures: &signatures, cpu, little: None, gp: 0, fp_moves: false, indirect: None };
-            execute(&side, &Case { args: vec![5], seed: 7, recorded: None }).unwrap().end
+            execute(&side, &Case { args: vec![5], seed: 7, pointers: false, recorded: None }).unwrap().end
         };
         assert!(matches!(on(Mips64CpuModel::R10000), End::Returned(..)));
         assert!(!matches!(on(Mips64CpuModel::R4000), End::Returned(..)));
@@ -1135,12 +1146,12 @@ mod tests {
         let callees = HashMap::from([(extend(0xbfc0_1000), "sink".to_string()), (extend(0xbfc0_2000), "out".to_string())]);
         let signatures = HashMap::from([("sink".to_string(), Signature { params: vec![u32::MAX.into()], result: 0 })]);
         let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body: extend(AT)..extend(AT) + 36, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None };
-        let t = execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap();
+        let t = execute(&side, &Case { args: vec![], seed: 7, pointers: false, recorded: None }).unwrap();
         assert_eq!(t.calls[0].1, [Value::Word(0xbfc0_2000)]);
         // and the same word stored: sw a0,0x1000(zero) through KSEG0
         let words = [0x3c04_9fc0, 0x3484_2000, 0x3c01_8030, 0xac24_0000, JR_RA, NOP];
         let segments = [(extend(AT), words.iter().flat_map(|w: &u32| w.to_be_bytes()).collect())];
-        let t = execute(&Side { segments: &segments, body: extend(AT)..extend(AT) + 24, ..side }, &Case { args: vec![], seed: 7, recorded: None }).unwrap();
+        let t = execute(&Side { segments: &segments, body: extend(AT)..extend(AT) + 24, ..side }, &Case { args: vec![], seed: 7, pointers: false, recorded: None }).unwrap();
         assert_eq!(t.ram.into_values().collect::<Vec<_>>(), 0xbfc0_2000_u32.to_be_bytes());
     }
 
@@ -1152,7 +1163,7 @@ mod tests {
         let callees = HashMap::from([(extend(0x8100_1000), "sprintf".to_string())]);
         let signatures = HashMap::from([("sprintf".to_string(), Signature { params: vec![u32::MAX.into()], result: 0 })]);
         let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body: extend(AT)..extend(AT) + 40, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None };
-        let t = execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap();
+        let t = execute(&side, &Case { args: vec![], seed: 7, pointers: false, recorded: None }).unwrap();
         assert_eq!(t.calls[0].1, [Value::Text(b"%d".to_vec()), Value::Word(7)]);
     }
 
@@ -1263,7 +1274,7 @@ mod tests {
             0xafbf_0010, 0x0c40_0400, 0, 0x3c01_8030, 0x8c28_0000, 0x0208_8021, 0x0202_1021, 0x8fbf_0010, JR_RA, 0x27bd_0018,
         ];
         let recorded = recorded.extended(Abi::O32);
-        let case = Case { args: recorded.args.clone(), seed: 7, recorded: Some(recorded) };
+        let case = Case { args: recorded.args.clone(), seed: 7, pointers: false, recorded: Some(recorded) };
         // s0 is kept across the call, so the sum is every input once
         assert!(matches!(run_case(&words, &case).end, End::Returned(v, _) if v == 10 + 20 + 40 + 80 + 160));
     }
@@ -1278,7 +1289,7 @@ mod tests {
             returns: Vec::new(),
         }
         .extended(Abi::O32);
-        let case = Case { args: recorded.args.clone(), seed: 7, recorded: Some(recorded) };
+        let case = Case { args: recorded.args.clone(), seed: 7, pointers: false, recorded: Some(recorded) };
         // lw v0,16(sp); jr ra; nop
         assert!(matches!(run_case(&[0x8fa2_0010, JR_RA, NOP], &case).end, End::Returned(40, _)));
     }
@@ -1296,7 +1307,7 @@ mod tests {
         };
         // ld t0,0(a0); ld t1,0(a1); jr ra; daddu v0,t0,t1
         let words = [0xdc88_0000, 0xdca9_0000, JR_RA, 0x0109_102d];
-        let case = Case { args: recorded.args.clone(), seed: 7, recorded: Some(recorded) };
+        let case = Case { args: recorded.args.clone(), seed: 7, pointers: false, recorded: Some(recorded) };
         assert!(matches!(run_case_as(Abi::N64, &words, &case).end, End::Returned(v, _) if v == 0x1_0000_0022));
     }
 
@@ -1315,7 +1326,7 @@ mod tests {
         let signatures = HashMap::from([("memset".to_string(), Signature { params: vec![u32::MAX.into(); 3], result: 0 })]);
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
         let side = Side { abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None };
-        assert!(execute(&side, &Case { args: vec![], seed: 7, recorded: None }).unwrap().calls.is_empty());
+        assert!(execute(&side, &Case { args: vec![], seed: 7, pointers: false, recorded: None }).unwrap().calls.is_empty());
     }
 
     #[test]
@@ -1341,7 +1352,7 @@ mod tests {
         let signatures = HashMap::from([("helper".to_string(), Signature { params: vec![u64::MAX], result: u64::MAX })]);
         let body = HIGH..HIGH + 4 * words.len() as u64;
         let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH, body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None };
-        execute(&side, &Case { args: vec![a0], seed: 7, recorded: None }).unwrap()
+        execute(&side, &Case { args: vec![a0], seed: 7, pointers: false, recorded: None }).unwrap()
     }
 
     #[test]
@@ -1363,7 +1374,7 @@ mod tests {
         let segments = [(HIGH, bytes)];
         let (callees, signatures) = (HashMap::new(), HashMap::new());
         let side = Side { abi: Abi::N64, segments: &segments, entry: HIGH + 16, body: HIGH..HIGH + 24, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: HIGH, fp_moves: false, indirect: None };
-        let end = execute(&side, &Case { args: Vec::new(), seed: 7, recorded: None }).unwrap().end;
+        let end = execute(&side, &Case { args: Vec::new(), seed: 7, pointers: false, recorded: None }).unwrap().end;
         assert!(matches!(end, End::Returned(1234, _)), "{end:?}");
     }
 

@@ -235,7 +235,7 @@ fn build(source: &Path, unit: &Unit, routine: u64, image: &Image, extra: &Extra,
     Ok(Rewrite { segments, entry: canonical(image.abi, elf.entry()), text, stubs })
 }
 
-fn case(unit: &Unit, abi: Abi, n: u64) -> Case {
+fn case(unit: &Unit, abi: Abi, n: u64, pointers: bool) -> Case {
     let seed = mix(0x5347_4921, n);
     // every 32-bit value sits sign-extended in its register
     let word = |w: u32| canonical(Abi::O32, w.into());
@@ -255,7 +255,7 @@ fn case(unit: &Unit, abi: Abi, n: u64) -> Case {
             args.push(word(plausible(r) & mask as u32));
         }
     }
-    Case { args, seed, recorded: None }
+    Case { args, seed, pointers, recorded: None }
 }
 
 /// Runs the rewrite on the original's case. Little-endian o32 keeps a 64-bit value's halves the other way round,
@@ -331,10 +331,15 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
     let real = image.recorded.get(&address).map_or(&[][..], Vec::as_slice).iter().enumerate().map(|(n, r)| Case {
         args: r.args.clone(),
         seed: mix(0x5347_4921, n as u64),
+        pointers: false,
         recorded: Some(r.clone()),
     });
     let (mut compared, mut replayed, mut faults, mut endless) = (0, 0, 0, 0);
-    for case in real.chain((0..cases).map(|n| case(&unit, image.abi, n))) {
+    // a second round, for a routine every ordinary case faulted in
+    for case in real.chain((0..2 * cases).map(|n| case(&unit, image.abi, n, n >= cases))) {
+        if case.pointers && (compared > 0 || endless > 0) {
+            break;
+        }
         let a = execute(&original, &case)?;
         if a.end == End::Limit && a.events() > 0 {
             let b = run_rewrite(&translated, &case, &unit)?;
@@ -489,6 +494,15 @@ mod tests {
         let checked = |flip, tag| verdict_of(None, &code, &[], &unit(flip), tag, &Extra::default());
         assert_eq!(checked(0, "same-store"), Verdict::Pass);
         assert!(matches!(checked(1, "new-store"), Verdict::Differs(c, _) if c == "memory writes"));
+    }
+
+    #[test]
+    fn a_routine_that_follows_pointers_out_of_memory_is_still_compared() {
+        // lui t0,0x8030; lw t0,0(t0) five times over; jr ra; lw v0,0(t0)
+        let code = [0x3c08_8030, 0x8d08_0000, 0x8d08_0000, 0x8d08_0000, 0x8d08_0000, 0x8d08_0000, 0x03e0_0008, 0x8d02_0000];
+        let unit = |off: &str| format!("#[no_mangle]\npub unsafe extern \"C\" fn caller() -> u32 {{ let mut p = 0x8030_0000u32; for _ in 0..5 {{ p = core::ptr::read_volatile(p as *const u32); }} core::ptr::read_volatile(p as *const u32){off} }}\n");
+        assert_eq!(verdict_of(None, &code, &[], &unit(""), "chain", &Extra::default()), Verdict::Pass);
+        assert!(matches!(verdict_of(None, &code, &[], &unit(" ^ 1"), "chain-wrong", &Extra::default()), Verdict::Differs(..)));
     }
 
     #[test]
