@@ -450,6 +450,24 @@ fn unsigned_bytes(c: &str) -> String {
     })
 }
 
+/// c2rust transmutes a function pointer cast straight to a narrower integer, which does not compile.
+fn code_casts(c: &str) -> String {
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let names: Vec<&str> = c.lines().filter_map(|l| l.trim().strip_prefix("code *")?.strip_suffix(';')).filter(|n| n.chars().all(word)).collect();
+    names.iter().fold(c.to_owned(), |c, name| {
+        ["char", "uchar", "byte", "short", "ushort", "int", "uint"].iter().fold(c, |c, ty| {
+            let cast = format!("({ty}){name}");
+            let mut parts = c.split(&cast);
+            let mut out = parts.next().unwrap_or_default().to_owned();
+            for part in parts {
+                out.push_str(&if part.starts_with(word) { cast.clone() } else { format!("({ty})(long){name}") });
+                out.push_str(part);
+            }
+            out
+        })
+    })
+}
+
 /// Ghidra means the signed minimum by `-0x80000000`, but C types that constant unsigned.
 fn minimum_integers(c: &str) -> String {
     let minimums = [("-0x8000000000000000", "(-0x7fffffffffffffffLL - 1)"), ("-0x80000000", "(-0x7fffffff - 1)")];
@@ -749,7 +767,7 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     for id in CP0.iter().filter(|id| used.contains(*id) && !declared.contains(*id) && !ctx.signatures.contains_key(*id)) {
         out.push_str(&format!("extern volatile unsigned long long {id};\n"));
     }
-    let body = shared_arrays(subfields(&minimum_integers(&unsigned_bytes(c)), &volatiles.iter().map(String::as_str).collect()));
+    let body = shared_arrays(subfields(&code_casts(&minimum_integers(&unsigned_bytes(c))), &volatiles.iter().map(String::as_str).collect()));
     if body.contains("GET3((") || body.contains("PUT3((") {
         out.push_str(THREE_BYTES);
     }
@@ -1068,6 +1086,12 @@ mod tests {
             minimum_integers(c),
             "if ((-0x7fffffff - 1) < a0 && b == (-0x7fffffffffffffffLL - 1)) x = y - 0x80000000; z = -0x800000001;"
         );
+    }
+
+    #[test]
+    fn a_code_pointer_is_cut_to_an_integer_through_long() {
+        let c = "  code *pcVar7;\n  pcVar7 = (code *)(long)((int)pcVar7 + 1);\n  x = (uint)pcVar7 & (uint)pcVar70;\n";
+        assert_eq!(code_casts(c), "  code *pcVar7;\n  pcVar7 = (code *)(long)((int)(long)pcVar7 + 1);\n  x = (uint)(long)pcVar7 & (uint)pcVar70;\n");
     }
 
     #[test]
