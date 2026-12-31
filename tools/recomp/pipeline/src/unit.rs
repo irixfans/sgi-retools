@@ -713,6 +713,30 @@ fn operand_end(c: &str, start: usize) -> usize {
     bytes.len()
 }
 
+/// Ghidra writes a byte of all ones as `cVar != -1`, which holds only for a signed `char`, and c2rust's choice
+/// is not the build's. Both sides are compared as bytes.
+pub fn negative_chars(c: &str) -> String {
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (at, op) in [" == -", " != -"].iter().flat_map(|op| c.match_indices(op)) {
+        let range = operand_before(c, at);
+        let operand = &c[range.clone()];
+        let name = operand.trim_start_matches('*').split('[').next().unwrap_or_default();
+        let declared = |ty: &str| c.contains(&format!(" {ty}{name};"));
+        let element = operand.starts_with('*') || operand.ends_with(']');
+        if operand.starts_with("*(char *)") || operand.starts_with("(char)") || declared(if element { "char *" } else { "char " }) {
+            let number = at + op.len() - 1;
+            edits.push((range, format!("(byte)({operand})")));
+            edits.push((number..number, "(byte)".to_owned()));
+        }
+    }
+    edits.sort_by_key(|e| e.0.start);
+    let mut out = c.to_owned();
+    for (range, text) in edits.into_iter().rev() {
+        out.replace_range(range, &text);
+    }
+    out
+}
+
 /// The same for halfwords: a routine with no `lh` and no shift that extends one only casts to `short` before
 /// widening because Ghidra takes a narrow argument to arrive sign-extended.
 pub fn unsigned_halves(c: &str, code: &[u32]) -> String {
@@ -864,6 +888,13 @@ mod tests {
 
     fn global(name: &str, address: &str, ty: &str, size: u64) -> Global {
         Global { name: name.into(), address: address.into(), ty: ty.into(), size }
+    }
+
+    #[test]
+    fn a_char_equal_to_a_negative_number_is_equal_to_its_byte() {
+        let c = "  char cVar1;\n  char *pcVar2;\n  int iVar3;\n  while (cVar1 != -1 && *pcVar2 == -2 && pcVar2[1] != -0x10 && *(char *)(iVar3 + 2) == -1 && iVar3 != -1) {";
+        let want = "  char cVar1;\n  char *pcVar2;\n  int iVar3;\n  while ((byte)(cVar1) != (byte)-1 && (byte)(*pcVar2) == (byte)-2 && (byte)(pcVar2[1]) != (byte)-0x10 && (byte)(*(char *)(iVar3 + 2)) == (byte)-1 && iVar3 != -1) {";
+        assert_eq!(negative_chars(c), want);
     }
 
     #[test]
