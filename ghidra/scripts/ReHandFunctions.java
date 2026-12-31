@@ -17,7 +17,9 @@ import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.listing.Data;
+import ghidra.program.model.listing.FlowOverride;
 import ghidra.program.model.listing.Function;
+import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.symbol.SourceType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -73,7 +75,18 @@ public class ReHandFunctions extends GhidraScript {
                 restored++;
             }
         }
+        if (restore) jumpsStayJumps();
         println("ReHandFunctions: " + list.size() + " functions, " + restored + " restored, " + dropped + " dropped"
             + (failed > 0 ? ", " + failed + " failed" : ""));
+    }
+
+    // Analysis overrides a jump to an automatic function as a tail call and keeps it when that function goes,
+    // so follow any such jump that no longer lands on a function.
+    private void jumpsStayJumps() {
+        for (Instruction i : currentProgram.getListing().getInstructions(true)) {
+            if (i.getFlowOverride() != FlowOverride.CALL_RETURN) continue;
+            Address[] flows = i.getFlows();
+            if (flows.length == 1 && getFunctionAt(flows[0]) == null) i.setFlowOverride(FlowOverride.NONE);
+        }
     }
 }
