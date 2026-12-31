@@ -289,14 +289,21 @@ def carve(doc, pointers_):
 
 def retarget(doc, rows):
     """Point each pointer row's target_row at the data row that now holds its target."""
-    starts = defaultdict(list)
+    starts, ends = defaultdict(list), {}
     for r in doc['data']:
-        starts[r['address']['segment']].append(int(r['address']['address'], 16))
+        seg, a = r['address']['segment'], int(r['address']['address'], 16)
+        starts[seg].append(a)
+        ends[seg, a] = a + int(r.get('size') or '0x0', 16)
     for r in rows:
         if r['target_kind'] == 'data':
             mine = starts[r['segment']]
             k = bisect(mine, int(r['target'], 16))
             if k:
+                r['target_row'] = '0x%x' % mine[k - 1]
+        elif r['target_kind'] == 'bss':         # only a row that holds the target; a kseg1 spelling keeps its own
+            mine, at = starts[r['segment']], int(r['target'], 16)
+            k = bisect(mine, at)
+            if k and at < ends[r['segment'], mine[k - 1]]:
                 r['target_row'] = '0x%x' % mine[k - 1]
 
 
@@ -337,7 +344,7 @@ def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
     file's. The pointers are found again against the final rows."""
     fresh = []
     switch = []
-    first, left = pointers.find(an, doc, alone, fresh, switch)
+    first, left = pointers.find(an, doc, alone, fresh, switch, zeroed=False)
     sure = defaultdict(set)
     for r in first:
         if r['sure']:
@@ -452,12 +459,17 @@ def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
     doc['data'] = sorted((r for rs in rows.values() for r in rs), key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
     state(doc, fixes, refs)
     access.apply(doc, ready, refs, set(fresh), protos.declared(doc['functions'], header) if header else None)
-    rows, final = pointers.find(an, doc, alone)
+    rows, final = pointers.find(an, doc, alone, zeroed=False)
     while refit(doc, ready, refs, rows):
-        rows, final = pointers.find(an, doc, alone)
+        rows, final = pointers.find(an, doc, alone, zeroed=False)
     # after the pointers, so that what a pointer reaches never decides what is a pointer
     words = {(r['segment'], int(r['address'], 16)) for r in rows}
     access.apply(doc, ready, refs, words, follow=True)
+    # pointers into bss shape no row above: they only cut what is still narrow around their own slots
+    rows, final = pointers.find(an, doc, alone)
+    while refit(doc, ready, refs, rows):
+        rows, final = pointers.find(an, doc, alone)
+    words |= {(r['segment'], int(r['address'], 16)) for r in rows}
     if alone:
         fields = formats.apply(doc, ready, refs)
         for r in rows:
@@ -465,7 +477,8 @@ def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
                 r.update(sure=True, why='a pointer field of a table printf decodes')
         carve(doc, rows)
     retarget(doc, rows)
-    access.pad(doc, ready, refs, {(r['segment'], int(r[k], 16)) for r in rows for k in ('address', 'target')})
+    access.pad(doc, ready, refs, {(r['segment'], int(r[k], 16)) for r in rows for k in ('address', 'target')
+                                  if k == 'address' or r['target_kind'] != 'bss'})
     # a later pass can give a pointer's target its first row; list that pointer, too late to decide any type
     rows += [r for r in pointers.find(an, doc, alone)[0] if (r['segment'], int(r['address'], 16)) not in words]
     rows.sort(key=lambda r: (r['segment'], int(r['address'], 16)))

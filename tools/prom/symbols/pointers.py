@@ -11,7 +11,7 @@ loads it."""
 from bisect import bisect
 from collections import defaultdict
 
-from . import data_span, jumptables, prepare, settle, units
+from . import data_span, jumptables, prepare, settle, units, zerofill
 from .abi import effect
 from .binary import M64, MASK32, _ALU, _SHIFTS, _sx32
 from .bounds import _simm
@@ -145,13 +145,18 @@ def _value(img, i, wide):
     return img.words[i] << 32 | img.words[i + 1] if wide else img.words[i]
 
 
-def _target(img, v, wide, starts, rdata, span=None):
+def _target(img, v, wide, starts, rdata, span=None, bss=None):
     """(kind, row address, target address, fresh) of the routine start or data row the stored value v aims at, else None.
     With span (low, high), the unit's data and zero-filled data, a value that aims there outside every row is a data
-    target with no row yet: fresh is true and the row address is the target."""
+    target with no row yet: fresh is true and the row address is the target. bss is the zero-filled region after the
+    unit's bytes, where a value is a data target whether or not a row covers it."""
     if v <= 0x10000 or not _spelled(img, v, wide):
         return None
     off = img.locate(v)
+    at = _in_bss(img, v, bss)
+    if at is not None:
+        k = next((a for a, n in rdata if a <= at < a + n), None)
+        return 'data', at if k is None else k, at, k is None
     if off is None:
         at = v if v >> 32 == img.base >> 32 else None
         return ('data', at, at, True) if span and at is not None and span[0] <= at < span[1] else None
@@ -161,6 +166,14 @@ def _target(img, v, wide, starts, rdata, span=None):
     if k is not None:
         return 'data', k, img.base + off, False
     return ('data', img.base + off, img.base + off, True) if span and span[0] <= img.base + off < span[1] else None
+
+
+def _in_bss(img, v, bss):
+    """The unit's spelling of v when it lands in the zero-filled region bss, else None."""
+    if not bss:
+        return None
+    at = v if img.base >> 32 else bss[0] + (v & 0x1fffffff) - (bss[0] & 0x1fffffff)
+    return at if bss[0] <= at < bss[1] else None
 
 
 def _tables(order, cands, width):
@@ -213,12 +226,12 @@ def _records(order, cands, table):
     return out
 
 
-def find(an, doc, alone=False, fresh=None, tables=None, only=None):
+def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True):
     """(rows, left) for an analysed image and its code document: the sorted pointer rows, and counts of the words left
     out because they aim inside a routine but at no instruction of it ({'inside a routine': n}). only is one settled
     Image to read instead of the image's units. With a list as fresh, a word that aims at the unit's data outside every data
     row is a candidate too; the ones that are sure add (segment, address) of their target to it, and the others are left
-    out ({'at no data row': n}). The switch tables the routines index and jump through (jumptables.py) give a sure row for
+    out ({'at no data row': n}); one into the zero-filled memory after the unit's bytes is listed as 'bss' either way, unless zeroed is False. The switch tables the routines index and jump through (jumptables.py) give a sure row for
     each entry, aimed at a routine start or, as a label, inside the
     routine; with a list as tables, each one's (segment, address, size, width) is added to it."""
     rows, left = [], defaultdict(int)
@@ -238,6 +251,7 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None):
         block = jumptables.blocks([(int(f['address']['address'], 16) // 4 - img.base // 4, (int(f['address']['address'], 16) + int(f['size'], 16)) // 4 - img.base // 4,
                                     f.get('kind') == 'tail') for f in doc['functions'] if f['address']['segment'] == seg and f.get('size')])
         rdata = sorted((int(r['address']['address'], 16), int(r['size'], 16)) for r in doc.get('data', []) if r['address']['segment'] == seg)
+        bss = zerofill.region(img, funcs) if zeroed else None
         span = data_span(an, img, seg, img.base + max((s + z for s, z in funcs), default=0)) if fresh is not None else None
         entry = {s // 4 for s in starts}
         executed = img.flow.learn([(s // 4, (s + z) // 4) for s, z in funcs], entry, block)
@@ -263,13 +277,15 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None):
                     entry.setdefault(t['address'] - img.base + k * width, (k, t, s, v, to))
                 if tables is not None:
                     tables.append((seg, t['address'], t['count'] * width, width))
-        cands = {}
+        cands, extra = {}, set()      # extra: the candidates that aim into the zero-filled region
         for i in range(0, len(img.words) - step + 1, step):
             if 4 * i in entry:
                 continue
             if i in executed or any(j in executed for j in range(i, i + step)):
                 continue
-            hit = _target(img, _value(img, i, wide), wide, starts, rdata, span)
+            hit = _target(img, _value(img, i, wide), wide, starts, rdata, span, bss)
+            if hit and _in_bss(img, _value(img, i, wide), bss) is not None:
+                extra.add(4 * i)
             if hit is None:
                 v = _value(img, i, wide)
                 off = img.locate(v) if v > 0x10000 and _spelled(img, v, wide) else None
@@ -283,9 +299,10 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None):
                 cands[4 * i] = (_value(img, i, wide), *hit[:3], hit[3])
         order = sorted(cands)
         # labels only add evidence: what the routine starts alone show still holds
-        plain = {o: c for o, c in cands.items() if c[1] != 'routine' or c[2] - img.base in starts}
+        plain = {o: c for o, c in cands.items() if o not in extra and (c[1] != 'routine' or c[2] - img.base in starts)}
         first_table = _tables(sorted(plain), plain, width)
-        table = {**first_table, **_tables(order, cands, width)}
+        known = {o: c for o, c in cands.items() if o not in extra}         # and so do values into bss
+        table = {**_tables(order, cands, width), **first_table, **_tables(sorted(known), known, width)}
         walked = {}     # a table walked by a stepping pointer: its entries from the first word up to the first that is no pointer
         for key, evs in used.items():
             if isinstance(key, tuple) and evs:
@@ -323,9 +340,10 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None):
                 if side is not None:
                     proof[off] = ['beside the sure pointer at %s' % _hex(img.base + side)]
         for off in order:
-            v, tk, row, _, new = cands[off]
+            v, tk, row, at, new = cands[off]
             addr, facts = img.base + off, proof[off]
-            if new and not facts:
+            into_bss = tk == 'data' and _in_bss(img, v, bss) is not None
+            if new and not facts and not into_bss:      # a value into bss is listed even with no row to name
                 left['at no data row'] += 1
                 continue
             near = (off - width in cands) + (off + width in cands)
@@ -340,11 +358,11 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None):
                 why = 'value is %s; the next word is a pointer too, but that is a run of two and no code loads it' % what
             else:
                 why = 'value is %s; no table around it and no code loads it' % what
-            if new:
+            if new and facts and fresh is not None:
                 fresh.append((seg, row))
             if tk == 'routine' and row - img.base not in starts:
                 tk, row = 'label', img.base + max(s for s, z in funcs if s < row - img.base < s + z)
-            rows.append({'segment': seg, 'address': _hex(addr), 'width': width, 'target': _hex(v), 'target_kind': tk, 'target_row': _hex(row),
+            rows.append({'segment': seg, 'address': _hex(addr), 'width': width, 'target': _hex(v), 'target_kind': 'bss' if into_bss else tk, 'target_row': _hex(row),
                          'sure': bool(facts), 'in_code': bool(pool[off // 4]), 'why': why})
         order_ = sorted(starts)
         for off, (k, t, home, v, to) in sorted(entry.items()):

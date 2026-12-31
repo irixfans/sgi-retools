@@ -61,6 +61,24 @@ def run():
     return rows, at, rep, json.loads(out['blob.img.code.json'])
 
 
+class Bss(unittest.TestCase):
+    def test_a_pointer_into_the_memory_the_code_clears_past_the_image_is_bss_and_only_evidence_makes_it_sure(self):
+        def items(end):
+            return [*main_calling('start'), ('label', 'start'), *push(), ('la', 4, 'end'), ('jal', 'clear'), addiu(5, 0, 0x100), *pop(),
+                    ('label', 'clear'), i_type(0x2b, 4, 0, 0), JR_RA, NOP,
+                    *[NOP] * 8,
+                    ('label', 'table'), end + 4, end + 12, end + 20, *[0] * 18,
+                    ('label', 'lone'), end + 0x40, *[0] * 18,
+                    ('label', 'past'), end + 0x100, 0, ('label', 'end')]
+        end = BASE + assemble(items(0))[1]['end']
+        data, at = assemble(items(end))
+        out, _ = build.build(data, 'blob.img', None, [], None)
+        rows = json.loads(out['blob.img.pointers.json'])
+        validate_pointers(rows)
+        got = {int(r['address'], 16) - BASE: (r['target_kind'], r['sure']) for r in rows if int(r['target'], 16) >= end}
+        self.assertEqual(got, {**{at['table'] + 4 * n: ('bss', True) for n in range(3)}, at['lone']: ('bss', False)})
+
+
 class Pointers(unittest.TestCase):
     def setUp(self):
         self.rows, self.at, self.rep, self.code = run()
