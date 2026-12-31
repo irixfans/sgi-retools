@@ -8,6 +8,7 @@ public class BudgetOptionsProbe extends GhidraScript {
         DecompileOptions options = di.getOptions();
         try (PrintWriter out = new PrintWriter(getScriptArgs()[0])) {
             out.println("respectReadOnly\t" + (options != null && options.isRespectReadOnly()));
+            out.println("maxBadData\t" + (options == null ? 0 : options.getMaxBadData()));
         }
         di.dispose();
     }

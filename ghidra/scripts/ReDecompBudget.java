@@ -22,6 +22,9 @@ public final class ReDecompBudget {
     public static final int MAX_PAYLOAD_MB = DecompileOptions.SUGGESTED_MAX_PAYLOAD_BYTES;
     public static final int MAX_JUMPTABLE_ENTRIES = DecompileOptions.SUGGESTED_MAX_JUMPTABLE_ENTRIES;
 
+    // Ghidra gives up after 4, which a few branches into delay slots already exceed.
+    private static final int MAX_BAD_DATA = 64;
+
     // The decompiler reports what it could not trust as block comments in the C it prints.
     private static final Pattern WARNING = Pattern.compile(
         "/\\*\\s*((?:WARNING|Warning|Unable|Could not|Bad instruction|Control flow|Removing unreachable|Restart)[^*]*(?:\\*(?!/)[^*]*)*)\\*/");
@@ -63,6 +66,7 @@ public final class ReDecompBudget {
         options.setMaxInstructions(maxInstructions);
         options.setMaxPayloadMBytes(maxPayloadMb);
         options.setMaxJumpTableEntries(maxJumpTableEntries);
+        options.setMaxBadData(MAX_BAD_DATA);
         di.setOptions(options);
         return di.openProgram(program) ? di : null;
     }
