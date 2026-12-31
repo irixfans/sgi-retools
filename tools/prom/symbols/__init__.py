@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+from bisect import bisect
 from collections import Counter
 
 from . import abi as evidence
@@ -183,8 +184,24 @@ def entry_offsets(img, roles):
     return out
 
 
-def split_at(img, funcs, entries):
-    """funcs with a routine starting at each offset of entries that holds code."""
+def jumped(img, funcs):
+    """Byte offsets where a j from one routine lands inside another: a shared tail that needs an entry of its own."""
+    words, out = img.words, set()
+    spans = sorted((f.start, f.start + f.size) for f in funcs)
+    starts = [s for s, _ in spans]
+    for s, e in spans:
+        for i in range(s // 4, e // 4):
+            to = img.offset28((words[i] & 0x3ffffff) << 2, 4 * i) if words[i] >> 26 == 2 else None
+            if to is None or to % 4 or s <= to < e or not to or _transfers(words[to // 4 - 1]):
+                continue
+            k = bisect(starts, to) - 1
+            if k >= 0 and starts[k] < to < spans[k][1]:
+                out.add(to)
+    return out
+
+
+def split_at(img, funcs, entries, tail=False):
+    """funcs with a routine starting at each offset of entries that holds code; tail marks the new ones."""
     out = {f.start: f for f in funcs}
     for at in sorted(entries):
         if at in out or at % 4:
@@ -197,7 +214,7 @@ def split_at(img, funcs, entries):
             end = home + out[home].size
             out[home] = binary._scan(img, home // 4, at // 4)._replace(tail=out[home].tail)
         if end > at:
-            out[at] = binary._scan(img, at // 4, end // 4)
+            out[at] = binary._scan(img, at // 4, end // 4)._replace(tail=tail)
     return [out[s] for s in sorted(out)]
 
 
@@ -294,6 +311,7 @@ def code_document(an, file, idx, revision, load=None, board=None, fixes=(), fact
         funcs = enter_pointed(an, img, funcs, unit.segment, alone)
         entries = entry_offsets(img, roles.get(unit.segment, {}))
         funcs = split_at(img, funcs, entries)       # after matching, so no other routine's name moves
+        funcs = split_at(img, funcs, jumped(img, funcs), tail=True)
         if img.vector_slots and img.vector_slots[0][0] == 0:      # the table at the head is a run of vector slots, no routine
             funcs = [f for f in funcs if f.start]
             vectors += layout.vector_rows(img, unit.segment)

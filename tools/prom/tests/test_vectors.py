@@ -12,8 +12,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import analyze  # noqa: E402
 from prom.schema import validate  # noqa: E402
-from prom.symbols import binary, code_document, source, vector_roles  # noqa: E402
-from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, pop, push  # noqa: E402
+from prom.symbols import binary, code_document, jumped, source, split_at, vector_roles  # noqa: E402
+from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, pop, push, unit  # noqa: E402
 
 SLOTS = 6
 
@@ -69,6 +69,14 @@ class Vectors(unittest.TestCase):
         self.assertEqual((rows[at['halt']], rows[at['down']]), (('Halt', '0x4'), ('PowerDown', '0xc')))
         _, doc, _, _ = doc_of(items, roles={'other': roles['image']})      # another unit's vector is not this one's
         self.assertNotIn('Halt', [f.get('name') for f in doc['functions']])
+
+    def test_a_jump_into_the_middle_of_another_routine_gets_a_tail_entry_there(self):
+        items = [('label', 'main'), *push(), ('jal', 'other'), NOP, ('jal', 'stub'), NOP, *pop(), ('label', 'other'), addiu(T0, 0, 1), ('label', 'body'),
+                 addiu(T0, T0, 1), JR_RA, NOP, ('label', 'stub'), ('j', 'body'), NOP, *[NOP] * 4]
+        img, spans, at = unit(items, ('main', 'other', 'stub'))
+        funcs = binary.analyse(img, [s for s, _ in spans])
+        got = {f.start: (f.size, f.tail) for f in split_at(img, funcs, jumped(img, funcs), tail=True)}
+        self.assertEqual((got[at['other']], got[at['body']]), ((4, False), (12, True)))
 
 
 if __name__ == '__main__':
