@@ -48,7 +48,8 @@ pub struct Recorder {
 /// Registers are read afresh every time. On an O2 the boot ROM among them is ordinary memory; a 64-bit machine's
 /// are what it reaches uncached in IO space, as the checker has it.
 fn device(wide: bool, address: u64) -> bool {
-    if wide {
+    // a 64-bit image in the compatibility segments reads devices through KSEG1
+    if wide && address >> 32 != 0xffff_ffff {
         return address >> 62 == 0b10 && address >> 59 & 7 == 2 && address >> 57 & 3 != 3;
     }
     let physical = address & 0x1fff_ffff;
@@ -236,5 +237,15 @@ mod tests {
         assert_eq!(call.args, [1, 2, 3, 4, 5, 6, 7, 8]);
         let reads: Vec<_> = call.reads.iter().map(|x| (x.address, x.value)).collect();
         assert_eq!(reads, [(UALIAS, 1), (SP + 8, 2), (UALIAS, 1)]);
+    }
+
+    #[test]
+    fn a_64_bit_routine_reads_devices_through_sign_extended_kseg1() {
+        const IOC3: u64 = 0xffff_ffff_bf60_0000;
+        let mut r = Recorder::new(true);
+        r.enter(0xffff_ffff_bfc0_0000, 0x40, &[0; 8], 0xa800_0000_0120_0000, 0);
+        r.access(0xffff_ffff_bfc0_0000, false, IOC3, 4, 1);
+        r.access(0xffff_ffff_bfc0_0000, false, IOC3, 4, 1);
+        assert_eq!(r.take(true).remove(0).reads.len(), 2);
     }
 }
