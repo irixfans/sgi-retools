@@ -204,6 +204,17 @@ class Walks(unittest.TestCase):
         self.assertNotIn(PROM + 8, walk.call_args.args[3])
 
 
+class CutStrings(unittest.TestCase):
+    def test_a_walk_s_own_pointer_does_not_leave_its_short_string_one_byte_long(self):
+        i = img([0, struct.unpack('>I', b'A3\0\0')[0], 0])
+        doc = {'functions': [{'address': {'segment': 'seg', 'address': '0x%x' % PROM}, 'size': '0x4'}], 'data': []}
+        walk = {(PROM + 4, 1, 1, False)}, {PROM + 4, PROM + 5}
+        with mock.patch.object(access, 'gather', return_value=(set(), set(), None)), \
+                mock.patch('prom.symbols.pointsto.gather', return_value=walk):
+            access.apply(doc, [(i.unit, i)], {}, follow=True)
+        self.assertEqual(shapes(doc['data']), [(4, 'char[4]')])
+
+
 class Formats(unittest.TestCase):
     def test_a_decoded_object_replaces_byte_rows_and_leaves_typed_ones(self):
         i = img([0] * 8)

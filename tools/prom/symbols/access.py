@@ -368,6 +368,19 @@ def _runs(found, lo, hi):
     return [tuple(x) for x in out]
 
 
+def _cut_strings(img, uses, starts, targets):
+    """Word slots holding a short string that a byte walk reads, where only the walk's own advanced pointer (targets)
+    lands inside: that is no object's start, and would leave the string one byte long."""
+    out, wide = [], {x for a, _, width, _ in uses if width > 1 for x in range(a, a + width)}
+    for a in sorted({a for a, stride, width, _ in uses if stride == width == 1 and not a % 4}):
+        word = img.data[a - img.base:a - img.base + 4]
+        inner = range(a + 1, a + 4)
+        if not wide & {a, *inner} and len(word) == 4 and word[0] and not word[-1] and _texts(word) and not any(word[word.index(0):]) \
+                and any(x in targets for x in inner) and not any(x in starts for x in inner):
+            out.append(a)
+    return out
+
+
 def _join_rows(rows, starts):
     """One table from placeholder rows that abut, agree in width and have no object starting between them."""
     out = []
@@ -469,18 +482,22 @@ def apply(doc, ready, refs, pointed=(), declared=None, follow=False):
         lo, hi = max(a + z for a, z, _ in funcs), img.base + img.size
         # with follow, pointed are the pointer words: fields of records a walk runs across, not where objects start
         edges = sorted(bases | {a for s, a in pointed if s == seg and not (follow and img.derived)} | {span(r)[0] for r in mine if r['name_kind'] != 'placeholder'} | {hi})
-        shut = set()
+        shut, cut = set(), []
         edges = sorted(set(edges) | {span(r)[0] for r in mine if r['type'].startswith('char[')})        # a walk ends at text
         for r in mine:
             if r['name_kind'] == 'own' or r['type'].startswith(KEPT):
                 shut.update(range(*span(r)))
         if follow:
             uses, targets = pointsto.gather(img, funcs, lo, edges, block)
+            cut = _cut_strings(img, uses, edges, targets)
             edges = sorted(set(edges) | targets)
             shut.update(x for r in mine if r.get('accessed') for x in range(*span(r)))
             shut.update(x for s, a in pointed if s == seg for x in range(a, a + 4))
+        covered = {x for r in mine for x in range(*span(r))}
+        cut = [a for a in cut if not any(x in shut or x in covered for x in range(a, a + 4))]
+        shut.update(x for a in cut for x in range(a, a + 4))
         found = items(uses, lo, hi, edges, lambda a, w: any(x in shut for x in range(a, a + w)))
-        out, covered = [], set()
+        out = []
 
         def row(a, size, typ, name, kind, accessed):
             n = size // next(w for w, t in TYPES.items() if t == typ)
@@ -492,9 +509,11 @@ def apply(doc, ready, refs, pointed=(), declared=None, follow=False):
             if accessed:
                 r['accessed'] = True
             out.append(r)
-        for r in mine:
-            a, e = span(r)
-            covered.update(range(a, e))
+        for a in cut:
+            flag = refs[seg].writable(a, 4, True) if seg in refs else None
+            r = {'address': {'segment': seg, 'address': '0x%x' % a}, 'size': '0x4', 'type': 'char[4]', 'name': 'str_%08x' % a,
+                 'name_kind': 'placeholder'}
+            out.append(r if flag is None else dict(r, writable=flag))
         for r in mine:
             a, e = span(r)
             typ = r['type'].partition('[')[0]
