@@ -436,3 +436,20 @@ fn a_pointer_parameter_that_only_steps_itself_is_not_device_memory() {
     let text = rewrite(&unit, &rules, 0x8100_0000).unwrap().text;
     assert!(!text.contains("bus::"), "{text}");
 }
+
+#[test]
+fn a_routine_with_unaligned_instructions_takes_unaligned_pointers() {
+    let body = "let mut p: *mut u64 = a1 as *mut u64; *p.offset(1 as isize) = *p; *p |= *(a0 as *mut uint) as u64; return 0;";
+    let unit = format!("{HEAD}#[no_mangle]\npub unsafe extern \"C\" fn f(a0: ::core::ffi::c_int, a1: uint) -> ::core::ffi::c_int {{ {body} }}\n");
+    let mut rules = Rules::parse(RULES).unwrap();
+    rules.merge("format = 1\n[unaligned]\n\"0x81000000\" = [64]\n").unwrap();
+    let text = |at| rewrite(&unit, &rules, at).unwrap().text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" .", ".");
+    let t = text(0x8100_0000);
+    has(&t, "#[repr(C, packed)]");
+    has(&t, "read_volatile(p.cast::<Unaligned<u64>>()).0");
+    has(&t, "write_volatile( p.offset(1 as isize).cast::<Unaligned<u64>>(),");
+    has(&t, "write_volatile( __at.cast::<Unaligned<u64>>(), Unaligned(");
+    // a width the routine has no unaligned instruction for stays as it was, as does another routine
+    has(&t, "read_volatile(arg0 as *mut u32)");
+    assert!(!text(0x8100_0100).contains("Unaligned"));
+}

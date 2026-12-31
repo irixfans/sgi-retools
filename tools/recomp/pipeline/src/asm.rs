@@ -65,6 +65,20 @@ pub fn fall_through_alias_jumps(code: &mut [u8], base: u64) -> Vec<u64> {
     patched
 }
 
+/// The `[unaligned]` rules: the routines with `lwl`, `ldl` and the like, whose pointers Ghidra shows as ordinary ones.
+pub fn unaligned_rules(image: &Image, routines: &[(u64, u64)]) -> String {
+    let mut out = "\n[unaligned]\n".to_owned();
+    for &(address, size) in routines {
+        let has = |ops: &[u32]| (0..size / 4).filter_map(|i| image.word(address + 4 * i)).any(|w| ops.contains(&fields(w).0));
+        // lwl, lwr, swl, swr; then ldl, ldr, sdl, sdr
+        let widths: Vec<u32> = [(32, [0x22, 0x26, 0x2a, 0x2e]), (64, [0x1a, 0x1b, 0x2c, 0x2d])].iter().filter(|(_, ops)| has(ops)).map(|w| w.0).collect();
+        if !widths.is_empty() {
+            out += &format!("\"{address:#x}\" = {widths:?}\n");
+        }
+    }
+    out
+}
+
 /// The general register an integer instruction writes.
 fn written(w: u32) -> Option<u32> {
     let (op, _, rt) = fields(w);
@@ -518,6 +532,15 @@ fn string(image: &Image, at: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routines_with_unaligned_instructions_are_listed_with_their_widths() {
+        // ldl v0,0(a0); ldr v0,7(a0) | swr v0,3(a1) | ld v0,0(a0)
+        let words: [u32; 4] = [0x6882_0000, 0x6c82_0007, 0xb8a2_0003, 0xdc82_0000];
+        let image = Image { spans: vec![(0x1000, words.iter().flat_map(|w| w.to_be_bytes()).collect())] };
+        let rules = unaligned_rules(&image, &[(0x1000, 8), (0x1008, 4), (0x100c, 4)]);
+        assert_eq!(rules, "\n[unaligned]\n\"0x1000\" = [64]\n\"0x1008\" = [32]\n");
+    }
 
     #[test]
     fn a_caller_reading_v1_after_a_call_means_a_pair() {

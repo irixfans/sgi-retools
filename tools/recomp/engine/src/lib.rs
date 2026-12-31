@@ -139,11 +139,19 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     // the parameters have their new names by now
     let renamed = environment(&file, &function, rules.pointer_bits);
     tidy::Unchecked(&renamed).visit_block_mut(&mut function.block);
-    let mut volatile =
-        volatile::Volatile { env: &renamed, access64: rules.access64.as_ref(), device: rules.device_memory.as_ref(), locals: BTreeSet::new(), left: BTreeSet::new() };
+    let mut volatile = volatile::Volatile {
+        env: &renamed,
+        access64: rules.access64.as_ref(),
+        device: rules.device_memory.as_ref(),
+        unaligned: rules.unaligned.get(&address).map_or(&[], Vec::as_slice),
+        locals: BTreeSet::new(),
+        left: BTreeSet::new(),
+        packed: false,
+    };
     volatile.device_locals(&function.block);
     volatile.visit_block_mut(&mut function.block);
     left.extend(volatile.left);
+    let packed = volatile.packed;
     for attributes in rules.attributes.iter().filter(|a| (a.start..a.end).contains(&address)).take(1) {
         for line in &attributes.lines {
             let line = line.replace("{offset:05x}", &format!("{:05x}", address - attributes.offset_from));
@@ -152,6 +160,9 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
         }
     }
     file.items[at] = Item::Fn(function);
+    if packed {
+        file.items.insert(at, volatile::unaligned_type());
+    }
     if let Some(frame) = frame {
         file.items.insert(at, frame);
     }

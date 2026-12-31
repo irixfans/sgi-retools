@@ -23,6 +23,8 @@ pub struct Rules {
     pub cp0: Cp0,
     pub access64: Option<Access64>,
     pub device_memory: Option<DeviceMemory>,
+    /// Routine start to the access widths it has unaligned instructions for.
+    pub unaligned: BTreeMap<u64, Vec<u32>>,
     pub attributes: Vec<Attributes>,
     /// `[[struct]]` rules are read but not applied yet.
     pub structs: usize,
@@ -109,6 +111,8 @@ struct File {
     cp0: Option<FileCp0>,
     access64: Option<Access64>,
     device_memory: Option<DeviceMemory>,
+    #[serde(default)]
+    unaligned: BTreeMap<String, Vec<u32>>,
     #[serde(default)]
     attributes: Vec<FileAttributes>,
 }
@@ -274,6 +278,9 @@ impl Rules {
             self.symbols.push((hex(&s.start)?, hex(&s.size)?));
         }
         self.privileged.extend(file.privileged);
+        for (address, widths) in file.unaligned {
+            self.unaligned.insert(hex(&address)?, widths);
+        }
         self.access64 = file.access64.or_else(|| self.access64.take());
         self.device_memory = file.device_memory.or_else(|| self.device_memory.take());
         if let Some(cp0) = file.cp0 {
