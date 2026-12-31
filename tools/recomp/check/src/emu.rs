@@ -161,6 +161,8 @@ pub struct Trace {
     pub texts: HashMap<u64, Vec<u8>>,
     /// Bytes left written in memory outside the stack.
     pub ram: BTreeMap<u64, u8>,
+    /// What each of them held before the first store, where that is known.
+    pub before: BTreeMap<u64, u8>,
 }
 
 /// splitmix64: the same inputs give the same bytes on both sides.
@@ -558,7 +560,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let e = |x| anyhow!("unicorn: {x:?}");
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | if side.little.is_some() { Mode::LITTLE_ENDIAN } else { Mode::BIG_ENDIAN }).map_err(e)?;
     uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
-    let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), device: Vec::new(), uncached: BTreeSet::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new() };
+    let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), device: Vec::new(), uncached: BTreeSet::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new(), before: BTreeMap::new() };
     let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new(), uncached: None }));
     let mut loaded = Vec::new();
     {
@@ -666,6 +668,13 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             }
             s.trace.device.push(Access { write, address: phys, size, value });
         } else if write {
+            // the hook runs ahead of the store; a little-endian side's memory is not in address order
+            let mut held = vec![0; size.min(8)];
+            if !s.little && uc.mem_read(phys, &mut held).is_ok() {
+                for (i, byte) in held.into_iter().enumerate() {
+                    s.trace.before.entry(phys + i as u64).or_insert(byte);
+                }
+            }
             for (i, byte) in value.to_be_bytes()[8 - size.min(8)..].iter().enumerate() {
                 s.trace.ram.insert(phys + i as u64, *byte);
             }
@@ -857,6 +866,11 @@ fn same_accesses(original: &[Access], rewrite: &[Access]) -> bool {
         })
 }
 
+/// The byte at `at` once `side` is done: a store of what memory already held changes nothing.
+fn left<'a>(side: &'a Trace, other: &'a Trace, at: u64) -> Option<&'a u8> {
+    side.ram.get(&at).or_else(|| other.before.get(&at))
+}
+
 /// The lowest written byte that differs, where two stored stack addresses, or pointers to the same text,
 /// count as equal.
 fn first_write_apart(before: &Trace, after: &Trace) -> Option<u64> {
@@ -864,7 +878,7 @@ fn first_write_apart(before: &Trace, after: &Trace) -> Option<u64> {
     let text = |at: u64| word(original, at).zip(word(rewrite, at)).is_some_and(|(a, b)| same_text(before, after, a, b));
     let stack = |ram: &BTreeMap<u64, u8>, at: u64| word(ram, at).is_some_and(stack_address);
     let keys = original.keys().chain(rewrite.keys());
-    keys.filter(|&&k| original.get(&k) != rewrite.get(&k) && !(stack(original, k & !3) && stack(rewrite, k & !3)) && !text(k & !3)).min().copied()
+    keys.filter(|&&k| left(before, after, k) != left(after, before, k) && !(stack(original, k & !3) && stack(rewrite, k & !3)) && !text(k & !3)).min().copied()
 }
 
 impl Trace {

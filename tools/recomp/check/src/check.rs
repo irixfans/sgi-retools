@@ -478,6 +478,16 @@ mod tests {
     }
 
     #[test]
+    fn a_store_of_what_memory_already_holds_is_no_difference() {
+        // jr ra; nop
+        let code = [0x03e0_0008, 0];
+        let unit = |flip: u32| format!("#[no_mangle]\npub unsafe extern \"C\" fn caller() {{ let p = 0x8020_0000u32 as *mut u32; core::ptr::write_volatile(p, core::ptr::read_volatile(p) ^ {flip}); }}\n");
+        let checked = |flip, tag| verdict_of(None, &code, &[], &unit(flip), tag, &Extra::default());
+        assert_eq!(checked(0, "same-store"), Verdict::Pass);
+        assert!(matches!(checked(1, "new-store"), Verdict::Differs(c, _) if c == "memory writes"));
+    }
+
+    #[test]
     fn pointers_to_the_same_text_are_the_same_result() {
         // lui v0,0x8100; addiu v0,v0,24; sw v0,0(a0); jr ra; nop; nop; then "hello"
         let code = [0x3c02_8100, 0x2442_0018, 0xac82_0000, 0x03e0_0008, 0, 0];
