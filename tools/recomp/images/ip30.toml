@@ -1,0 +1,11 @@
+# IP30 (Octane) PROM 4.17.
+abi = "n64"
+image = "ip30prom-4.17.bin"
+code_map = "software/firmware/ip30/generated/ip30prom-4.17.bin"
+# Its code and pointers are linked at 0x9fc00000; only the reset path runs at 0xbfc00000.
+cached = true
+# The first 2 GB of the uncached space its code uses, and the KSEG1 alias. The Origins' other spaces are not used.
+volatile = [
+    ["0x9000000000000000", "0x9000000080000000"],
+    ["0xffffffffa0000000", "0xffffffffbfc00000"],
+]
