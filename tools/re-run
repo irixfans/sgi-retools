@@ -165,9 +165,10 @@ if [ -n "$export" ]; then
     mkdir -p "$workspace/$job"
     export RE_NOTTY=1
     # ghidra-export.py is retools' own, next to this file, reached through the /opt/retools mount.
-    "$self" --workspace "$workspace" -- python3 /opt/retools/tools/ghidra-export.py prepare --job "$job" "$@" "$export" || exit $?
-    "$self" --workspace "$workspace" --ghidra -- sh "$job/ghidra.sh" || exit $?
-    exec "$self" --workspace "$workspace" -- python3 /opt/retools/tools/ghidra-export.py finish --job "$job"
+    keep=; [ -n "$prune" ] || keep=--no-prune-images
+    "$self" $keep --workspace "$workspace" -- python3 /opt/retools/tools/ghidra-export.py prepare --job "$job" "$@" "$export" || exit $?
+    "$self" $keep --workspace "$workspace" --ghidra -- sh "$job/ghidra.sh" || exit $?
+    exec "$self" $keep --workspace "$workspace" -- python3 /opt/retools/tools/ghidra-export.py finish --job "$job"
 fi
 
 if [ -n "$ghidra" ]; then
