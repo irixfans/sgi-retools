@@ -751,6 +751,42 @@ pub fn unsigned_halves(c: &str, code: &[u32]) -> String {
     out
 }
 
+/// Ghidra leaves the `f` off a constant, which makes C compute in double. A routine without double arithmetic
+/// has only single constants.
+pub fn single_constants(c: &str, code: &[u32]) -> String {
+    // any operation on doubles, or cvt.d
+    if code.iter().any(|w| w >> 26 == 17 && (w >> 21 & 31 == 17 || w >> 21 & 31 >= 16 && w & 63 == 33)) {
+        return c.to_owned();
+    }
+    let mut out = String::new();
+    let mut quote = None;
+    let mut rest = c;
+    while let Some(ch) = rest.chars().next() {
+        let mut end = ch.len_utf8();
+        if ch == '\\' {
+            end += rest[end..].chars().next().map_or(0, char::len_utf8);
+        } else if quote.is_some() || matches!(ch, '"' | '\'') {
+            quote = if quote.is_none() { Some(ch) } else { quote.filter(|q| *q != ch) };
+        } else if ch.is_ascii_alphanumeric() || ch == '_' {
+            // a number runs on through its point and the sign of its exponent, a name does not
+            let number = ch.is_ascii_digit() && !rest.starts_with("0x");
+            let inside = |(i, x): (usize, char)| {
+                x.is_ascii_alphanumeric() || x == '_' || number && (x == '.' || matches!(x, '+' | '-') && rest[..i].ends_with('e'))
+            };
+            end = rest.char_indices().find(|&at| !inside(at)).map_or(rest.len(), |(i, _)| i);
+            if number && rest[..end].contains(['.', 'e']) {
+                out.push_str(&rest[..end]);
+                out.push('f');
+                rest = &rest[end..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..end]);
+        rest = &rest[end..];
+    }
+    out
+}
+
 /// Ghidra calls the 64 bits of two o32 stack parameters `_a4`, C has only the words `a4` and `a5`.
 pub fn parameter_pairs(c: &str) -> String {
     let mut out = c.to_owned();
@@ -1229,6 +1265,17 @@ mod tests {
         let want = "void f(uint a4,uint a5)\n{\n  { ulonglong pair = g(a4,\n          a5); a4 = (uint)(pair >> 0x20); a5 = (uint)pair; }\n  x = CONCAT44(a4,a5);\n  y = b_a4;\n}\n";
         assert_eq!(parameter_pairs(c), want);
         assert_eq!(parameter_pairs("x = _a4;"), "x = _a4;");
+    }
+
+    #[test]
+    fn a_routine_of_single_floats_has_single_constants() {
+        let c = "x = (float)a1 * 4.656613e-10 - 0.5; s = \"0.5 1.0\"; y = 0x1e5 + 10 + a1.b2 + 1e+20;";
+        let want = "x = (float)a1 * 4.656613e-10f - 0.5f; s = \"0.5 1.0\"; y = 0x1e5 + 10 + a1.b2 + 1e+20f;";
+        // mul.s f0,f2,f4
+        assert_eq!(single_constants(c, &[0x4604_1002]), want);
+        // cvt.d.s f0,f2, then mul.d f0,f2,f4
+        assert_eq!(single_constants(c, &[0x4600_1021]), c);
+        assert_eq!(single_constants(c, &[0x4624_1002]), c);
     }
 
     #[test]
