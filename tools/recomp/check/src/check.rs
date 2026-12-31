@@ -9,7 +9,7 @@ use object::read::archive::ArchiveFile;
 use object::{Object, ObjectSection, ObjectSymbol};
 use unicorn_engine::Mips64CpuModel;
 
-use crate::emu::{Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, mix, plausible, keeps_data_in_fp, Trace, swap_doublewords};
+use crate::emu::{INSTRUCTIONS, REWRITE_INSTRUCTIONS, Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, mix, plausible, keeps_data_in_fp, Trace, swap_doublewords};
 use crate::unit::{self, Unit};
 
 /// The little-endian name of a big-endian target.
@@ -301,6 +301,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
     let fp_moves = keeps_data_in_fp(&body);
     let original = Side {
         little: None,
+        instructions: INSTRUCTIONS,
         abi: image.abi,
         cpu: image.cpu,
         segments: &image.segments,
@@ -317,6 +318,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         rewrite.segments.iter().map(|(at, b)| (*at & 0xffff_ffff)..(*at & 0xffff_ffff) + b.len() as u64).collect();
     let translated = Side {
         little: image.little.then_some(image.segments.len()),
+        instructions: REWRITE_INSTRUCTIONS,
         abi: image.abi,
         cpu: image.cpu,
         segments: &[image.segments.clone(), rewrite.segments].concat(),
@@ -342,7 +344,8 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         }
         let a = execute(&original, &case)?;
         if a.end == End::Limit && a.events() > 0 {
-            let b = run_rewrite(&translated, &case, &unit)?;
+            // on the original's own budget: with more, one that only gets further would leave nothing to compare
+            let b = run_rewrite(&Side { instructions: INSTRUCTIONS, body: translated.body.clone(), ..translated }, &case, &unit)?;
             // a rewrite that gets out may only have spent fewer instructions on the same long loop
             if matches!(b.end, End::Returned(..)) {
                 continue;
@@ -484,6 +487,14 @@ mod tests {
         let code = [0x03e0_0008, 0x2402_0000];
         let unit = "#[no_mangle]\npub unsafe extern \"C\" fn caller() -> u32 { let mut i = 0u32; while i < 20_000 { i = core::hint::black_box(i + 1); } 0 }\n";
         assert_eq!(verdict_of(None, &code, &[], unit, "slow", &Extra::default()), Verdict::Pass);
+    }
+
+    #[test]
+    fn a_long_loop_neither_side_finishes_in_time_is_still_compared() {
+        // move s0,ra; jal helper; nop; li t0,0x7fff; 1: bnez t0,1b; addiu t0,-1; jr s0; nop
+        let code = [0x03e0_8025, 0x0c40_0400, 0, 0x2408_7fff, 0x1500_ffff, 0x2508_ffff, 0x0200_0008, 0];
+        let body = "helper(x); let mut i = 0u32; while i < 0x7fff { i = core::hint::black_box(i + 1); } 0";
+        assert_eq!(verdict_on(&code, &[], body, "long-loop", &Extra::default()), Verdict::PassPrefix);
     }
 
     #[test]
