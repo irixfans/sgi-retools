@@ -326,14 +326,15 @@ fn words(functions: &[Function], word: impl Fn(u64) -> Option<u32>) -> Result<Ha
         .collect()
 }
 
-/// Each routine's C by address, `char` made unsigned where the routine never sign-extends one. Its own
+/// Each routine's C by address, `char` made unsigned where the routine never sign-extends one, signed where it is ordered. Its own
 /// definition and the header its callers are declared with both come from this.
 fn sources<'a>(functions: &'a [Function], words: &HashMap<&String, Vec<u32>>) -> HashMap<&'a String, String> {
     functions
         .iter()
         .filter_map(|f| {
             let words = words.get(&f.address).map_or(&[][..], |w| w);
-            Some((&f.address, unit::unsigned_halves(&unit::unsigned_chars(f.c.as_deref()?, words), words)))
+            let c = unit::signed_tests(f.c.as_deref()?);
+            Some((&f.address, unit::unsigned_halves(&unit::unsigned_chars(&c, words), words)))
         })
         .collect()
 }

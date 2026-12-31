@@ -644,6 +644,75 @@ pub fn unsigned_chars(c: &str, code: &[u32]) -> String {
     out
 }
 
+/// Ghidra orders a `char` against a character as signed, `cVar < '\0'` for a sign test. The build makes plain
+/// `char` unsigned, so those operands are cast.
+pub fn signed_tests(c: &str) -> String {
+    let mut operands = Vec::new();
+    for (at, op) in [" < ", " <= "].iter().flat_map(|op| c.match_indices(op)) {
+        let line = &c[c[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+        if line.replace("\\\"", "").matches('"').count() % 2 == 1 {
+            continue;
+        }
+        let after = at + op.len();
+        let range = if c[after..].starts_with('\'') {
+            operand_before(c, at)
+        } else if c[..at].ends_with('\'') {
+            after..operand_end(c, after)
+        } else {
+            continue;
+        };
+        // an operand Ghidra declares as a byte is compared unsigned there too
+        let name = c[range.clone()].trim_start_matches(['*', '(']).split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').next();
+        let byte = name.filter(|n| !n.is_empty()).is_some_and(|n| {
+            ["byte ", "byte *", "uchar ", "uchar *"].iter().any(|ty| c.contains(&format!(" {ty}{n};")))
+        });
+        if !byte {
+            operands.push(range);
+        }
+    }
+    operands.sort_by_key(|r| r.start);
+    let mut out = c.to_owned();
+    for range in operands.into_iter().rev() {
+        let cast = format!("(signed char)({})", &c[range.clone()]);
+        out.replace_range(range, &cast);
+    }
+    out
+}
+
+/// The operand that ends at `end`, back to whatever binds more loosely than a comparison.
+fn operand_before(c: &str, end: usize) -> std::ops::Range<usize> {
+    let bytes = c.as_bytes();
+    let (mut start, mut depth) = (end, 0);
+    while start > 0 {
+        match bytes[start - 1] {
+            b')' | b']' => depth += 1,
+            b'(' | b'[' if depth > 0 => depth -= 1,
+            b'(' | b'[' | b'=' | b',' | b';' | b'?' | b':' | b'{' | b'}' if depth == 0 => break,
+            b'&' | b'|' if depth == 0 && start > 1 && bytes[start - 2] == bytes[start - 1] => break,
+            _ => {}
+        }
+        start -= 1;
+    }
+    let trimmed = c[start..end].trim_start();
+    let trimmed = trimmed.strip_prefix("return ").unwrap_or(trimmed);
+    end - trimmed.len()..end
+}
+
+fn operand_end(c: &str, start: usize) -> usize {
+    let bytes = c.as_bytes();
+    let mut depth = 0;
+    for (at, &b) in bytes.iter().enumerate().skip(start) {
+        match b {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' if depth > 0 => depth -= 1,
+            b')' | b']' | b',' | b';' | b'?' | b':' if depth == 0 => return at,
+            b' ' if depth == 0 && (bytes[at + 1..].starts_with(b"&&") || bytes[at + 1..].starts_with(b"||")) => return at,
+            _ => {}
+        }
+    }
+    bytes.len()
+}
+
 /// The same for halfwords: a routine with no `lh` and no shift that extends one only casts to `short` before
 /// widening because Ghidra takes a narrow argument to arrive sign-extended.
 pub fn unsigned_halves(c: &str, code: &[u32]) -> String {
@@ -795,6 +864,22 @@ mod tests {
 
     fn global(name: &str, address: &str, ty: &str, size: u64) -> Global {
         Global { name: name.into(), address: address.into(), ty: ty.into(), size }
+    }
+
+    #[test]
+    fn an_ordered_comparison_with_a_character_is_of_a_signed_one() {
+        for (c, want) in [
+            ("if (cStack_1 < '\\0') {", "if ((signed char)(cStack_1) < '\\0') {"),
+            ("if (*(char *)(iVar1 + 2) < '\\0') {", "if ((signed char)(*(char *)(iVar1 + 2)) < '\\0') {"),
+            ("if (((cVar1 < '\\x01') || ('?' < pcVar2[1]))) {", "if ((((signed char)(cVar1) < '\\x01') || ('?' < (signed char)(pcVar2[1])))) {"),
+            ("bVar1 = (char)uVar2 <= '\\0';", "bVar1 = (signed char)((char)uVar2) <= '\\0';"),
+            ("return x < '\\0';", "return (signed char)(x) < '\\0';"),
+            ("if (c == 'a') { printf(\"%d < 'b'\", c << '\\x01'); }", "if (c == 'a') { printf(\"%d < 'b'\", c << '\\x01'); }"),
+        ] {
+            assert_eq!(signed_tests(c), want);
+        }
+        let byte = "  byte *pbVar1;\n  if (*pbVar1 < 'a') {";
+        assert_eq!(signed_tests(byte), byte);
     }
 
     #[test]
