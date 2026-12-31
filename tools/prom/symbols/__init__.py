@@ -243,11 +243,11 @@ def analyse_unit(img, idx, symtab, segment='', fixes=()):
     return funcs, match.Matcher(idx, img, funcs).run(), own, found
 
 
-def enter_tails(funcs):
-    """(funcs, count): a shared tail that some routine calls is a routine of its own, entered at its first word by a call as
-    well as by the fall-through of the code before it, so it stops being a tail. A jump into it from another routine is
-    what makes it a shared tail and does not change that."""
-    called = {t for f in funcs for t in f.calls if t != f.start}
+def enter_tails(funcs, vectors=()):
+    """(funcs, count): a shared tail that some routine calls or a vector slot targets is a routine of its own, entered at its
+    first word from outside as well as by the fall-through of the code before it, so it stops being a tail. A jump into it
+    from another routine is what makes it a shared tail and does not change that."""
+    called = {t for f in funcs for t in f.calls if t != f.start} | {t for _, t in vectors}
     out = [f._replace(tail=False) if f.tail and f.start in called else f for f in funcs]
     return out, sum(a.tail != b.tail for a, b in zip(funcs, out))
 
@@ -324,6 +324,8 @@ def code_document(an, file, idx, revision, load=None, board=None, fixes=(), fact
         entries = entry_offsets(img, roles.get(unit.segment, {}))
         funcs = split_at(img, funcs, entries)       # after matching, so no other routine's name moves
         funcs = split_at(img, funcs, jumped(img, funcs), tail=True)
+        funcs, late = enter_tails(funcs, img.vector_slots)       # the splits above make new tails
+        promoted += late
         if img.vector_slots and img.vector_slots[0][0] == 0:      # the table at the head is a run of vector slots, no routine
             funcs = [f for f in funcs if f.start]
             vectors += layout.vector_rows(img, unit.segment)

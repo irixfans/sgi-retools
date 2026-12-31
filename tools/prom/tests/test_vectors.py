@@ -78,6 +78,14 @@ class Vectors(unittest.TestCase):
         got = {f.start: (f.size, f.tail) for f in split_at(img, funcs, jumped(img, funcs), tail=True)}
         self.assertEqual((got[at['other']], got[at['body']]), ((4, False), (12, True)))
 
+    def test_a_shared_tail_a_vector_slot_targets_is_a_routine(self):
+        items = [('j', 'reset'), NOP, *[('j', 'body'), NOP] * (SLOTS - 1), 0x61626364, 0x65666768, *[NOP] * 6, ('label', 'reset'), *push(), ('jal', 'other'), NOP,
+                 ('jal', 'stub'), NOP, *pop(), ('label', 'other'), addiu(T0, 0, 1), ('label', 'body'), addiu(T0, T0, 1), JR_RA, NOP,
+                 ('label', 'stub'), ('j', 'body'), NOP, *pop(), *pop(), *pop(), *[NOP] * 4]
+        _, doc, _, at = doc_of(items)
+        kinds = {int(f['address']['address'], 16) - BASE: f['kind'] for f in doc['functions']}
+        self.assertEqual(kinds[at['body']], 'function')
+
     def test_a_routine_that_dispatches_through_a_table_is_not_split(self):
         items = [('label', 'main'), *push(), ('jal', 'other'), NOP, ('jal', 'stub'), NOP, *pop(), ('label', 'other'), lw(T1, 0, T0),
                  T1 << 21 | 8, ('label', 'body'), addiu(T0, T0, 1), JR_RA, NOP, ('label', 'stub'), ('j', 'body'), NOP, *[NOP] * 4]
