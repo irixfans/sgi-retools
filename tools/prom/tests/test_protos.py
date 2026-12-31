@@ -487,6 +487,10 @@ class Accessed(unittest.TestCase):
         fact = {'segment': 'seg', 'address': hex(BASE), 'size': '0x4', 'type': 'char[4]', 'name': 'd', 'why': 'loaded with lbu'}
         self.assertEqual(protos.data_list([], ({}, [fact]), protos.Header(''))[0]['why'], 'loaded with lbu')
 
+    def test_a_data_fact_can_say_its_bytes_are_accessed(self):
+        fact = {'segment': 'seg', 'address': hex(BASE), 'size': '0x6', 'type': 'unsigned char[6]', 'name': 'd', 'accessed': True}
+        self.assertTrue(protos.data_list([], protos.load(protos.dump('ab', {}, [fact])), protos.Header(''))[0]['accessed'])
+
     def test_a_pointer_kept_in_memory_types_what_it_leads_to(self):
         items = [('label', 'main'), lui(T0, BASE >> 16), addiu(T0, T0, 0x120), lui(T1, (BASE >> 16) + 1), i_type(0x2b, T1, T0, 0),
                  ('jal', 'f'), NOP, *ret(),

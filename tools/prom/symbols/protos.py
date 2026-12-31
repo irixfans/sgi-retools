@@ -32,7 +32,7 @@ def load(text, sha256=None):
     if sha256 is not None and doc.get('sha256') != sha256:
         raise FactsError('facts are for image %s, not %s' % (doc.get('sha256'), sha256))
     fields = {'routine': {'segment', 'address', 'name', 'prototype', 'basis', 'confidence', 'why'},
-              'data': {'segment', 'address', 'size', 'type', 'name', 'why'},
+              'data': {'segment', 'address', 'size', 'type', 'name', 'why', 'accessed'},
               'type': {'type', 'access', 'grade', 'why'}}
     routines, data = {}, []
     for kind, rows in doc.items():
@@ -90,13 +90,13 @@ def dump(sha256, routines, data=(), types=()):
     """The text of a facts file for {(segment, address): record} and a list of [[data]] records, sorted by address so a
     rewrite changes only the rows that changed."""
     def row(kind, r, fields):
-        return '\n[[%s]]\n' % kind + ''.join('%s = %s\n' % (f, json.dumps(r[f]) if isinstance(r[f], str) else r[f])
+        return '\n[[%s]]\n' % kind + ''.join('%s = %s\n' % (f, json.dumps(r[f]) if isinstance(r[f], (str, bool)) else r[f])
                                               for f in fields if f in r)
     text = 'sha256 = "%s"\n' % sha256
     for (seg, addr), r in sorted(routines.items()):
         text += row('routine', dict(r, segment=seg, address='0x%x' % addr), ('segment', 'address', 'name', 'prototype', 'basis', 'confidence', 'why'))
     for r in sorted(data, key=lambda r: (r['segment'], int(r['address'], 16))):
-        text += row('data', r, ('segment', 'address', 'size', 'type', 'name', 'why'))
+        text += row('data', r, ('segment', 'address', 'size', 'type', 'name', 'why', 'accessed'))
     for r in types:
         text += row('type', r, ('type', 'access', 'grade', 'why'))
     return text
@@ -533,6 +533,8 @@ def data_list(stats, facts, header):
         flag = refs[seg].writable(a, n, t.startswith('char[')) if seg in refs else None
         if (seg, a) in hand and hand[seg, a][1].get('why'):
             row['why'] = hand[seg, a][1]['why']
+        if (seg, a) in hand and hand[seg, a][1].get('accessed'):
+            row['accessed'] = True
         rows.append(row if flag is None else dict(row, writable=flag))
     return rows
 
