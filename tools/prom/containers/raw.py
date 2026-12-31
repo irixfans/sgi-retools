@@ -5,6 +5,7 @@ from ..model import Segment
 
 NAME = 'raw'
 BOOT_ROM = 0xbfc00000       # where the CPU fetches after reset
+CACHED = 0x9fc00000         # the same ROM through kseg0
 MIN_SLOTS = 64
 
 
@@ -28,12 +29,19 @@ def vector_table(data):
     return end
 
 
+def link_base(data):
+    """Where the image is linked: the ROM's cached view when more of its words point there than at the uncached one."""
+    words = struct.unpack_from('>%dI' % (len(data) // 4), data)
+    cached, uncached = (sum(base <= w < base + len(data) for w in words) for base in (CACHED, BOOT_ROM))
+    return CACHED if cached > uncached else BOOT_ROM
+
+
 def unpack(data):
     seg = Segment('image', data, stored_length=len(data))
     end = vector_table(data)
     if end:
-        seg.load = seg.entry = BOOT_ROM
-        seg.default_regions = [{'name': 'vectors', 'address': BOOT_ROM, 'offset': 0, 'length': end, 'kind': 'vectors', 'grade': 'inferred'},
-                               {'name': 'code', 'address': BOOT_ROM + end, 'offset': end, 'length': len(data) - end, 'kind': 'code',
+        seg.load, seg.entry = link_base(data), BOOT_ROM
+        seg.default_regions = [{'name': 'vectors', 'address': seg.load, 'offset': 0, 'length': end, 'kind': 'vectors', 'grade': 'inferred'},
+                               {'name': 'code', 'address': seg.load + end, 'offset': end, 'length': len(data) - end, 'kind': 'code',
                                 'grade': 'inferred'}]
     return [seg], None

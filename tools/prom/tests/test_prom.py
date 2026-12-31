@@ -277,6 +277,10 @@ class BootHead(unittest.TestCase):
         self.assertEqual([(r['kind'], r['address'], r['offset'], r['length']) for r in seg.default_regions],
                          [('vectors', 0xbfc00000, 0, 0x3c0), ('code', 0xbfc003c0, 0x3c0, len(seg.data) - 0x3c0)])
 
+    def test_an_image_whose_own_pointers_use_the_cached_view_is_loaded_there_and_still_resets_uncached(self):
+        seg, = analyze(self.image() + struct.pack('>2I', 0x9fc00400, 0x9fc00404)).segments
+        self.assertEqual((seg.load, seg.entry, seg.default_regions[0]['address']), (0x9fc00000, 0xbfc00000, 0x9fc00000))
+
     def test_a_slot_that_is_no_jump_or_a_table_too_short_leaves_the_image_unplaced(self):
         broken = bytearray(self.image())
         broken[8 * 5:8 * 5 + 4] = struct.pack('>I', 0x24020001)

@@ -336,7 +336,7 @@ retools/tools/re-run --ghidra-export IMAGE --sgi-prom MANIFEST [--program NAME] 
   own, `<segment>-elf`, at the file's load address with its entry point, so its routines are found like those of the earlier
   images, which hold the file uncompressed.
 - A flat image that opens with a vector table (a reset slot that jumps just past it, every slot a `j` and `nop` into the boot ROM:
-  IP5, IP6, IP12, IP17, IP20, IP22/IP24 and IP30 PROMs) unpacks with load and entry `0xbfc00000` and two regions, the
+  IP5, IP6, IP12, IP17, IP20, IP22/IP24 and IP30 PROMs) unpacks with entry `0xbfc00000` and two regions, loaded at `0x9fc00000` when more of its words point there than at `0xbfc00000` and at `0xbfc00000` otherwise. They are the
   table and everything after it. The analysis of `publish` and `build` replaces those two with finer ones.
 - `publish` gives every image data rows.
 - `<family>/promkit.toml` in the published tree holds a family's settings. `prototypes = "derived"` gives an image of that family
