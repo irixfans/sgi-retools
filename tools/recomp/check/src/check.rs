@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use object::read::archive::ArchiveFile;
 use object::{Object, ObjectSection, ObjectSymbol};
 use unicorn_engine::Mips64CpuModel;
 
@@ -89,6 +90,7 @@ impl Extra {
         let rlib = dir.join("librecomp_rt.rlib");
         // its assembly saves and moves FPU registers, which the assembler refuses without one
         tool(rustc(abi, little, true).args(["--crate-type", "rlib", "--crate-name", "recomp_rt", "-o"]).arg(&rlib).arg(source))?;
+        any_float_abi(&rlib)?;
         Ok(Extra { runtime: Some(rlib), registers, data: HashMap::new() })
     }
 }
@@ -128,6 +130,24 @@ fn tool(command: &mut Command) -> Result<()> {
         bail!("{}", String::from_utf8_lossy(&out.stderr).lines().find(|l| l.contains("error")).unwrap_or("failed"));
     }
     Ok(())
+}
+
+/// Marks every member of `rlib` as fitting any float ABI: the linker otherwise refuses
+/// the runtime, built with the FPU, beside a unit built without it.
+fn any_float_abi(rlib: &Path) -> Result<()> {
+    let mut bytes = std::fs::read(rlib)?;
+    let mut fields = Vec::new();
+    for member in ArchiveFile::parse(&*bytes)?.members() {
+        let member = member?;
+        let Ok(object) = object::File::parse(member.data(&*bytes)?) else { continue };
+        let flags = object.section_by_name(".MIPS.abiflags").and_then(|s| s.file_range());
+        // fp_abi is the eighth byte of the section; 0 is Val_GNU_MIPS_ABI_FP_ANY
+        fields.extend(flags.map(|(at, _)| (member.file_range().0 + at + 7) as usize));
+    }
+    for at in fields {
+        bytes[at] = 0;
+    }
+    Ok(std::fs::write(rlib, bytes)?)
 }
 
 /// Where a global lives: at the address its `g_` name carries, or where the facts put a datum of that name.
@@ -648,7 +668,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // a runtime saves and restores floating-point registers in assembly
         let save = "core::arch::global_asm!(\".globl save_f0\\nsave_f0:\\n swc1 $f0, 0($4)\\n jr $31\");";
-        std::fs::write(dir.join("rt.rs"), format!("#![feature(asm_experimental_arch)]\n{save}\npub fn two() -> i32 {{ 2 }}\n")).unwrap();
+        std::fs::write(dir.join("rt.rs"), format!("#![feature(asm_experimental_arch)]\n{save}\n#[inline(never)]\npub fn two() -> i32 {{ 2 }}\n")).unwrap();
         std::fs::write(dir.join("regs.rs"), "pub const ONE: i32 = 1;\n").unwrap();
         let extra = Extra::build(Some(&dir.join("rt.rs")), Some(&dir.join("regs.rs")), Abi::O32, false, &dir).unwrap();
         let body = "helper(x.wrapping_add(crate::registers::ONE)).wrapping_add(recomp_rt::two())";
