@@ -466,6 +466,9 @@ def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
         carve(doc, rows)
     retarget(doc, rows)
     access.pad(doc, ready, refs, {(r['segment'], int(r[k], 16)) for r in rows for k in ('address', 'target')})
+    # a later pass can give a pointer's target its first row; list that pointer, too late to decide any type
+    rows += [r for r in pointers.find(an, doc, alone)[0] if (r['segment'], int(r['address'], 16)) not in words]
+    rows.sort(key=lambda r: (r['segment'], int(r['address'], 16)))
     final = dict(final, **{k: v for k, v in left.items() if k == 'at no data row'})
     if cut:
         final.update({'rows cut at %d bytes' % CAP: len(cut), 'bytes past a cut row': sum(cut)})

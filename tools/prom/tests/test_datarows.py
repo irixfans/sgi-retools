@@ -9,11 +9,12 @@ import os
 import struct
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import build  # noqa: E402
-from prom.symbols import binary, datarows  # noqa: E402
+from prom.symbols import access, binary, datarows  # noqa: E402
 from test_bounds import BASE, NOP, T0, T1, addiu, assemble, i_type, lw, main_calling, pop, push  # noqa: E402
 
 
@@ -84,6 +85,21 @@ class Rows(unittest.TestCase):
     def test_a_string_in_a_gap_gets_a_row(self):
         r = self.rows[BASE + self.at['pool']]
         self.assertEqual((r['type'], r['size']), ('char[7]', '0x7'))
+
+
+class LateRows(unittest.TestCase):
+    def test_a_pointer_whose_target_a_later_pass_rows_is_listed(self):
+        at = image()[1]
+        target, apply = BASE + at['orphan'], access.apply
+
+        def late(doc, *args, **kw):
+            apply(doc, *args, **kw)
+            if kw.get('follow'):
+                doc['data'].append({'address': {'segment': doc['data'][0]['address']['segment'], 'address': hex(target)},
+                                    'size': '0x4', 'type': 'char[4]', 'name': 'late', 'name_kind': 'placeholder'})
+        with mock.patch.object(access, 'apply', late):
+            ptrs = run()[1]
+        self.assertIn(hex(target), {r['target'] for r in ptrs})
 
 
 class Types(unittest.TestCase):
