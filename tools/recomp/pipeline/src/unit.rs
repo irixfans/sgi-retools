@@ -450,6 +450,21 @@ fn unsigned_bytes(c: &str) -> String {
     })
 }
 
+/// Ghidra means the signed minimum by `-0x80000000`, but C types that constant unsigned.
+fn minimum_integers(c: &str) -> String {
+    let minimums = [("-0x8000000000000000", "(-0x7fffffffffffffffLL - 1)"), ("-0x80000000", "(-0x7fffffff - 1)")];
+    minimums.iter().fold(c.to_owned(), |c, (literal, signed)| {
+        let mut parts = c.split(literal);
+        let mut out = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let longer = part.starts_with(|c: char| c.is_ascii_alphanumeric());
+            out.push_str(if longer { literal } else { signed });
+            out.push_str(part);
+        }
+        out
+    })
+}
+
 /// A PROM running in KSEG1 has KSEG0 addresses in its switch tables, and Ghidra labels the cases with the
 /// addresses it decompiled. Fold the value read into the labels' view.
 fn aliased_cases(c: &str) -> String {
@@ -734,7 +749,7 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     for id in CP0.iter().filter(|id| used.contains(*id) && !declared.contains(*id) && !ctx.signatures.contains_key(*id)) {
         out.push_str(&format!("extern volatile unsigned long long {id};\n"));
     }
-    let body = shared_arrays(subfields(&unsigned_bytes(c), &volatiles.iter().map(String::as_str).collect()));
+    let body = shared_arrays(subfields(&minimum_integers(&unsigned_bytes(c)), &volatiles.iter().map(String::as_str).collect()));
     if body.contains("GET3((") || body.contains("PUT3((") {
         out.push_str(THREE_BYTES);
     }
@@ -1044,6 +1059,15 @@ mod tests {
         // index labels are left as they are
         let c = "  switch(n) {\n  case 0x1:\n    break;\n  }\n";
         assert_eq!(aliased_cases(c), c);
+    }
+
+    #[test]
+    fn the_smallest_integers_stay_signed() {
+        let c = "if (-0x80000000 < a0 && b == -0x8000000000000000) x = y - 0x80000000; z = -0x800000001;";
+        assert_eq!(
+            minimum_integers(c),
+            "if ((-0x7fffffff - 1) < a0 && b == (-0x7fffffffffffffffLL - 1)) x = y - 0x80000000; z = -0x800000001;"
+        );
     }
 
     #[test]
