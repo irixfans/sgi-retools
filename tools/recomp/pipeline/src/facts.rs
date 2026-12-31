@@ -114,6 +114,17 @@ pub fn parse_code_map(text: &str) -> Result<(Vec<Routine>, Vec<Datum>)> {
         routines.push(Routine { address, size, name, prototype: f.prototype.clone() });
     }
     routines.sort_by_key(|r| r.address);
+    let mut end = 0;
+    // a second entry at a return's delay slot shares that instruction, which Ghidra cannot give two routines
+    routines.retain(|r| {
+        let shared = r.address + 4 == end;
+        if shared {
+            eprintln!("no routine for {} at {:#x}: it is the delay slot of the routine before", r.name, r.address);
+        } else {
+            end = r.address + r.size;
+        }
+        !shared
+    });
     for pair in routines.windows(2) {
         if pair[0].address + pair[0].size > pair[1].address {
             bail!("chips routines overlap: {} at {:#x} and {} at {:#x}", pair[0].name, pair[0].address, pair[1].name, pair[1].address);
@@ -272,6 +283,13 @@ mod tests {
     fn shared_tails_are_not_routines() {
         let text = map(&[row("0x1000", "0x10", ""), row("0x1010", "0x10", r#","kind":"tail""#)].join(","));
         assert_eq!(parse_code_map(&text).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn an_entry_at_another_routines_delay_slot_gets_no_routine() {
+        let text = map(&[row("0x1000", "0x14", ""), row("0x1010", "0x10", ""), row("0x1020", "0x10", "")].join(","));
+        let addresses: Vec<u64> = parse_code_map(&text).unwrap().0.iter().map(|r| r.address).collect();
+        assert_eq!(addresses, [0x1000, 0x1020]);
     }
 
     #[test]
