@@ -138,6 +138,9 @@ public class IrixJumpTables extends GhidraScript {
         Map<String, Long> val = new HashMap<>();
         long width = 4;
         Integer bound = null;
+        // the bound is the compare a branch tests; another may sit in its delay slot
+        Map<String, Integer> compared = new HashMap<>();
+        Integer tested = null;
         String idxReg = null;
         Long base = null;
         // o32 dispatch: the entry load carries the low half of the table address
@@ -195,7 +198,10 @@ public class IrixJumpTables extends GhidraScript {
                     }
                     val.remove(r[0].getName());
                     break; }
-                case "sltiu": if (s != null) { bound = (int) s.getUnsignedValue(); } break;
+                case "sltiu": if (r[0] != null && s != null) { bound = (int) s.getUnsignedValue(); compared.put(r[0].getName(), bound); } break;
+                case "beqz": case "bnez": case "beq": case "bne": case "beqzl": case "bnezl": case "beql": case "bnel":
+                    if (r[0] != null && compared.containsKey(r[0].getName())) tested = compared.get(r[0].getName());
+                    break;
                 case "lw": case "ld": {
                     if (r[0] == null) break;
                     // gp-relative slot read from the image
@@ -226,6 +232,7 @@ public class IrixJumpTables extends GhidraScript {
                     if (r[0] != null && writesDest) val.remove(r[0].getName());
             }
         }
+        if (tested != null) bound = tested;
         if (base == null || base == 0 || bound == null) {
             if (bound != null)
                 println("IrixJumpTables: " + f.getName() + " jr at " + jrAddr + ": bound " + bound
