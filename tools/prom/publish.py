@@ -15,7 +15,7 @@ import urllib.request
 from . import analyze, catalog, facts
 from .model import ContainerError, document, tool_revision
 from .schema import SchemaError, validate, validate_pointers, validate_routines
-from .symbols import code_document, corrections, datarows, kinds_by_segment, layout, linked_regions, pointers, promote_pointed_tails, protos, provenance, source, typeflow
+from .symbols import code_document, corrections, datarows, kinds_by_segment, layout, linked_regions, pointers, promote_pointed_tails, protos, provenance, source, typeflow, vector_roles
 
 ROOT = os.path.join('software', 'firmware')
 INDEX = 'generated-index.json'
@@ -120,7 +120,8 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     if not alone and any(k == 'data' for k, _ in fixes):
         raise PublishError('%s: [[data]] corrections are for a map made from the image alone; a parsed map states them in its facts' % name)
     types = protos.typed(protos.load_types(given[0]), parsed[1]) if parsed else []
-    code, stats = code_document(an, name, idx, '', None, row['board'], fixes, parsed[0] if parsed else ({}, []) if alone else None, alone)
+    code, stats = code_document(an, name, idx, '', None, row['board'], fixes, parsed[0] if parsed else ({}, []) if alone else None, alone,
+                                roles=vector_roles(prom['tables']))
     layout.apply(prom, kinds_by_segment(stats), {s.name for s in an.segments if s.default_regions})
     validate(prom)
     held = report = None

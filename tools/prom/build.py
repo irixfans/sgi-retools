@@ -12,7 +12,7 @@ from . import analyze, catalog, facts
 from .model import document
 from .publish import PublishError, forbidden_names, line_json, one, scan
 from .schema import validate, validate_pointers, validate_routines
-from .symbols import code_document, datarows, kinds_by_segment, layout, linked_regions, pointers, promote_pointed_tails, protos, protosrc, shipped, source
+from .symbols import code_document, datarows, kinds_by_segment, layout, linked_regions, pointers, promote_pointed_tails, protos, protosrc, shipped, source, vector_roles
 
 BANNER = '/* Generated from the image by promkit build. Fix the tool, not this file. */\n'
 
@@ -54,7 +54,8 @@ def build(data, name, row=None, trees=(), board=None, elfs=()):
     validate(prom)
     idx = source.build(*trees) if trees else source.Index().finish()
     board = board or (row['board'] if row else None)
-    code, stats = code_document(an, name, idx, '', None, board, (), ({}, []), alone=True)
+    code, stats = code_document(an, name, idx, '', None, board, (), ({}, []), alone=True,
+                                roles=vector_roles(prom['tables']))
     layout.apply(prom, kinds_by_segment(stats), {s.name for s in an.segments if s.default_regions})
     validate(prom)
     named = shipped.apply(an, code, elfs) if elfs else 0

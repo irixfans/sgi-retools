@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import analyze  # noqa: E402
 from prom.schema import validate  # noqa: E402
-from prom.symbols import binary, code_document, source  # noqa: E402
+from prom.symbols import binary, code_document, source, vector_roles  # noqa: E402
 from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, pop, push  # noqa: E402
 
 SLOTS = 6
@@ -58,6 +58,15 @@ class Vectors(unittest.TestCase):
     def test_a_unit_with_no_table_has_no_vectors_list(self):
         _, doc, _, _ = doc_of([*push(), *pop(), *push(), *pop(), *push(), *pop(), *[NOP] * 4])
         self.assertNotIn('vectors', doc)
+
+    def test_each_firmware_vector_target_is_a_routine_named_by_its_slot(self):
+        items = [*push(), *pop(), *push(), *pop(), ('label', 'halt'), addiu(T0, 0, 1), ('label', 'down'), addiu(T0, T0, 1), JR_RA, NOP, *[NOP] * 4]
+        at = assemble(items)[1]
+        slots = [{'target': hex(BASE - 0x20000000 + at[n]), 'role': r} for n, r in (('halt', 'Halt'), ('down', 'PowerDown'))]
+        roles = vector_roles([{'name': 'arcs.firmware_vector', 'grade': 'established', 'entries': slots}])
+        _, doc, _, _ = doc_of(items, roles=roles)
+        rows = {int(f['address']['address'], 16) - BASE: (f.get('name'), f['size']) for f in doc['functions']}
+        self.assertEqual((rows[at['halt']], rows[at['down']]), (('Halt', '0x4'), ('PowerDown', '0xc')))
 
 
 if __name__ == '__main__':

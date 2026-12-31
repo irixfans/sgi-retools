@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 
 from . import abi as evidence
 from .. import elf
@@ -158,6 +159,47 @@ def board_keys(board, segment):
     return frozenset(keys) or None
 
 
+def vector_roles(tables):
+    """{address: role} of the routines an established ARC firmware vector names; a routine two slots share has no role."""
+    t = next((t for t in tables if t['name'] == 'arcs.firmware_vector' and t['grade'] == 'established'), None)
+    slots = [(int(e['target'], 16), e['role']) for e in t['entries'] if e['target'] and 'role' in e] if t else []
+    used = Counter(a for a, _ in slots)
+    return {a: role if used[a] == 1 else None for a, role in slots}
+
+
+def entry_offsets(img, roles):
+    """{byte offset in img: role} of the vector_roles targets this unit holds, at its own addresses or a copied block's."""
+    out = {}
+    for a, role in roles.items():
+        if img.base >> 32:
+            off = img.locate(a)
+        else:
+            off = next((b.rom + a - b.link for b in img.links if b.link <= a < b.link + b.length), None)
+            if off is None:
+                off = (a & 0x1fffffff) - (img.base & 0x1fffffff)
+        if off is not None and 0 <= off < img.size:
+            out[off] = role
+    return out
+
+
+def split_at(img, funcs, entries):
+    """funcs with a routine starting at each offset of entries that holds code."""
+    out = {f.start: f for f in funcs}
+    for at in sorted(entries):
+        if at in out or at % 4:
+            continue
+        home = max((s for s, f in out.items() if s < at < s + f.size), default=None)
+        if home is None:
+            after = min((s for s in out if s > at), default=img.size)
+            end = 4 * binary._end_of(img, at // 4, after // 4, {s // 4 for s in out})
+        else:
+            end = home + out[home].size
+            out[home] = binary._scan(img, home // 4, at // 4)._replace(tail=out[home].tail)
+        if end > at:
+            out[at] = binary._scan(img, at // 4, end // 4)
+    return [out[s] for s in sorted(out)]
+
+
 def analyse_unit(img, idx, symtab, segment='', fixes=()):
     """(functions, matcher, {offset: (name, size, kind)} of the image's own symbols, corrections the boundary checker
     made) for one image, with the corrections for its segment applied; on an image made alone the checker's own findings
@@ -230,11 +272,12 @@ def promote_pointed_tails(doc, rows):
     return n
 
 
-def code_document(an, file, idx, revision, load=None, board=None, fixes=(), facts=None, alone=False):
+def code_document(an, file, idx, revision, load=None, board=None, fixes=(), facts=None, alone=False, roles={}):
     """The sgi-prom code file for an Analysis, and a list of per-unit statistics. Board-specific source routines of
     any board but the image's own (or its segment's) are never candidates. fixes are the boundary corrections
-    (corrections.load) the map takes before names are matched."""
+    (corrections.load) the map takes before names are matched. roles are vector_roles of the prom file's tables."""
     functions, objects, stats, vectors, memory = [], [], [], [], []
+    held = {}       # address: the role of each vector target
     views = {}
     ready = [(unit, symtab, prepare(unit, load, alone)) for unit, symtab in units(an, alone)]
     settle([img for _, _, img in ready if img])
@@ -248,6 +291,8 @@ def code_document(an, file, idx, revision, load=None, board=None, fixes=(), fact
         funcs, m, sym, found = analyse_unit(img, views[keys], symtab, unit.segment, fixes)
         funcs, promoted = enter_tails(funcs)
         funcs = enter_pointed(an, img, funcs, unit.segment, alone)
+        entries = entry_offsets(img, roles)
+        funcs = split_at(img, funcs, entries)       # after matching, so no other routine's name moves
         if img.vector_slots and img.vector_slots[0][0] == 0:      # the table at the head is a run of vector slots, no routine
             funcs = [f for f in funcs if f.start]
             vectors += layout.vector_rows(img, unit.segment)
@@ -277,6 +322,14 @@ def code_document(an, file, idx, revision, load=None, board=None, fixes=(), fact
                 dep = m.departures(f.start)
                 if dep:
                     e['departures'] = dep
+            role = entries.get(f.start)
+            if role:
+                held[hexs(img.base + f.start)] = role
+            if role and f.start not in sym and f.start not in renamed and e.get('name') != role:
+                # the slot says what the routine is, so a matched name that is another role's was wrong
+                old = [n for n in [e.pop('name', None), *e.pop('aliases', ())] if n and n not in roles.values()]
+                e.pop('departures', None)
+                e.update(name=role, method='data-table', confidence=95, grade='inferred', **({'aliases': old} if old else {}))
             if 'name' in e:
                 stat['named'] += 1
                 stat['methods'][e['method']] = stat['methods'].get(e['method'], 0) + 1
@@ -310,6 +363,12 @@ def code_document(an, file, idx, revision, load=None, board=None, fixes=(), fact
             stat.update(abi=used, evidence={img.base + 4 * k: v for k, v in found.items()}, refs=refs,
                         regions=regions.find(img, funcs, *span, [(img.base + off, d.size, d.name) for off, d in m.data.items() if d.size], refs))
         stats.append(stat)
+    for e in functions:         # a routine the vector does not point at keeps no role it was only also known by
+        aliases = [n for n in e.get('aliases', ()) if n not in held.values() or held.get(e['address']['address']) == n]
+        if aliases != e.get('aliases', []):
+            e.pop('aliases')
+            if aliases:
+                e['aliases'] = aliases
     doc = {'schema': 'sgi-prom', 'version': 1, 'kind': 'code', 'tool': {'name': 'promkit', 'revision': revision},
            'image': {'sha256': an.sha256, 'file': file},
            'functions': functions, 'calls': [], 'device_accesses': [], 'matches': [], 'modules': [], 'objects': objects}
