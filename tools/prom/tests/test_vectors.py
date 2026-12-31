@@ -63,10 +63,12 @@ class Vectors(unittest.TestCase):
         items = [*push(), *pop(), *push(), *pop(), ('label', 'halt'), addiu(T0, 0, 1), ('label', 'down'), addiu(T0, T0, 1), JR_RA, NOP, *[NOP] * 4]
         at = assemble(items)[1]
         slots = [{'target': hex(BASE - 0x20000000 + at[n]), 'role': r} for n, r in (('halt', 'Halt'), ('down', 'PowerDown'))]
-        roles = vector_roles([{'name': 'arcs.firmware_vector', 'grade': 'established', 'entries': slots}])
+        roles = vector_roles([{'name': 'arcs.firmware_vector', 'grade': 'established', 'address': {'segment': 'image'}, 'entries': slots}])
         _, doc, _, _ = doc_of(items, roles=roles)
         rows = {int(f['address']['address'], 16) - BASE: (f.get('name'), f['size']) for f in doc['functions']}
         self.assertEqual((rows[at['halt']], rows[at['down']]), (('Halt', '0x4'), ('PowerDown', '0xc')))
+        _, doc, _, _ = doc_of(items, roles={'other': roles['image']})      # another unit's vector is not this one's
+        self.assertNotIn('Halt', [f.get('name') for f in doc['functions']])
 
 
 if __name__ == '__main__':

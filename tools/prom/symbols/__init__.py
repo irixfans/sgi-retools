@@ -160,11 +160,12 @@ def board_keys(board, segment):
 
 
 def vector_roles(tables):
-    """{address: role} of the routines an established ARC firmware vector names; a routine two slots share has no role."""
+    """{segment: {address: role}} of the routines an established ARC firmware vector names in the unit that builds it;
+    a routine two slots share has no role."""
     t = next((t for t in tables if t['name'] == 'arcs.firmware_vector' and t['grade'] == 'established'), None)
     slots = [(int(e['target'], 16), e['role']) for e in t['entries'] if e['target'] and 'role' in e] if t else []
     used = Counter(a for a, _ in slots)
-    return {a: role if used[a] == 1 else None for a, role in slots}
+    return {t['address']['segment']: {a: role if used[a] == 1 else None for a, role in slots}} if t else {}
 
 
 def entry_offsets(img, roles):
@@ -291,7 +292,7 @@ def code_document(an, file, idx, revision, load=None, board=None, fixes=(), fact
         funcs, m, sym, found = analyse_unit(img, views[keys], symtab, unit.segment, fixes)
         funcs, promoted = enter_tails(funcs)
         funcs = enter_pointed(an, img, funcs, unit.segment, alone)
-        entries = entry_offsets(img, roles)
+        entries = entry_offsets(img, roles.get(unit.segment, {}))
         funcs = split_at(img, funcs, entries)       # after matching, so no other routine's name moves
         if img.vector_slots and img.vector_slots[0][0] == 0:      # the table at the head is a run of vector slots, no routine
             funcs = [f for f in funcs if f.start]
@@ -325,9 +326,10 @@ def code_document(an, file, idx, revision, load=None, board=None, fixes=(), fact
             role = entries.get(f.start)
             if role:
                 held[hexs(img.base + f.start)] = role
-            if role and f.start not in sym and f.start not in renamed and e.get('name') != role:
+            stated = facts is not None and (seg, img.base + f.start) in facts[0]       # its facts row names it
+            if role and f.start not in sym and f.start not in renamed and not stated and e.get('name') != role:
                 # the slot says what the routine is, so a matched name that is another role's was wrong
-                old = [n for n in [e.pop('name', None), *e.pop('aliases', ())] if n and n not in roles.values()]
+                old = [n for n in [e.pop('name', None), *e.pop('aliases', ())] if n and n not in held.values()]
                 e.pop('departures', None)
                 e.update(name=role, method='data-table', confidence=95, grade='inferred', **({'aliases': old} if old else {}))
             if 'name' in e:
