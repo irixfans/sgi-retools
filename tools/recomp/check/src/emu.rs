@@ -325,7 +325,8 @@ fn value(uc: &mut Unicorn<()>, loaded: &[Range<u64>], word: u64) -> Value {
         while text.len() < 256 && uc.mem_read(phys + text.len() as u64, &mut byte).is_ok() {
             match byte[0] {
                 0 => return Value::Text(text),
-                b'\t' | b'\n' | b'\r' | 0x1b | 0x20..0x7f => text.push(byte[0]),
+                // menus colour their text with control codes
+                1..0x7f => text.push(byte[0]),
                 _ => break,
             }
         }
@@ -816,19 +817,14 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     };
     state.borrow_mut().trace.no_result = matches!(end, End::Returned(v0, _) if v0 == junk(2));
     let mut words: Vec<u64> = state.borrow().trace.ram.keys().filter(|&&k| k % 4 == 0).filter_map(|&k| word(&state.borrow().trace.ram, k)).collect();
-    let mut result = None;
     if let End::Returned(v0, v1) = end {
         words.extend([v0, v1].map(|v| v & 0xffff_ffff));
-        result = Some(v0 & 0xffff_ffff);
     }
     let mut texts = HashMap::new();
     for w in words {
         // shorter runs of printable bytes turn up in any data
         if let Value::Text(t) = value(&mut uc, &loaded_after, w) {
-            // a returned pointer is one, however short its text
-            if t.len() >= 4 || result == Some(w) {
-                texts.insert(w, t);
-            }
+            texts.insert(w, t);
         }
     }
     drop(uc);

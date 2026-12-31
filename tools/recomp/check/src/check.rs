@@ -507,6 +507,13 @@ mod tests {
         let checked = |text: &str| verdict_of(None, &code, b"hello\0\0\0", &unit(text), text, &Extra::default());
         assert_eq!(checked("hello"), Verdict::Pass);
         assert!(matches!(checked("other"), Verdict::Differs(..)));
+        // lui t0,0x8100; addiu t0,t0,16; jr ra; sw t0,0(a0)
+        let code = [0x3c08_8100, 0x2508_0010, 0x03e0_0008, 0xac88_0000];
+        // shorter than text found by chance, and holding a control code
+        for (bytes, text, tag) in [(b"net\0\0\0\0\0", "net", "short"), (b"\x01Esc\x06\0\0\0", "\\x01Esc\\x06", "control")] {
+            let unit = format!("#[no_mangle]\npub unsafe extern \"C\" fn caller(to: *mut i32) {{ core::ptr::write_volatile(to, c\"{text}\".as_ptr() as i32); }}\n");
+            assert_eq!(verdict_of(None, &code, bytes, &unit, tag, &Extra::default()), Verdict::Pass, "{tag}");
+        }
     }
 
     #[test]
