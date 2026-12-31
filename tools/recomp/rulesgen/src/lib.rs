@@ -351,7 +351,18 @@ pub fn generate(inputs: &Inputs) -> Result<Output> {
     let mut names = Table::new();
     for f in &code.functions {
         if let Some(name) = f.name.as_deref().filter(|n| f.confidence.unwrap_or(0) >= MIN_CONFIDENCE && uses[n] == 1) {
-            names.insert(f.address.address.clone(), text(name));
+            let at = &f.address.address;
+            match u32::from_str_radix(at.trim_start_matches("0x"), 16) {
+                // a 64-bit CPU holds these sign-extended, and code may use either of KSEG0 and KSEG1
+                Ok(low) if wide && low >> 30 == 2 => {
+                    for view in [low, low ^ 0x2000_0000] {
+                        names.insert(format!("{:#x}", view as i32 as i64), text(name));
+                    }
+                }
+                _ => {
+                    names.insert(at.clone(), text(name));
+                }
+            }
         }
     }
     let cp0_call = |call: &str| text(format!("{runtime}::{call}"));
@@ -638,6 +649,8 @@ space = "node-local"
     fn a_64_bit_window_is_its_formula_at_node_0_and_says_where_the_variables_start() {
         let out = run_wide(WIDE_MAP).unwrap();
         let r: toml::Table = out.rules.parse().unwrap();
+        assert_eq!(r["names"]["0xffffffff81000000"].as_str(), Some("start"));
+        assert_eq!(r["names"]["0xffffffffa1000000"].as_str(), Some("start"));
         let got: Vec<(&str, &str, Option<i64>)> = r["window"]
             .as_array()
             .unwrap()

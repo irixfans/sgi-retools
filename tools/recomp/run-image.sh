@@ -43,7 +43,8 @@ git -C "$CHIPS" show "$pin:$map.code.json" >"$out/check/code.json"
 cp "$base/in/calls.tsv" "$out/check/calls.tsv"
 # jumps through uncached space that the units lack
 cp "$base/uncached.tsv" "$out/uncached.tsv"
-set -- --work "$out" --code-map "$out/check/code.json" --prom "$(echo "$base"/unpack/*.prom.json)" \
+abi=$(sed -n 's/^abi = "\(.*\)"/\1/p' "$config")
+set -- --abi "$abi" --work "$out" --code-map "$out/check/code.json" --prom "$(echo "$base"/unpack/*.prom.json)" \
     --runtime "$RUNTIME" --registers "$rules/registers.rs" --jobs "$jobs"
 cpu=$(sed -n 's/^cpu = "\(.*\)"/\1/p' "$config")
 [ -z "$cpu" ] || set -- "$@" --cpu "$cpu"

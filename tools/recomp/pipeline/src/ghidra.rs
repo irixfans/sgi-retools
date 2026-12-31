@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::accessors;
 use crate::asm;
 use crate::config::Image;
-use crate::facts::{Facts, Routine, parse_hex};
+use crate::facts::{Facts, Routine, parse_hex, placed};
 use crate::second::{fall_through_alias_jumps, load_image, place_segments};
 use crate::translate::{header, lost_result};
 
@@ -184,9 +184,11 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
             "unpack".into(),
         ],
     )?;
+    let listing = paths.work.join("unpack").join(format!("{name}.prom.json"));
     if let Some(known) = &facts.manifest {
-        place_segments(&paths.work.join("unpack").join(format!("{name}.prom.json")), known)?;
+        place_segments(&listing, known)?;
     }
+    std::fs::write(&listing, placed(image, std::fs::read_to_string(&listing)?)?)?;
     let patched = fall_through_alias_jumps(&paths.work.join("unpack"), &paths.work.join("decompile-in"), name)?;
     let removed: String = patched.iter().map(|at| format!("{at:#x}\n")).collect();
     std::fs::write(paths.work.join("uncached.tsv"), removed)?;

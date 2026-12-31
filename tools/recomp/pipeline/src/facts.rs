@@ -6,6 +6,9 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use serde_json::Value;
+
+use crate::config::Image;
 
 /// Names below this matcher confidence are left as `fn_<address>`.
 const MIN_CONFIDENCE: u32 = 65;
@@ -65,6 +68,36 @@ pub struct Address {
 pub fn parse_hex(text: &str) -> Result<u64> {
     let digits = text.strip_prefix("0x").with_context(|| format!("not a hex number: {text}"))?;
     u64::from_str_radix(digits, 16).with_context(|| format!("not a hex number: {text}"))
+}
+
+/// Facts with their addresses as the code has them. A 64-bit CPU holds one in the 32-bit segments sign-extended;
+/// chips may give only its low half.
+pub fn placed(image: &Image, text: String) -> Result<String> {
+    const KSEG1: u64 = 0xffff_ffff_a000_0000;
+    fn walk(value: &mut Value, image: &Image) {
+        match value {
+            Value::Object(fields) => {
+                for (key, v) in fields {
+                    match v {
+                        Value::String(s) if matches!(key.as_str(), "address" | "link_address" | "load" | "entry") => {
+                            let Ok(a) = parse_hex(s) else { continue };
+                            let a = if a >> 31 == 1 { a | 0xffff_ffff_0000_0000 } else { a };
+                            *s = format!("{:#x}", if image.cached && a >> 29 == KSEG1 >> 29 { a ^ 0x2000_0000 } else { a });
+                        }
+                        _ => walk(v, image),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| walk(v, image)),
+            _ => {}
+        }
+    }
+    if image.abi != "n64" {
+        return Ok(text);
+    }
+    let mut value = serde_json::from_str(&text)?;
+    walk(&mut value, image);
+    Ok(value.to_string())
 }
 
 /// The engine's `[[symbol]]` rules: each datum, a datum inside another left to the outer one.
@@ -178,24 +211,24 @@ fn restore_held_out(routines: &mut [Routine], text: &str) -> Result<()> {
 }
 
 /// The facts of one image: `map` is the chips path without its `.code.json` suffix.
-pub fn load(chips: &Path, pin: &str, map: &str) -> Result<Facts> {
-    let code = show(chips, pin, &format!("{map}.code.json"))?.with_context(|| format!("chips at {pin} has no {map}.code.json"))?;
+pub fn load(chips: &Path, pin: &str, map: &str, image: &Image) -> Result<Facts> {
+    let code = placed(image, show(chips, pin, &format!("{map}.code.json"))?.with_context(|| format!("chips at {pin} has no {map}.code.json"))?)?;
     let (mut routines, data) = parse_code_map(&code)?;
     if let Some(held) = show(chips, pin, &format!("{map}.heldout.json"))? {
-        restore_held_out(&mut routines, &held)?;
+        restore_held_out(&mut routines, &placed(image, held)?)?;
     }
     let manifest = show(chips, pin, &format!("{map}.prom.json"))?;
     Ok(Facts { routines, data, types: show(chips, pin, &format!("{map}.types.h"))?.map(|t| own_types(&t)), manifest })
 }
 
 /// The same from the directory a `promkit build` wrote, which names its files after the image.
-pub fn load_built(dir: &Path, map: &str) -> Result<Facts> {
+pub fn load_built(dir: &Path, map: &str, image: &Image) -> Result<Facts> {
     let stem = Path::new(map).file_name().with_context(|| format!("no file name in {map}"))?.to_string_lossy();
     let code = dir.join(format!("{stem}.code.json"));
     let text = std::fs::read_to_string(&code).with_context(|| format!("cannot read {}", code.display()))?;
-    let (mut routines, data) = parse_code_map(&text)?;
+    let (mut routines, data) = parse_code_map(&placed(image, text)?)?;
     match std::fs::read_to_string(dir.join(format!("{stem}.heldout.json"))) {
-        Ok(held) => restore_held_out(&mut routines, &held)?,
+        Ok(held) => restore_held_out(&mut routines, &placed(image, held)?)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
@@ -244,10 +277,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sgi-facts-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("p.image.code.json"), map(&row("0x1000", "0x10", ""))).unwrap();
-        let facts = load_built(&dir, "software/firmware/x/generated/p.image").unwrap();
+        let facts = load_built(&dir, "software/firmware/x/generated/p.image", &config("o32", false)).unwrap();
         assert_eq!((facts.routines[0].address, facts.types), (0x1000, None));
         std::fs::write(dir.join("p.image.types.h"), "typedef int t;").unwrap();
-        assert_eq!(load_built(&dir, "p.image").unwrap().types.as_deref(), Some("typedef int t;"));
+        assert_eq!(load_built(&dir, "p.image", &config("o32", false)).unwrap().types.as_deref(), Some("typedef int t;"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -303,6 +336,22 @@ mod tests {
         let text = r#"{"functions":[],"data":[{"address":{"address":"0x81049234","segment":"s"},"name":"str_81049234","size":"0x8","type":"char[8]"}]}"#;
         let (_, data) = parse_code_map(text).unwrap();
         assert_eq!((data[0].address.address.as_str(), data[0].ty.as_str()), ("0x81049234", "char[8]"));
+    }
+
+    #[test]
+    fn a_64_bit_image_has_its_32_bit_segments_sign_extended() {
+        let text = r#"{"functions":[{"address":{"address":"0xbfc003c0"},"size":"0x9fc00000"}],"segments":[{"load":"0xbfc00000","entry":null,"regions":[{"address":"0x7fffffff"}]}]}"#;
+        let want = text.replace("\"0xbfc", "\"0xffffffffbfc");
+        let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let place = |image, text: &str| read(&placed(&image, text.to_owned()).unwrap());
+        assert_eq!(place(config("n64", false), text), read(&want));
+        assert_eq!(place(config("n64", false), &want), read(&want));
+        assert_eq!(place(config("n64", true), text), read(&want.replace("ffffbfc", "ffff9fc")));
+        assert_eq!(place(config("o32", false), text), read(text));
+    }
+
+    fn config(abi: &str, cached: bool) -> Image {
+        toml::from_str(&format!("abi = \"{abi}\"\ncached = {cached}\nimage = \"p\"\ncode_map = \"p\"")).unwrap()
     }
 
     #[test]

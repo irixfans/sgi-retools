@@ -17,6 +17,9 @@ pub struct Image {
     pub image: String,
     /// Path of its chips files, without `.code.json` or `.types.h`.
     pub code_map: String,
+    /// Whether the code is linked in KSEG0 while chips lists it in KSEG1, where the machine starts it.
+    #[serde(default)]
+    pub cached: bool,
     /// Address ranges (start, exclusive end) where every access must survive decompiling.
     #[serde(default)]
     pub volatile: Vec<[String; 2]>,

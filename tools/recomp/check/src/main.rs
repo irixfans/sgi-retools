@@ -15,7 +15,7 @@ use check::{Extra, Image, Verdict, canonical, check};
 use emu::Abi;
 use manifest::hex;
 
-const USAGE: &str = "usage: sgi-check --work DIR --code-map FILE --prom FILE.prom.json [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE] [--calls FILE] [--trace 0xADDR] [--cpu r4000|r10000] [--byte-order big|little]";
+const USAGE: &str = "usage: sgi-check --abi o32|n64 --work DIR --code-map FILE --prom FILE.prom.json [--runtime lib.rs] [--registers registers.rs] [--cases N] [--jobs N] [--routines FILE] [--calls FILE] [--trace 0xADDR] [--cpu r4000|r10000] [--byte-order big|little]";
 /// Names below this matcher confidence are not used, as in the decompile stage.
 const MIN_CONFIDENCE: u32 = 65;
 
@@ -47,18 +47,23 @@ struct Address {
     address: String,
 }
 
+/// The view of `address`, through KSEG0 or KSEG1, that the image is loaded at; the facts may list the other one.
+fn loaded(segments: &[(u64, Vec<u8>)], address: u64) -> u64 {
+    let holds = |a: u64| segments.iter().any(|(base, bytes)| a >= *base && a - base < bytes.len() as u64);
+    let other = address ^ 0x2000_0000;
+    if !holds(address) && holds(other) { other } else { address }
+}
+
 /// Where each datum the facts name lives; a name used twice places nothing.
-fn data_names(code_map: &str, abi: Abi) -> Result<HashMap<String, u64>> {
+fn data_names(code_map: &str, abi: Abi, segments: &[(u64, Vec<u8>)]) -> Result<HashMap<String, u64>> {
     let map: CodeMap = serde_json::from_str(code_map).context("code map")?;
     let mut uses: HashMap<&str, usize> = HashMap::new();
     map.data.iter().filter_map(|d| d.name.as_deref()).for_each(|n| *uses.entry(n).or_default() += 1);
     let unique = map.data.iter().filter_map(|d| Some((d.name.as_deref().filter(|n| uses[n] == 1)?, &d.address.address)));
-    unique.map(|(name, address)| Ok((name.to_owned(), canonical(abi, hex(address)?)))).collect()
+    unique.map(|(name, address)| Ok((name.to_owned(), loaded(segments, canonical(abi, hex(address)?))))).collect()
 }
 
-fn image(code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<Image> {
-    // only a 64-bit PROM loads past 4 GB
-    let abi = if segments.iter().any(|s| s.0 > u64::from(u32::MAX)) { Abi::N64 } else { Abi::O32 };
+fn image(abi: Abi, code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<Image> {
     segments.iter_mut().for_each(|s| s.0 = canonical(abi, s.0));
     let map: CodeMap = serde_json::from_str(code_map).context("code map")?;
     let mut uses: HashMap<&str, usize> = HashMap::new();
@@ -66,7 +71,9 @@ fn image(code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<Image> {
     let (mut routines, mut names) = (HashMap::new(), HashMap::new());
     for f in &map.functions {
         let at = hex(f.link_address.as_ref().unwrap_or(&f.address.address))?;
-        let address = canonical(abi, at);
+        let address = loaded(&segments, canonical(abi, at));
+        // the pipeline names a 64-bit image's routines by the address it loads them at
+        let at = if abi == Abi::N64 { address } else { at };
         // spelled as the pipeline spells them, which is what a rewrite links against
         let identifier = |n: &&str| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !n.starts_with(|c: char| c.is_ascii_digit());
         let name = match f.name.as_deref().filter(|n| f.confidence.unwrap_or(0) >= MIN_CONFIDENCE && identifier(n)) {
@@ -106,7 +113,7 @@ fn watch_list(image: &Image) -> String {
 fn main() -> Result<()> {
     let (mut work, mut code_map, mut segments) = (None, None, Vec::new());
     let (mut runtime, mut registers, mut routines, mut calls) = (None, None, None, None);
-    let mut only = None;
+    let (mut abi, mut only) = (None, None);
     let mut cpu = Mips64CpuModel::R10000;
     let mut little = false;
     let (mut cases, mut jobs) = (16, std::thread::available_parallelism()?.get().min(16));
@@ -122,6 +129,13 @@ fn main() -> Result<()> {
             "--routines" => routines = Some(PathBuf::from(value)),
             "--calls" => calls = Some(PathBuf::from(value)),
             "--trace" => only = Some(hex(&value)?),
+            "--abi" => {
+                abi = match value.as_str() {
+                    "o32" => Some(Abi::O32),
+                    "n64" => Some(Abi::N64),
+                    _ => bail!("unknown --abi {value}"),
+                }
+            }
             "--cpu" => {
                 cpu = match value.as_str() {
                     "r4000" => Mips64CpuModel::R4000,
@@ -142,7 +156,7 @@ fn main() -> Result<()> {
         }
     }
     let (work, code_map) = (work.context(USAGE)?, code_map.context(USAGE)?);
-    let mut image = image(&std::fs::read_to_string(&code_map).with_context(|| format!("cannot read {code_map}"))?, segments)?;
+    let mut image = image(abi.context(USAGE)?, &std::fs::read_to_string(&code_map).with_context(|| format!("cannot read {code_map}"))?, segments)?;
     image.cpu = cpu;
     image.little = little;
     // absent for units made without the pipeline; their pointer calls go uncompared
@@ -159,7 +173,7 @@ fn main() -> Result<()> {
         for line in text.lines() {
             let call: emu::Recorded = serde_json::from_str(line).context("recorded call")?;
             let call = call.extended(image.abi);
-            image.recorded.entry(call.routine).or_default().push(call);
+            image.recorded.entry(loaded(&image.segments, call.routine)).or_default().push(call);
         }
     }
     let mut units = Vec::new();
@@ -181,7 +195,7 @@ fn main() -> Result<()> {
     let out = work.join("check");
     std::fs::create_dir_all(&out)?;
     let mut extra = Extra::build(runtime.as_deref(), registers.as_deref(), image.abi, image.little, &out)?;
-    extra.data = data_names(&std::fs::read_to_string(&code_map)?, image.abi)?;
+    extra.data = data_names(&std::fs::read_to_string(&code_map)?, image.abi, &image.segments)?;
     let next = AtomicUsize::new(0);
     let verdicts = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..jobs)
@@ -245,14 +259,32 @@ mod tests {
     fn a_shared_name_takes_its_address() {
         let row = |at| format!(r#"{{"address":{{"address":"{at}"}},"size":"0x10","name":"twin","confidence":90}}"#);
         let code = format!(r#"{{"functions":[{},{}]}}"#, row("0xbfc00100"), row("0xbfc00200"));
-        let image = image(&code, Vec::new()).unwrap();
+        let image = image(Abi::O32, &code, Vec::new()).unwrap();
         assert_eq!(image.routines["twin_bfc00200"].1, 0x10);
+    }
+
+    #[test]
+    fn a_64_bit_routine_is_checked_at_its_sign_extended_address() {
+        let code = r#"{"functions":[{"address":{"address":"0xbfc06fd0"},"size":"0x10"}]}"#;
+        let image = image(Abi::N64, code, vec![(0xbfc0_6fd0, vec![0; 16])]).unwrap();
+        assert_eq!(image.routines["fn_ffffffffbfc06fd0"], (0xffff_ffff_bfc0_6fd0, 0x10));
+        assert_eq!(watch_list(&image), format!("0xffffffffbfc06fd0 {}\n", "0".repeat(32)));
+    }
+
+    #[test]
+    fn either_view_of_an_address_is_the_one_the_image_is_loaded_at() {
+        let segments = [(0xffff_ffff_9fc0_0000, vec![0; 16])];
+        assert_eq!(loaded(&segments, 0xffff_ffff_bfc0_0008), 0xffff_ffff_9fc0_0008);
+        assert_eq!(loaded(&segments, 0xffff_ffff_9fc0_0008), 0xffff_ffff_9fc0_0008);
+        assert_eq!(loaded(&segments, 0xffff_ffff_bfc0_0010), 0xffff_ffff_bfc0_0010);
+        let code = r#"{"functions":[{"address":{"address":"0xbfc00008"},"size":"0x8"}]}"#;
+        assert_eq!(image(Abi::N64, code, segments.to_vec()).unwrap().routines["fn_ffffffff9fc00008"].0, 0xffff_ffff_9fc0_0008);
     }
 
     #[test]
     fn a_copied_routine_is_checked_where_it_runs() {
         let code = r#"{"functions":[{"address":{"address":"0xbfc06fd0"},"size":"0x10","link_address":"0xa0004000"}]}"#;
-        let image = image(code, Vec::new()).unwrap();
+        let image = image(Abi::O32, code, Vec::new()).unwrap();
         assert_eq!(image.routines["fn_a0004000"], (0xffff_ffff_a000_4000, 0x10));
     }
 }

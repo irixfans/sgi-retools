@@ -116,10 +116,11 @@ struct Rewrite {
     stubs: HashMap<u64, String>,
 }
 
-/// A 32-bit address as a 64-bit CPU holds it: sign-extended.
+/// An address as a 64-bit CPU holds it: a 32-bit one is sign-extended.
 pub fn canonical(abi: Abi, address: u64) -> u64 {
     match abi {
         Abi::O32 => address as u32 as i32 as i64 as u64,
+        Abi::N64 if address >> 31 == 1 => address | 0xffff_ffff_0000_0000,
         Abi::N64 => address,
     }
 }

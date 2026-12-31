@@ -36,10 +36,10 @@ fn main() -> Result<()> {
     let retools = options.get("--retools").map_or_else(|| PathBuf::from("."), PathBuf::from).canonicalize()?;
     let image = config::load(&path("--image-config")?)?;
     let facts = if options.contains_key("--facts") {
-        facts::load_built(&path("--facts")?, &image.code_map)?
+        facts::load_built(&path("--facts")?, &image.code_map, &image)?
     } else {
         let pin = std::fs::read_to_string(retools.join("tools/recomp/chips.pin")).context("no tools/recomp/chips.pin; give --retools")?;
-        facts::load(&path("--chips")?, pin.trim(), &image.code_map)?
+        facts::load(&path("--chips")?, pin.trim(), &image.code_map, &image)?
     };
     let work = path("--work")?;
     std::fs::create_dir_all(&work)?;

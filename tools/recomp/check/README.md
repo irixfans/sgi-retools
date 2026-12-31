@@ -6,7 +6,7 @@ written. Callees are not run: each returns a made-up value, the same on both sid
 
 ```sh
 tools/recomp/check/run.sh test
-tools/recomp/check/run.sh run --release -- --work DIR --code-map FILE --prom FILE.prom.json
+tools/recomp/check/run.sh run --release -- --abi o32 --work DIR --code-map FILE --prom FILE.prom.json
 ```
 
 For rewritten units, `--runtime` names the `recomp_rt` source and `--registers` the generated `registers.rs`.
@@ -20,4 +20,5 @@ same bytes at two widths differs.
 `--calls` replays calls from [the recorder](../record/README.md) before the random ones.
 
 A pass means no difference on the inputs tried. A routine whose original never returns on them is
-reported as unchecked, as is one that needs privileged instructions. Big-endian images of either width work; a PROM loaded past 4 GB is taken as n64.
+reported as unchecked, as is one that needs privileged instructions. Big-endian images of either width work; give
+`--abi` as the image's `images/*.toml` has it.

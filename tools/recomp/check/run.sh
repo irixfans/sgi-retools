@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run the checker, or its tests, in its container.
 #   tools/recomp/check/run.sh test
-#   tools/recomp/check/run.sh run --release -- --work DIR --image FILE --code-map FILE
+#   tools/recomp/check/run.sh run --release -- --abi o32 --work DIR --code-map FILE --prom FILE
 # Paths under RECOMP_ROOT are visible at the same place inside.
 set -eu
 here=$(dirname "$(readlink -f "$0")")
