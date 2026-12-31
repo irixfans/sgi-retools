@@ -453,3 +453,11 @@ fn a_routine_with_unaligned_instructions_takes_unaligned_pointers() {
     has(&t, "read_volatile(arg0 as *mut u32)");
     assert!(!text(0x8100_0100).contains("Unaligned"));
 }
+
+#[test]
+fn a_read_at_an_odd_offset_is_unaligned() {
+    let body = "let mut x: u16 = *((a0 as i64 + 1) as *mut u16); x = *((a0 as i64 + 0x4d0) as *mut u16); return x as ::core::ffi::c_int;";
+    let unit = format!("{HEAD}#[no_mangle]\npub unsafe extern \"C\" fn f(a0: ::core::ffi::c_int, a1: uint) -> ::core::ffi::c_int {{ {body} }}\n");
+    let t = rewrite(&unit, &Rules::parse(RULES).unwrap(), 0x8100_0000).unwrap().text;
+    assert_eq!(t.matches("cast::<Unaligned<u16>>()").count(), 1, "{t}");
+}

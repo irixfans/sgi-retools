@@ -23,6 +23,19 @@ pub struct Volatile<'a> {
     pub packed: bool,
 }
 
+/// The constant in `(base + n) as *mut T`: Ghidra merges byte accesses at such an offset into one wider one.
+fn added(pointer: &Expr) -> Option<u32> {
+    match pointer {
+        Expr::Paren(p) => added(&p.expr),
+        Expr::Cast(c) => added(&c.expr),
+        Expr::Binary(b) if matches!(b.op, syn::BinOp::Add(_)) => match &*b.right {
+            Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }) => n.base10_parse().ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// rustc loads and stores a packed value with the unaligned instructions.
 pub fn unaligned_type() -> syn::Item {
     parse_quote! {
@@ -174,7 +187,8 @@ impl Volatile<'_> {
             Ty::Ptr(_) => self.env.pointer_bits,
             _ => return None,
         };
-        self.unaligned.contains(&bits).then(|| syn::parse_str(&to.spell()).expect("a type c2rust wrote"))
+        let wanted = self.unaligned.contains(&bits) || bits >= 16 && added(pointer).is_some_and(|n| n % (bits / 8) != 0);
+        wanted.then(|| syn::parse_str(&to.spell()).expect("a type c2rust wrote"))
     }
 
     fn plain_load(&mut self, from: &Expr, misaligned: Option<&syn::Type>) -> Expr {
