@@ -472,10 +472,18 @@ public class ReDecompileExport extends GhidraScript {
                 // The first input of a branch or call is its target, not data.
                 int first = op.getOpcode() == PcodeOp.CALL || op.getOpcode() == PcodeOp.BRANCH
                     || op.getOpcode() == PcodeOp.CBRANCH ? 1 : 0;
-                for (int i = first; i < op.getNumInputs(); i++) {
-                    access(widest, pointers, signed, op.getInput(i));
+                // read_volatile and write_volatile name the address as one byte; the value has the width
+                long builtin = op.getOpcode() == PcodeOp.CALLOTHER ? op.getInput(0).getOffset() : 0;
+                if (builtin == VOLATILE_READ && op.getOutput() != null) {
+                    access(widest, pointers, signed, op.getInput(1), op.getOutput());
+                } else if (builtin == VOLATILE_WRITE) {
+                    access(widest, pointers, signed, op.getInput(1), op.getInput(2));
+                } else {
+                    for (int i = first; i < op.getNumInputs(); i++) {
+                        access(widest, pointers, signed, op.getInput(i), op.getInput(i));
+                    }
                 }
-                access(widest, pointers, signed, op.getOutput());
+                access(widest, pointers, signed, op.getOutput(), op.getOutput());
             }
         }
         List<Map<String, Object>> out = new ArrayList<>();
@@ -494,15 +502,20 @@ public class ReDecompileExport extends GhidraScript {
         return out;
     }
 
+    // UserPcodeOp::BUILTIN_VOLATILE_READ and _WRITE in the decompiler's userop.cc
+    private static final long VOLATILE_READ = 0x10000001L;
+    private static final long VOLATILE_WRITE = 0x10000002L;
+
+    /* Records that `at` is accessed with the width and type of `value`. */
     private void access(Map<Address, Integer> widest, Map<Address, String> pointers, Set<Address> signed,
-            Varnode v) {
-        if (v != null && v.getAddress().isMemoryAddress()) {
-            widest.merge(v.getAddress(), v.getSize(), Math::max);
-            if (v.getHigh() != null && v.getHigh().getDataType() instanceof AbstractSignedIntegerDataType) {
-                signed.add(v.getAddress());
+            Varnode at, Varnode value) {
+        if (at != null && at.getAddress().isMemoryAddress()) {
+            widest.merge(at.getAddress(), value.getSize(), Math::max);
+            if (value.getHigh() != null && value.getHigh().getDataType() instanceof AbstractSignedIntegerDataType) {
+                signed.add(at.getAddress());
             }
-            if (v.getHigh() != null && v.getHigh().getDataType() instanceof Pointer) {
-                pointers.put(v.getAddress(), v.getHigh().getDataType().getDisplayName());
+            if (value.getHigh() != null && value.getHigh().getDataType() instanceof Pointer) {
+                pointers.put(at.getAddress(), value.getHigh().getDataType().getDisplayName());
             }
         }
     }

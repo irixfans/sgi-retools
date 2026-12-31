@@ -85,6 +85,10 @@ run='proj=$(mktemp -d); cd /work
     mkdir -p /work/xref-reloc && analyzeHeadless "$proj" reloc -import in/reloc.o -scriptPath /work/scripts \
         -preScript IrixGp.java -preScript ReReturningSetup.java name:cmn_err -postScript ReReturning.java cmn_err \
         -postScript ReXrefExport.java /work/xref-reloc -deleteProject > /work/headless-reloc.txt 2>&1
+    # Volatile memory goes through read_volatile and write_volatile, which name the address as one byte.
+    mkdir -p /work/export-volatile && cp /work/export/export.json /work/export-volatile/
+    analyzeHeadless "$proj" exportv $m -preScript MarkVolatileWindows.java bf000000-bfd00000 -postScript FixtureSetup.java in/mips-functions.tsv \
+        -postScript ReDecompileExport.java /work/export-volatile -deleteProject > /work/headless-export-volatile.txt 2>&1
     go ia64 0x80100 FUN_ram_00080100 in/ia64.bin -loader BinaryLoader -loader-baseAddr 0x80000 -processor IA64:LE:64:default
     mkdir -p /work/export-ia64 && cp /work/export/export.json /work/export-ia64/
     analyzeHeadless "$proj" exportia -import in/ia64.bin -loader BinaryLoader -loader-baseAddr 0x80000 -processor IA64:LE:64:default \
@@ -92,7 +96,7 @@ run='proj=$(mktemp -d); cd /work
         -postScript ReDecompileExport.java /work/export-ia64 -deleteProject > /work/headless-export-ia64.txt 2>&1'
 # Everything runs twice, each time in a fresh container and Ghidra project, and the two runs must agree.
 one() {  # one DIR
-    mkdir -p "$1/export" "$1/proto" "$1/export-ia64" "$1/xref-mips" "$1/xref-ia64" "$1/xref-flow" "$1/xref-reloc"
+    mkdir -p "$1/export" "$1/export-volatile" "$1/proto" "$1/export-ia64" "$1/xref-mips" "$1/xref-ia64" "$1/xref-flow" "$1/xref-reloc"
     cid=$($engine create -w /work -e HOME=/tmp "$tag" bash -c "$run")
     $engine cp "$out/in" "$cid:/work/in"
     $engine cp "$out/scripts" "$cid:/work/scripts"
@@ -100,7 +104,7 @@ one() {  # one DIR
     for f in mips-calls.tsv mips-accesses.tsv mips-edges.tsv mips-sites.tsv mips-stores.tsv mips-helper.tsv headless-mips.txt \
              ia64-calls.tsv ia64-accesses.tsv ia64-edges.tsv ia64-sites.tsv ia64-stores.tsv ia64-helper.tsv headless-ia64.txt \
              budget1.tsv budget2.tsv budget-options1.txt budget-options2.txt budget-options-default.txt hand.tsv headless-hand-drop.txt headless-volatile.txt \
-             export/functions.jsonl export-ia64/functions.jsonl proto/functions.jsonl proto/types.json \
+             export/functions.jsonl export-volatile/functions.jsonl export-ia64/functions.jsonl proto/functions.jsonl proto/types.json \
              xref-mips/xref-functions.jsonl xref-mips/xref-sites.jsonl xref-mips/xref-strings.jsonl \
              xref-ia64/xref-functions.jsonl xref-ia64/xref-sites.jsonl xref-ia64/xref-strings.jsonl \
              xref-flow/xref-functions.jsonl xref-flow/xref-sites.jsonl \
@@ -127,6 +131,7 @@ done
 python3 $T/mips_synthetic.py check-hand "$out" || status=1
 python3 $T/mips_synthetic.py check-proto "$out/proto" || status=1
 python3 $T/mips_synthetic.py check-accesses "$out/export/functions.jsonl" || status=1
+python3 $T/mips_synthetic.py check-accesses "$out/export-volatile/functions.jsonl" || status=1
 python3 $T/mips_synthetic.py check-names "$out/export/functions.jsonl" "$out/export-ia64/functions.jsonl" || status=1
 for p in mips ia64; do
     python3 $T/mips_synthetic.py check-golden "$out" $T/golden $p || status=1
