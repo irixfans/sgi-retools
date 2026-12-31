@@ -98,6 +98,14 @@ class PublishTests(unittest.TestCase):
             self.assertIn('typedef unsigned int undefined4;', f.read())
         self.assertEqual({x['prototype_basis'] for x in funcs if 'prototype' in x}, {'binary'})
 
+    def test_an_image_with_no_facts_gets_data_rows_and_no_prototypes_unasked(self):
+        t = self.target('a')
+        self.assertEqual(self.publish(t).returncode, 0)
+        with open(os.path.join(t, 'software', 'firmware', 'ip32', 'generated', 'blob.img.code.json')) as f:
+            code = json.load(f)
+        self.assertTrue(code['data'])
+        self.assertFalse(any('prototype' in x for x in code['functions']))
+
     def test_index_names_the_steps_and_outputs_validate(self):
         t = self.target('a')
         self.assertEqual(self.publish(t).returncode, 0)

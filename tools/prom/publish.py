@@ -122,7 +122,7 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     if given and any(s.load and s.load >> 32 or s.data[:5] == b'\x7fELF\x02' for s in an.segments) and protos.narrow_longs(given[1]):
         raise PublishError('%s: the types header makes %s 32 bits in a 64-bit image' % (name, ', '.join(protos.narrow_longs(given[1]))))
     types = protos.typed(protos.load_types(given[0]), parsed[1]) if parsed else []
-    code, stats = code_document(an, name, idx, '', None, row['board'], fixes, parsed[0] if parsed else ({}, []) if alone else None, alone,
+    code, stats = code_document(an, name, idx, '', None, row['board'], fixes, parsed[0] if parsed else ({}, []), alone,
                                 roles=vector_roles(prom['tables']))
     layout.apply(prom, kinds_by_segment(stats), {s.name for s in an.segments if s.default_regions})
     validate(prom)
@@ -143,7 +143,8 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     protos.name_unnamed(code)
     validate_routines(code)
     validate(code)
-    ptrs, _ = datarows.complete(an, code, stats, prom['tables'], alone, parsed[1] if parsed else None, fixes) if parsed or alone else pointers.find(an, code)
+    code.setdefault('data', [])
+    ptrs, _ = datarows.complete(an, code, stats, prom['tables'], alone, parsed[1] if parsed else None, fixes)
     header_text = None
     if parsed:
         header_text, clashes = typeflow.apply(typeflow.images(an), code, stats, held, given[1])
