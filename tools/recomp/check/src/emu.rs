@@ -889,13 +889,14 @@ fn left<'a>(side: &'a Trace, other: &'a Trace, at: u64) -> Option<&'a u8> {
 }
 
 /// The lowest written byte that differs, where two stored stack addresses, or pointers to the same text,
-/// count as equal.
+/// count as equal. So do NaNs: the MIPS FPU makes only one, and the rewrite's soft float others.
 fn first_write_apart(before: &Trace, after: &Trace) -> Option<u64> {
     let (original, rewrite) = (&before.ram, &after.ram);
     let text = |at: u64| word(original, at).zip(word(rewrite, at)).is_some_and(|(a, b)| same_text(before, after, a, b));
     let stack = |ram: &BTreeMap<u64, u8>, at: u64| word(ram, at).is_some_and(stack_address);
+    let nan = |at: u64| word(original, at) == Some(0x7fbf_ffff) && word(rewrite, at).is_some_and(|w| w & 0x7fff_ffff > 0x7f80_0000);
     let keys = original.keys().chain(rewrite.keys());
-    keys.filter(|&&k| left(before, after, k) != left(after, before, k) && !(stack(original, k & !3) && stack(rewrite, k & !3)) && !text(k & !3)).min().copied()
+    keys.filter(|&&k| left(before, after, k) != left(after, before, k) && !(stack(original, k & !3) && stack(rewrite, k & !3)) && !text(k & !3) && !nan(k & !3)).min().copied()
 }
 
 impl Trace {
@@ -1076,6 +1077,20 @@ mod tests {
         assert_eq!(differ(0x806f_ff80, 0x806f_ff64), None);
         assert_eq!(differ(0x806f_ff80, 0x8106_0000), Some("memory writes"));
         assert_eq!(differ(0x80, 0x64), Some("memory writes"));
+    }
+
+    #[test]
+    fn an_invalid_operation_stores_the_same_nan() {
+        let store = |word: u32| {
+            let mut t = run(&[JR_RA, NOP], 0);
+            t.ram = (0..4).map(|i| (0x100 + i, word.to_be_bytes()[i as usize])).collect();
+            t
+        };
+        let differ = |a, b| difference(&store(a), &store(b), Abi::O32, 0);
+        assert_eq!(differ(0x7fbf_ffff, 0x7fc0_0000), None);
+        assert_eq!(differ(0x7fbf_ffff, 0xffff_ffff), None);
+        assert_eq!(differ(0x7fbf_ffff, 0xff80_0000), Some("memory writes"));
+        assert_eq!(differ(0x7f80_0000, 0x7fc0_0000), Some("memory writes"));
     }
 
     #[test]
