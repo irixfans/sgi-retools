@@ -191,6 +191,8 @@ fn build(source: &Path, unit: &Unit, routine: u64, image: &Image, extra: &Extra,
         let reachable = |at: &u64| !matches!(name, "memset" | "memcpy" | "memmove") || at >> 28 == routine >> 28;
         let address = match image.routines.get(name).map(|r| r.0).filter(reachable).or(data) {
             Some(address) => address,
+            // compiler-builtins, which the libraries provide
+            None if name.starts_with("__") => continue,
             None => {
                 let address = canonical(image.abi, region(image.abi, routine, 0x0d00_0000)) + 8 * stubs.len() as u64;
                 stubs.insert(address, name.to_string());
@@ -428,6 +430,13 @@ mod tests {
         let v = check(&source, AT, &image, extra, 8, &dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         v
+    }
+
+    #[test]
+    fn a_compiler_helper_is_linked_not_stubbed() {
+        // int to float and back is a call into compiler-builtins without an FPU
+        let body = "let low = x & 0xff; let same = (low as f32 + 0.5) as i32; helper(x + 1) + 2 + (same - low)";
+        assert_eq!(verdict(body, "builtins"), Verdict::Pass);
     }
 
     #[test]
