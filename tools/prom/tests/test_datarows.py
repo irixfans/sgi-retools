@@ -14,8 +14,8 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import build  # noqa: E402
-from prom.symbols import access, binary, datarows  # noqa: E402
-from test_bounds import BASE, NOP, T0, T1, addiu, assemble, i_type, lw, main_calling, pop, push  # noqa: E402
+from prom.symbols import access, binary, components, datarows  # noqa: E402
+from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, i_type, lw, main_calling, pop, push, unit  # noqa: E402
 
 
 def image():
@@ -237,6 +237,17 @@ class FitPointers(unittest.TestCase):
         self.assertIsNone(self.fit([1, 2, 3, 4], 'unsigned int[4]', []))
         self.assertIsNone(self.fit([0, 0x10, 0, 0x20], 'unsigned long long[2]', [0, 8]))
         self.assertIsNone(self.fit([0, 0x10, 0, 0x20], 'char[16]', [0, 8]))
+
+
+class Components(unittest.TestCase):
+    def test_a_constant_record_passed_to_AddChild_is_typed_field_by_field(self):
+        items = [('label', 'main'), *push(), ('la', 5, 'template'), ('jal', 'add'), NOP, *pop(), ('label', 'add'), JR_RA, NOP,
+                 ('label', 'template'), *[0] * 9]
+        img, spans, at = unit(items, ('main', 'add', 'template'))
+        doc = {'functions': [{'address': {'segment': 'seg', 'address': hex(BASE + s)}, 'size': hex(z), 'name': n}
+                             for (s, z), n in zip(spans, ('main', 'AddChild'))], 'data': []}
+        got = [(int(r['address'], 16) - BASE - at['template'], r['type']) for _, r in components.rows(doc, 'seg', img)]
+        self.assertEqual(got, [(0, 'unsigned int[3]'), (0xc, 'unsigned short[2]'), (0x10, 'unsigned int[4]'), (0x20, 'void *')])
 
 
 if __name__ == '__main__':

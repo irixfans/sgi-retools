@@ -8,7 +8,7 @@ from bisect import bisect
 from collections import defaultdict
 
 from .. import layouts
-from . import access, corrections, data_span, formats, pointers, prepare, protos, regions, settle, units
+from . import access, components, corrections, data_span, formats, pointers, prepare, protos, regions, settle, units
 
 CAP = 0x100             # bytes a row at a pointer target takes when nothing after it says where it ends
 MIN_TEXT = 4            # characters of a string a gap is searched for
@@ -458,6 +458,9 @@ def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
                     r['type'] = typ
     doc['data'] = sorted((r for rs in rows.values() for r in rs), key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
     state(doc, fixes, refs)
+    for unit, img in ready:
+        if img:
+            state(doc, components.rows(doc, unit.segment, img, header), refs)
     access.apply(doc, ready, refs, set(fresh), protos.declared(doc['functions'], header) if header else None)
     rows, final = pointers.find(an, doc, alone, zeroed=False)
     while refit(doc, ready, refs, rows):
