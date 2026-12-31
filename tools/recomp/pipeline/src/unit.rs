@@ -303,6 +303,26 @@ fn whole_arrays(c: &str) -> String {
     out
 }
 
+/// Ghidra copies a short character array, and compares one with a constant, as the word it holds.
+fn array_words(c: &str, globals: &[Global]) -> String {
+    let mut out = c.to_owned();
+    for (size, ty) in [("2", "ushort"), ("4", "uint"), ("8", "ulonglong")] {
+        let local = format!(" [{size}];");
+        let mut names: Vec<String> =
+            c.lines().filter_map(|l| l.trim().strip_prefix("char ")?.strip_suffix(&local)).map(str::to_owned).collect();
+        names.extend(globals.iter().filter(|g| g.ty == format!("char[{size}]")).map(|g| printed(&g.name)));
+        for name in &names {
+            for op in ["==", "!="] {
+                out = out.replace(&format!("({name} {op} ({ty})"), &format!("(*({ty} *){name} {op} ({ty})"));
+            }
+            for from in &names {
+                out = out.replace(&format!(" {name} = {from};\n"), &format!(" *({ty} *){name} = *({ty} *){from};\n"));
+            }
+        }
+    }
+    out
+}
+
 /// A call through a data pointer needs it to be a pointer to code. `data` are the names declared as one.
 fn called_data(c: &str, data: &BTreeSet<&str>) -> String {
     let mut parts = c.split("(*");
@@ -633,7 +653,7 @@ pub struct Context<'a> {
 
 /// The translation unit for the routine `name` whose Ghidra C is `c`.
 pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &[Access]) -> String {
-    let mut c = whole_arrays(&whole_tlb_reads(&whole_registers(&respell(c, globals))));
+    let mut c = array_words(&whole_arrays(&whole_tlb_reads(&whole_registers(&respell(c, globals)))), globals);
     c = incoming_registers(&c, if ctx.pointer_bytes == 8 { 8 } else { 4 });
     c = aliased_cases(&one_frame(&c));
     let code_pointer = |g: &&Global| {
@@ -905,6 +925,13 @@ mod tests {
     fn an_unsigned_byte_is_compared_with_the_byte_it_holds() {
         let c = "  UCHAR *p;\n  char *q;\n  if ((*p != -1) && (*q != -1)) {\n";
         assert!(unsigned_bytes(c).contains("(*p != 0xff) && (*q != -1)"));
+    }
+
+    #[test]
+    fn a_short_character_array_is_copied_and_compared_as_its_word() {
+        let c = "  char acVar5 [4];\n  acVar5 = pad_1;\n  if (acVar5 == (uint)0x0) {\n";
+        let out = array_words(c, &[global("pad_1", "0x81000000", "char[4]", 4)]);
+        assert!(out.contains("  *(uint *)acVar5 = *(uint *)pad_1;\n  if (*(uint *)acVar5 == (uint)0x0) {"), "{out}");
     }
 
     #[test]
