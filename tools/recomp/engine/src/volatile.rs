@@ -1,18 +1,21 @@
 //! Every access through a raw pointer is volatile: rustc otherwise splits, merges or drops device accesses.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use syn::visit::{self, Visit};
 use syn::visit_mut::{self, VisitMut};
 use syn::{BinOp, Expr, UnOp, parse_quote};
 
 use crate::rules::{Access64, DeviceMemory};
-use crate::ty::{Env, Ty, unparen};
+use crate::ty::{Env, Ty, path_name, unparen};
 
 pub struct Volatile<'a> {
     pub env: &'a Env,
     /// Used only where a 64-bit access would otherwise be split.
     pub access64: Option<&'a Access64>,
     pub device: Option<&'a DeviceMemory>,
+    /// Locals that only ever point into a listed structure, from [`device_locals`](Volatile::device_locals).
+    pub locals: BTreeSet<String>,
     pub left: BTreeSet<String>,
 }
 
@@ -59,7 +62,29 @@ impl Volatile<'_> {
                 "offset" | "add" | "wrapping_offset" | "wrapping_add" => self.device_pointer(&m.receiver),
                 _ => false,
             },
+            Expr::Path(_) => path_name(e).is_some_and(|name| self.locals.contains(&name)),
             _ => false,
+        }
+    }
+
+    pub fn device_locals(&mut self, block: &syn::Block) {
+        let mut assigned = Assigned::default();
+        assigned.visit_block(block);
+        let mut found = true;
+        while found {
+            found = false;
+            // a parameter arrives holding an address from elsewhere
+            for (local, values) in assigned.values.iter().filter(|(name, _)| assigned.locals.contains(*name)) {
+                // one value has to come from elsewhere; then it is assumed, as another may step it
+                if !self.locals.contains(local) && values.iter().any(|v| self.device_pointer(v)) {
+                    self.locals.insert(local.clone());
+                    if values.iter().all(|v| self.device_pointer(v)) {
+                        found = true;
+                    } else {
+                        self.locals.remove(local);
+                    }
+                }
+            }
         }
     }
 
@@ -154,6 +179,26 @@ impl Volatile<'_> {
             Expr::Paren(p) => self.place(&mut p.expr),
             other => self.visit_expr_mut(other),
         }
+    }
+}
+
+/// What each variable is assigned in a routine, its null start aside.
+#[derive(Default)]
+struct Assigned<'ast> {
+    locals: BTreeSet<String>,
+    values: BTreeMap<String, Vec<&'ast Expr>>,
+}
+
+impl<'ast> Visit<'ast> for Assigned<'ast> {
+    fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
+        if let Some(name) = path_name(&a.left) {
+            self.values.entry(name).or_default().push(&a.right);
+        }
+        visit::visit_expr_assign(self, a);
+    }
+
+    fn visit_pat_ident(&mut self, p: &'ast syn::PatIdent) {
+        self.locals.insert(p.ident.to_string());
     }
 }
 

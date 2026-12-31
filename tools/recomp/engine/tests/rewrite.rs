@@ -415,3 +415,24 @@ fn an_array_reached_through_a_loaded_device_pointer_is_device_memory() {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" .", ".");
     has(&text, "rt::bus::write32( ((&raw const");
 }
+
+#[test]
+fn a_local_that_only_points_into_device_memory_is_device_memory() {
+    let (t, _) = ring("let mut w: *mut uint = ::core::ptr::null_mut(); let mut u: *mut uint = ::core::ptr::null_mut(); w = &raw mut (*p).head as *mut uint; u = w.offset(1 as ::core::ffi::c_int as isize); *u = *w;");
+    has(&t, "rt::bus::write32(u, rt::bus::read32(w));");
+}
+
+#[test]
+fn a_local_that_also_points_elsewhere_is_not_device_memory() {
+    let (t, _) = ring("let mut w: *mut uint = ::core::ptr::null_mut(); w = &raw mut (*p).head as *mut uint; w = a1 as *mut uint; *w = 0 as uint;");
+    assert!(!t.contains("bus::write"), "{t}");
+}
+
+#[test]
+fn a_pointer_parameter_that_only_steps_itself_is_not_device_memory() {
+    let unit = format!("{HEAD}#[no_mangle]\npub unsafe extern \"C\" fn f(mut s: *mut uint) {{ s = s.offset(1 as ::core::ffi::c_int as isize); *s = 0 as uint; }}\n");
+    let mut rules = Rules::parse(RULES).unwrap();
+    rules.merge(&format!("format = 1\n{RING}")).unwrap();
+    let text = rewrite(&unit, &rules, 0x8100_0000).unwrap().text;
+    assert!(!text.contains("bus::"), "{text}");
+}

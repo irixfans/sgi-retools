@@ -140,7 +140,8 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     let renamed = environment(&file, &function, rules.pointer_bits);
     tidy::Unchecked(&renamed).visit_block_mut(&mut function.block);
     let mut volatile =
-        volatile::Volatile { env: &renamed, access64: rules.access64.as_ref(), device: rules.device_memory.as_ref(), left: BTreeSet::new() };
+        volatile::Volatile { env: &renamed, access64: rules.access64.as_ref(), device: rules.device_memory.as_ref(), locals: BTreeSet::new(), left: BTreeSet::new() };
+    volatile.device_locals(&function.block);
     volatile.visit_block_mut(&mut function.block);
     left.extend(volatile.left);
     for attributes in rules.attributes.iter().filter(|a| (a.start..a.end).contains(&address)).take(1) {

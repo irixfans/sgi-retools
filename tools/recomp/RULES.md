@@ -95,8 +95,8 @@ lines = ['#[link_section = ".text.fn_{offset:05x}"]', '#[export_name = "rb_fn_{o
   keeps its width and its place. On a 32-bit image rustc splits a 64-bit one in two, so with `[access64]` it
   calls the runtime instead; neither function swaps bytes.
 - With `[device_memory]`, an access reached through a pointer to a listed structure calls `read{bits}` or
-  `write{bits}` in `path`, for the width of that access, which can differ from the field's. A pointer loaded out
-  of such a structure does not carry the rule to what it points at. An access of unknown width is reported.
+  `write{bits}` in `path`, for the width of that access, which can differ from the field's. So does a local that is only ever
+  assigned such a pointer. A pointer loaded out of such a structure does not carry the rule to what it points at. An access of unknown width is reported.
 - A `[[struct]]` rule does the same for `(*p).field` when `p` has that type.
 - A read or write of a static named in `[cp0.registers]` becomes the `[cp0]` call, and its `extern` declaration is
   dropped. The statics are all declared 64-bit, so the width comes from the routine's CP0 instructions, not the type.
