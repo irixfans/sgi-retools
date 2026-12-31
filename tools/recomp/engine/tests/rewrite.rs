@@ -403,3 +403,15 @@ fn a_device_structure_inside_another_is_still_device_memory() {
     has(&text, "rt::bus::write32(&raw mut (*p).ring.head, arg1)");
     has(&text, "::core::ptr::write_volatile(&raw mut (*p).seen, arg1)");
 }
+
+#[test]
+fn an_array_reached_through_a_loaded_device_pointer_is_device_memory() {
+    let unit = format!(
+        "{HEAD}#[repr(C)] pub struct ring {{ pub slot: [uint; 4] }}\n#[repr(C)] pub struct host {{ pub ring: *mut ring }}\n#[no_mangle]\npub unsafe extern \"C\" fn f(h: *mut host, a1: uint) {{ (*(*h).ring).slot[a1 as usize] = a1; }}\n"
+    );
+    let mut rules = Rules::parse(RULES).unwrap();
+    rules.merge(&format!("format = 1\n{RING}")).unwrap();
+    let text = rewrite(&unit, &rules, 0x8100_0000).unwrap().text;
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" .", ".");
+    has(&text, "rt::bus::write32( ((&raw const");
+}

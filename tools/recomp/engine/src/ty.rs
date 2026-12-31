@@ -144,6 +144,11 @@ impl Env {
                 }
                 (method.starts_with("wrapping_") || method == "offset").then(|| self.type_of(&m.receiver)).flatten()
             }
+            // a load already made volatile, inside the place being looked at
+            Expr::Call(c) if matches!(&*c.func, Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "read_volatile")) => match self.type_of(c.args.first()?)? {
+                Ty::Ptr(to) => Some(*to),
+                _ => None,
+            },
             Expr::Call(c) => self.functions.get(&path_name(&c.func)?)?.1.clone(),
             _ => None,
         }
