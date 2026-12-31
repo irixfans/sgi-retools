@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import analyze  # noqa: E402
 from prom.schema import validate  # noqa: E402
 from prom.symbols import binary, code_document, jumped, source, split_at, vector_roles  # noqa: E402
-from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, pop, push, unit  # noqa: E402
+from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, lw, pop, push, unit  # noqa: E402
 
 SLOTS = 6
 
@@ -77,6 +77,13 @@ class Vectors(unittest.TestCase):
         funcs = binary.analyse(img, [s for s, _ in spans])
         got = {f.start: (f.size, f.tail) for f in split_at(img, funcs, jumped(img, funcs), tail=True)}
         self.assertEqual((got[at['other']], got[at['body']]), ((4, False), (12, True)))
+
+    def test_a_routine_that_dispatches_through_a_table_is_not_split(self):
+        items = [('label', 'main'), *push(), ('jal', 'other'), NOP, ('jal', 'stub'), NOP, *pop(), ('label', 'other'), lw(T1, 0, T0),
+                 T1 << 21 | 8, ('label', 'body'), addiu(T0, T0, 1), JR_RA, NOP, ('label', 'stub'), ('j', 'body'), NOP, *[NOP] * 4]
+        img, spans, at = unit(items, ('main', 'other', 'stub'))
+        funcs = [binary.Func(s, z, (), [], (), 0, False) for s, z in spans]
+        self.assertEqual(jumped(img, funcs), set())
 
 
 if __name__ == '__main__':

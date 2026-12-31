@@ -184,18 +184,26 @@ def entry_offsets(img, roles):
     return out
 
 
+def _dispatches(words, s, e):
+    """True when the routine in words [s, e) jumps to an address it has just loaded: a switch, whose table a split would cut."""
+    return any(words[i] >> 26 == 0 and words[i] & 63 == 8 and (words[i] >> 21) & 31 != 31
+               and any(words[k] >> 26 in (0x23, 0x27, 0x37) and (words[k] >> 16) & 31 == (words[i] >> 21) & 31 for k in range(max(s, i - 4), i))
+               for i in range(s, e))
+
+
 def jumped(img, funcs):
     """Byte offsets where a j from one routine lands inside another: a shared tail that needs an entry of its own."""
     words, out = img.words, set()
     spans = sorted((f.start, f.start + f.size) for f in funcs)
     starts = [s for s, _ in spans]
+    code = {s for s, e in spans if all(map(binary.is_insn, words[s // 4:e // 4]))}      # a j among data is no jump
     for s, e in spans:
-        for i in range(s // 4, e // 4):
+        for i in range(s // 4, e // 4) if s in code else ():
             to = img.offset28((words[i] & 0x3ffffff) << 2, 4 * i) if words[i] >> 26 == 2 else None
             if to is None or to % 4 or s <= to < e or not to or _transfers(words[to // 4 - 1]):
                 continue
             k = bisect(starts, to) - 1
-            if k >= 0 and starts[k] < to < spans[k][1]:
+            if k >= 0 and starts[k] < to < spans[k][1] and starts[k] in code and not _dispatches(words, starts[k] // 4, spans[k][1] // 4):
                 out.add(to)
     return out
 
