@@ -411,7 +411,8 @@ def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
             if all(r['name_kind'] == 'placeholder' for r in hit):
                 for r in hit:
                     mine.remove(r)
-                put(a, n, 'void *' if n == w else 'void *[%d]' % (n // w), 'data_%08x' % a, 'placeholder')
+                typ = 'void *' if w == (8 if wide else 4) else 'unsigned long long' if w == 8 else 'unsigned int'
+                put(a, n, typ if n == w else '%s[%d]' % (typ, n // w), 'data_%08x' % a, 'placeholder')
         for (a, z), (b, _) in zip(sorted(funcs), sorted(funcs)[1:]) if img.derived else ():     # text between two routines
             x, y = a + z, b
             body = img.data[x - img.base:y - img.base]

@@ -100,6 +100,30 @@ class Switch(unittest.TestCase):
         out, _ = build.build(data, 'blob.img', None, [], None)
         self.assertEqual([r for r in json.loads(out['blob.img.pointers.json']) if r['target_kind'] == 'label'], [])
 
+    def test_a_table_of_8_byte_entries_in_a_32_bit_unit_lists_the_low_word_of_each(self):
+        items = [*main_calling('sw', 'other'), ('label', 'sw'), sltiu(T1, A0, 2), ('b0', T1, 'dflt'), NOP,
+                 dsll(T1, A0, 3), ('la', T0, 'tab'), *daddu(T0, T0, T1), LD(T0, T0), jr(T0), NOP,
+                 ('label', 'c0'), addiu(2, 0, 10), JR_RA, NOP, ('label', 'c1'), addiu(2, 0, 11), JR_RA, NOP,
+                 ('label', 'dflt'), addiu(2, 0, 0), JR_RA, NOP,
+                 ('label', 'other'), *push(), addiu(T0, T0, 1), *pop(), *[NOP] * 8,
+                 ('label', 'tab'), 0xffffffff, ('word', 'c0'), 0xffffffff, ('word', 'c1')]
+        items.insert(-5, NOP) if assemble(items)[1]['tab'] % 8 else None
+        data, at = assemble(items)
+        rows = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.pointers.json'])
+        got = [(int(r['address'], 16) - BASE - at['tab'], int(r['target'], 16) - BASE, r['width']) for r in rows if 'switch table' in r['why']]
+        self.assertEqual(got, [(4, at['c0'], 4), (12, at['c1'], 4)])
+
+    def test_pointers_that_carry_on_past_a_switch_table_are_still_sure(self):
+        for after, sure in (([0, ('word', 'other'), 0, ('word', 'other'), 0], (20, 28)), ([0, 0, 0, ('word', 'other'), 0], (28,))):
+            items = [*main_calling('sw', 'other'), ('label', 'sw'), sltiu(T1, A0, 2), ('b0', T1, 'dflt'), NOP,
+                     dsll(T1, A0, 3), ('la', T0, 'tab'), *daddu(T0, T0, T1), LD(T0, T0), jr(T0), NOP,
+                     ('label', 'c0'), JR_RA, NOP, ('label', 'c1'), JR_RA, NOP, ('label', 'dflt'), JR_RA, NOP,
+                     ('label', 'other'), *push(), *pop(), *[NOP] * 0x108,
+                     ('label', 'tab'), 0xffffffff, ('word', 'c0'), 0xffffffff, ('word', 'c1'), *after]
+            data, at = assemble(items)
+            rows = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.pointers.json'])
+            self.assertEqual([r['sure'] for r in rows if int(r['address'], 16) - BASE - at['tab'] in sure], [True] * len(sure))
+
     def test_two_runs_write_the_same_bytes(self):
         data, _ = image()
         a = build.build(data, 'blob.img', None, [], None)[0]['blob.img.pointers.json']

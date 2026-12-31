@@ -275,9 +275,11 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
             for t in found.get(s, ()):
                 switch.append((s, t))
                 for k, (v, to) in enumerate(zip(t['entries'], t['targets'])):
-                    entry.setdefault(t['address'] - img.base + k * width, (k, t, s, v, to))
+                    # an entry wider than the unit's pointer holds it sign-extended: the pointer is its low (last) word
+                    low = max(t['width'] - width, 0)
+                    entry.setdefault(t['address'] - img.base + k * t['width'] + low, (k, t, s, v & (1 << 8 * (t['width'] - low)) - 1, to))
                 if tables is not None:
-                    tables.append((seg, t['address'], t['count'] * width, width))
+                    tables.append((seg, t['address'], t['count'] * t['width'], t['width']))
         cands, extra = {}, set()      # extra: the candidates that aim into the zero-filled region
         for i in range(0, len(img.words) - step + 1, step):
             if 4 * i in entry:
@@ -304,6 +306,11 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
         first_table = _tables(sorted(plain), plain, width)
         known = {o: c for o, c in cands.items() if o not in extra}         # and so do values into bss
         table = {**_tables(order, cands, width), **first_table, **_tables(sorted(known), known, width)}
+        # a switch table's entries are not candidates, but pointers after one still share its table or record
+        joined = {**known, **{o: (v, 'routine', to, to, False) for o, (_, _, _, v, to) in entry.items()}}
+        for o, r in _tables(sorted(joined), joined, width).items():
+            if o in cands:
+                table.setdefault(o, r)
         walked = {}     # a table walked by a stepping pointer: its entries from the first word up to the first that is no pointer
         for key, evs in used.items():
             if isinstance(key, tuple) and evs:
@@ -318,6 +325,9 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
         held = {o: c for o, c in cands.items() if o in plain or o in table and c[1] == 'routine' and not any(s < c[2] - img.base < e for s, e in computed)}
         for o, r in _records(sorted(held), held, _tables(sorted(held), held, width)).items():
             if o in plain:
+                records.setdefault(o, r)
+        for o, r in _records(sorted(joined), joined, {o: t for o, t in table.items() if o in cands}).items():
+            if o in cands:
                 records.setdefault(o, r)
         proof = {}
         for off in order:
@@ -378,7 +388,7 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
             tk = 'routine' if to - img.base in starts else 'label'
             if entered is not None:
                 entered.add(v)
-            rows.append({'segment': seg, 'address': _hex(img.base + off), 'width': width, 'target': _hex(v), 'target_kind': tk,
+            rows.append({'segment': seg, 'address': _hex(img.base + off), 'width': min(t['width'], width), 'target': _hex(v), 'target_kind': tk,
                          'target_row': _hex(to if tk == 'routine' else img.base + order_[bisect(order_, to - img.base) - 1]), 'sure': True, 'in_code': bool(pool[off // 4]),
                          'why': 'entry %d of %d of the switch table at %s that code at %s indexes and jumps through' % (
                              k + 1, t['count'], _hex(t['address']), _hex(t['jump']))})
