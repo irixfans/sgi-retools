@@ -431,7 +431,16 @@ fn one_frame(c: &str) -> String {
             declared = true;
         }
         let at = format!("({ty} *)((char *)stack_block + {})", offset - low);
-        let value = if array { format!("({at})") } else { format!("(*{at})") };
+        // no C type is 5, 6 or 7 bytes wide, so such a local is put together from its bytes
+        let odd = ty.strip_prefix("undefined").or_else(|| ty.strip_prefix("uint")).and_then(|n| n.parse::<i64>().ok()).filter(|n| (5..8).contains(n));
+        let value = match odd {
+            Some(n) if !array => {
+                let bytes = (0..n).map(|i| format!("((unsigned long long)((unsigned char *)stack_block)[{}] << {})", offset - low + i, 8 * (n - 1 - i)));
+                format!("({})", bytes.collect::<Vec<_>>().join(" | "))
+            }
+            _ if array => format!("({at})"),
+            _ => format!("(*{at})"),
+        };
         out.push_str(&format!("#define {name} {value}\n"));
         if let Some(ty) = wide(name) {
             out.push_str(&format!("#define _{name} (*({ty} *)((char *)stack_block + {}))\n", offset - low));
@@ -1056,6 +1065,15 @@ mod tests {
         let globals = [global("PTR_s_x_c0+0x10_c1", "0xc1", "undefined *", 8)];
         let unit = build(&ctx, "me", "void me(void) { f(PTR_s_x_c0_0x10_c1); }", &globals, &[]);
         assert!(unit.contains("#define PTR_s_x_c0_0x10_c1 (*(__typeof__(undefined *) *)0xc1UL)"));
+    }
+
+    #[test]
+    fn a_six_byte_local_in_the_stack_block_is_read_byte_by_byte() {
+        // no C type is six bytes, and an eight-byte read would take two of the next local
+        let out = one_frame("void f(void)\n\n{\n  undefined6 uStack_ce;\n  undefined1 auStack_d0 [2];\n  \n  x = uStack_ce;\n}\n");
+        let byte = |at: u32, shift: u32| format!("((unsigned long long)((unsigned char *)stack_block)[{at}] << {shift})");
+        let low = out.split("#define uStack_ce ").nth(1).and_then(|s| s.lines().next()).unwrap_or_default().to_owned();
+        assert_eq!(low, format!("({} | {} | {} | {} | {} | {})", byte(2, 40), byte(3, 32), byte(4, 24), byte(5, 16), byte(6, 8), byte(7, 0)));
     }
 
     #[test]
