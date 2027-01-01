@@ -261,10 +261,22 @@ def fold_cases(img, funcs):
         if home not in out or not out[home].size:
             continue
         end = home + out[home].size
-        run, at, last = [], end, None
+        run, at, last, kept_to = [], end, None, 0
         while at in out and at not in kept and out[at].size and not any(binary.is_prologue(words[i]) for i in range(at // 4, (at + out[at].size) // 4)):
             run.append(at)
             at += out[at].size
+        # a case that reads what its jr's delay slot set cannot be entered alone, and nor can its siblings
+        for _, t in fresh.flow.switches:
+            jr = (t['jump'] - img.base) // 4
+            if not home <= 4 * jr < end:
+                continue
+            targets, cases = {fresh.locate(v) for v in t['targets']}, []
+            for s in run:
+                if s not in targets:
+                    break
+                cases.append(s)
+            if any(_reads(words, s // 4, (s + out[s].size) // 4, evidence.effect(words[jr + 1])[1]) for s in cases):
+                kept_to = cases[-1] + out[cases[-1]].size
         joins = False
         for s in reversed(run):
             body = range(s // 4, (s + out[s].size) // 4)
@@ -275,8 +287,9 @@ def fold_cases(img, funcs):
                         for i in body) or falls and joins
             if joins and last is None:
                 last = s + out[s].size
-            elif not joins:
+            elif not joins and s >= kept_to:
                 last = None
+        last = max(last or 0, kept_to) or None
         if last is None:
             continue
         for s in run:
@@ -284,6 +297,18 @@ def fold_cases(img, funcs):
                 del out[s]
         out[home] = binary._scan(img, home // 4, last // 4)._replace(tail=out[home].tail)
     return [out[s] for s in sorted(out)]
+
+
+def _reads(words, lo, hi, want):
+    """True when the straight-line code at word lo reads a register of want before writing it."""
+    for i in range(lo, hi):
+        uses, defs = evidence.effect(words[i])
+        if uses & want:
+            return True
+        want &= ~defs
+        if not want or i > lo and _transfers(words[i - 1]):
+            break
+    return False
 
 
 def enter_tails(funcs, vectors=()):

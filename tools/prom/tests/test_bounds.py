@@ -183,6 +183,22 @@ class Calls(unittest.TestCase):
         self.assertEqual([x for x in found if x >= at['s']], [at['s'] + 8 * n for n in range(4)])
 
 
+class Cases(unittest.TestCase):
+    def test_cases_that_read_the_jr_delay_slots_register_stay_in_the_dispatcher(self):
+        v0 = 2
+        sll = 4 << 16 | T1 << 11 | 2 << 6
+        addu = T0 << 21 | T1 << 16 | T0 << 11 | 0x21
+        items = [('label', 'main'), ('jal', 'sw'), NOP, JR_RA, NOP, ('label', 'sw'), i_type(0xb, 4, T1, 2), ('bnez', T1, 'go'), NOP,
+                 ('label', 'go'), sll, ('la', T0, 'table'), addu, lw(T0, 0, T0), T0 << 21 | 8, i_type(0xf, 0, v0, 1),
+                 ('label', 'a'), i_type(0xf, 0, v0, 2), JR_RA, NOP, ('label', 'b'), addiu(v0, v0, 1), JR_RA, NOP,
+                 *[NOP] * 8, ('label', 'table'), ('word', 'a'), ('word', 'b'), 0]
+        img, spans, at = unit(items, ('main', 'sw', 'a', 'b'))
+        funcs = [binary.Func(s, n, (), [], (), 0, False) for s, n in spans]
+        sizes = {f.start: f.size for f in symbols.fold_cases(img, funcs)}
+        self.assertNotIn(at['a'], sizes)
+        self.assertNotIn(at['b'], sizes)
+
+
 class Findings(unittest.TestCase):
     def test_a_map_the_instructions_agree_with_is_clean(self):
         img, ents, _ = unit(main_calling('a', 'b') + [('label', 'a'), *push(), *pop(), ('label', 'b'), JR_RA, NOP],
