@@ -151,7 +151,7 @@ public class CallArguments extends GhidraScript {
                     // In n64 each argument named by the format occupies one register slot.
                     boolean wide = currentProgram.getDefaultPointerSize() == 8;
                     if (wide && exact && count > 0) {
-                        formatCalls.add(Long.toUnsignedString(at.getOffset(), 16) + "\t" + count);
+                        formatCalls.add("0x" + Long.toUnsignedString(at.getOffset(), 16) + "\t" + count);
                     }
                     if (fromGpSlot && (count <= call.getNumInputs() - 1 || !exact)) {
                         continue;
