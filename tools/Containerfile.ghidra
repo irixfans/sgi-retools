@@ -63,10 +63,13 @@ COPY ghidra/processors/ia64/Module.manifest ghidra/processors/ia64/extension.pro
 COPY ghidra/processors/ia64/data /opt/ghidra/Ghidra/Processors/IA64/data
 COPY --from=ia64-slaspec /ia64.slaspec /opt/ghidra/Ghidra/Processors/IA64/data/languages/ia64.slaspec
 # o32 code on a 64-bit MIPS: Ghidra's own language with 32-bit FPRs, and o32's calling conventions.
+# CP0 registers change by themselves and by instructions that do not name them, so they are volatile.
 COPY ghidra/processors/mips-o32 /opt/ghidra/Ghidra/Processors/MIPS/data/languages
 RUN cd /opt/ghidra/Ghidra/Processors/MIPS/data/languages \
  && sed 's/^@define FREGSIZE "8"/@define FREGSIZE "4"/' mips.sinc > mipsfp32.sinc \
  && sed '/^:dm[ft]c1/,/^}/s/\bfs\b/fsD/g' mips64Instructions.sinc > mips64fp32.sinc \
+ && sed -f cp0.sed mips32Instructions.sinc > mips32fp32.sinc \
+ && sed 's|^  <register_data>|  <volatile outputop="write_volatile" inputop="read_volatile">\n    <range space="register" first="0x2000" last="0x20ff"/>\n  </volatile>\n&|' mips64.pspec > mips64fp32.pspec \
  && /opt/ghidra/support/sleigh mips64fp32be.slaspec \
  && chmod a+r mips*fp32*
 COPY ghidra/import/sn2-prom/ghidra_scripts/SN2PromImport.java /opt/re-scripts/

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Ghidra reads o32's arguments and results where hand-written routines have them.
+# Ghidra reads o32's arguments and results where hand-written routines have them, and keeps every CP0 access.
 #
 #   tools/recomp/ghidra/tests/o32.sh DIR        DIR is scratch, outside the source tree
 set -eu
@@ -51,6 +51,15 @@ acc40000 # sw a0,0(a2)
 00000000 00000000 00000000 00000000 # up to 0xb0
 03e00008 00001025 # printf(char *a0, ...): jr ra, move v0,zero
 256c6c78 0a000000 # "%llx\n"
+40034800 # ticks(void): mfc0 v1,Count
+40024800 # mfc0 v0,Count
+03e00008 # jr ra
+00431023 # subu v0,v0,v1
+40036000 # write_entry(void): mfc0 v1,Status
+40806000 # mtc0 zero,Status
+42000002 # tlbwi
+03e00008 # jr ra
+40836000 # mtc0 v1,Status
 EOF
     for word in $w; do
         for byte in $(echo "$word" | sed 's/../0x& /g'); do printf "\\$(printf %03o "$byte")"; done
@@ -60,7 +69,8 @@ cat > functions.json <<'EOF'
 [{"entry": "0x81000000", "end": "0x81000014", "name": "scale"}, {"entry": "0x81000014", "end": "0x81000034", "name": "high"},
  {"entry": "0x81000034", "end": "0x81000040", "name": "pair"}, {"entry": "0x81000040", "end": "0x81000060", "name": "negative"},
  {"entry": "0x81000060", "end": "0x81000088", "name": "show"}, {"entry": "0x81000088", "end": "0x810000a0", "name": "wide"},
- {"entry": "0x810000b0", "end": "0x810000b8", "name": "printf"}]
+ {"entry": "0x810000b0", "end": "0x810000b8", "name": "printf"},
+ {"entry": "0x810000c0", "end": "0x810000d0", "name": "ticks"}, {"entry": "0x810000d0", "end": "0x810000e4", "name": "write_entry"}]
 EOF
 cat > types.json <<'EOF'
 {"prototypes": [{"address": "0x81000000", "prototype": "void scale(float *a0, int a1, float a2)"},
@@ -68,6 +78,7 @@ cat > types.json <<'EOF'
  {"address": "0x81000040", "prototype": "int negative(int *a0)"},
  {"address": "0x81000060", "prototype": "void show(int *a0)"},
  {"address": "0x81000088", "prototype": "void wide(long long a0, int *a2)"},
+ {"address": "0x810000c0", "prototype": "int ticks(void)"}, {"address": "0x810000d0", "prototype": "void write_entry(void)"},
  {"address": "0x810000b0", "prototype": "int printf(char *a0, ...)"}]}
 EOF
 printf '810000b0\t1\n' > variadics.tsv
@@ -76,7 +87,8 @@ printf '810000b0\t1\n' > variadics.tsv
     --processor "${O32_LANGUAGE:-MIPS:BE:64:64-32addr-fp32}" --hand-functions functions.json --types types.json \
     --return-pair pair --param-id --post-script CallArguments.java --decompile-all > log.txt 2>&1 || { tail -40 log.txt >&2; exit 1; }
 c=$(python3 -c 'import json, sys; print("\n".join(f.get("c") or "" for f in json.load(open(sys.argv[1]))["functions"]))' "$(sed -n 's/.* functions to //p' log.txt)")
-for want in '*a0 = *a0 * a2;' '(double)a1 * 4294967296.0' '(longlong)uVar1 < 0' ',*(longlong *)a0)' '*a2 = (int)a0;' '>> 0x20)'; do
+for want in '*a0 = *a0 * a2;' '(double)a1 * 4294967296.0' '(longlong)uVar1 < 0' ',*(longlong *)a0)' '*a2 = (int)a0;' '>> 0x20)' \
+    'iVar2 - iVar1' 'iVar1 = Status;' 'Status = (longlong)iVar1;'; do
     case $c in *"$want"*) ;; *) printf 'no %s in:\n%s\n' "$want" "$c" >&2; exit 1 ;; esac
 done
 case $c in *in_* | *extraout_*) printf 'a register nothing sets:\n%s\n' "$c" >&2; exit 1 ;; esac

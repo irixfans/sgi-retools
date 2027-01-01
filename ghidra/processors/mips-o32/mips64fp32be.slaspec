@@ -6,7 +6,7 @@
 @define ISA_VARIANT ""
 
 @include "mipsfp32.sinc"
-@include "mips32Instructions.sinc"
+@include "mips32fp32.sinc"
 @include "mips16.sinc"
 @include "mipsmicro.sinc"
 @include "mips64fp32.sinc"
