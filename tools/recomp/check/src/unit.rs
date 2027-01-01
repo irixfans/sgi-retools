@@ -43,12 +43,12 @@ fn signature(sig: &syn::Signature, aliases: &HashMap<String, syn::Type>, abi: Ab
         syn::FnArg::Typed(t) => Some(mask(&t.ty, aliases, abi)),
         syn::FnArg::Receiver(_) => None,
     });
-    let result = match &sig.output {
-        syn::ReturnType::Default => 0,
-        syn::ReturnType::Type(_, t) => mask(t, aliases, abi),
+    let (result, signed_result) = match &sig.output {
+        syn::ReturnType::Default => (0, false),
+        syn::ReturnType::Type(_, t) => (mask(t, aliases, abi), matches!(spelled(t, aliases, abi).as_str(), "i8" | "i16")),
     };
     let pointer = matches!(&sig.output, syn::ReturnType::Type(_, t) if spelled(t, aliases, abi).starts_with('*'));
-    Signature { params: params.collect(), result, pointer }
+    Signature { params: params.collect(), result, pointer, signed_result }
 }
 
 /// A type with the unit's aliases expanded and C's names for the integers replaced.
@@ -172,6 +172,19 @@ pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_n64_results_extend_narrow_callee_types() {
+        let text = r#"
+            type Node = ::core::ffi::c_short;
+            extern "C" { fn node() -> Node; fn byte() -> u8; }
+            #[no_mangle]
+            pub unsafe extern "C" fn caller() {}
+        "#;
+        let unit = parse(text, Abi::N64).unwrap();
+        assert_eq!(unit.externs["node"].synthetic_return(Abi::N64, 0x1234_8001), 0xffff_ffff_ffff_8001);
+        assert_eq!(unit.externs["byte"].synthetic_return(Abi::N64, 0xf234_80ff), 0xff);
+    }
 
     #[test]
     fn a_callee_declared_unlike_its_definition_is_named() {
