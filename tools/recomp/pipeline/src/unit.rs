@@ -308,22 +308,27 @@ fn opening(text: &str) -> usize {
     0
 }
 
-/// Ghidra stores what fills a character array as an array, which C cannot assign.
+/// Ghidra gives a value the type of an array as wide as it is, which C can neither assign nor cast to.
 fn whole_arrays(c: &str) -> String {
+    const ELEMENTS: [(&str, u64); 6] = [("char", 1), ("uchar", 1), ("short", 2), ("ushort", 2), ("int", 4), ("uint", 4)];
     let mut out = c.to_owned();
-    for (size, ty) in [("2", "ushort"), ("4", "uint"), ("8", "ulonglong")] {
-        let stored = format!(" = (char  [{size}])");
-        out = out
-            .split_inclusive('\n')
-            .map(|line| match line.split_once(&stored) {
-                Some((to, value)) if to.trim_start().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
-                    let name = to.trim_start();
-                    format!("{}*({ty} *){name}{stored}{value}", &to[..to.len() - name.len()])
-                }
-                _ => line.to_owned(),
-            })
-            .collect();
-        out = out.replace(&format!("(char (*) [{size}])"), &format!("({ty} *)")).replace(&format!("(char  [{size}])"), &format!("({ty})"));
+    for (width, ty) in [(2, "ushort"), (4, "uint"), (8, "ulonglong")] {
+        for (element, size) in ELEMENTS.into_iter().filter(|(_, size)| *size < width) {
+            let count = width / size;
+            let value = format!("({element}  [{count}])");
+            let stored = format!(" = {value}");
+            out = out
+                .split_inclusive('\n')
+                .map(|line| match line.split_once(&stored) {
+                    Some((to, rest)) if to.trim_start().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
+                        let name = to.trim_start();
+                        format!("{}*({ty} *){name}{stored}{rest}", &to[..to.len() - name.len()])
+                    }
+                    _ => line.to_owned(),
+                })
+                .collect();
+            out = out.replace(&format!("({element} (*) [{count}])"), &format!("({ty} *)")).replace(&value, &format!("({ty})"));
+        }
     }
     out
 }
@@ -1214,6 +1219,12 @@ mod tests {
     fn an_array_stored_whole_is_stored_as_a_word() {
         let c = "  acStack_c = (char  [4])x;\n";
         assert_eq!(whole_arrays(c), "  *(uint *)acStack_c = (uint)x;\n");
+    }
+
+    #[test]
+    fn an_address_typed_as_a_short_array_is_a_word() {
+        let c = "f((long)(uchar  [8])0xffffffff9fc93b38,(void *)(uint  [2])0xffffffff9fc969e8,(ushort  [2])x,(uchar  [6])y);";
+        assert_eq!(whole_arrays(c), "f((long)(ulonglong)0xffffffff9fc93b38,(void *)(ulonglong)0xffffffff9fc969e8,(uint)x,(uchar  [6])y);");
     }
 
     #[test]
