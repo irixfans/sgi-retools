@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result};
 
 use crate::asm::Image;
+use crate::facts::Routine;
 
 /// The parameters and body of a routine that is straight-line register moves, or None.
 fn translate(words: &[u32]) -> Option<(usize, bool, Vec<String>)> {
@@ -129,9 +130,70 @@ pub fn run(image: &Image, routines: &[(u64, u64)], out: &Path) -> Result<usize> 
     Ok(replaced)
 }
 
+fn delay_entry(name: &str, word: u32, next: &str) -> Option<String> {
+    if word & 0xffe0_07ff != 0x4080_0000 {
+        return None;
+    }
+    let (_, next) = next.split_once("#[no_mangle]")?.1.split_once("pub unsafe extern \"C\" fn ")?;
+    let (callee, signature) = next.split_once('(')?;
+    let (formal, result) = signature.split_once(')')?;
+    let (result, _) = result.split_once('{')?;
+    let mut names = Vec::new();
+    let mut params = Vec::new();
+    for param in formal.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, ty) = param.split_once(':')?;
+        let name = name.trim_start_matches("mut ").trim();
+        names.push(name);
+        params.push(format!("{name}: {}", ty.trim()));
+    }
+    let source = match (word >> 16) & 31 {
+        0 => "0",
+        reg @ 4..=11 => *names.get((reg - 4) as usize)?,
+        _ => return None,
+    };
+    let args = names.join(", ");
+    let params = params.join(", ");
+    let register = (word >> 11) & 31;
+    Some(format!(
+        "extern \"C\" {{\n    fn {callee}({params}){result};\n}}\n\n#[no_mangle]\n\
+         pub unsafe extern \"C\" fn {name}({params}){result}{{\n    \
+             recomp_rt::mtc0::<{register}>({source} as u32);\n    {callee}({args})\n}}\n"
+    ))
+}
+
+/// A call into a return's delay slot executes that instruction and falls through to the next routine.
+pub fn write_delay_entries(image: &Image, entries: &[Routine], out: &Path) -> Result<usize> {
+    let mut written = 0;
+    for entry in entries {
+        if image.word(entry.address - 4) != Some(0x03e0_0008) {
+            continue;
+        }
+        let next = out.join(format!("r_{:x}.rs", entry.address + 4));
+        if !next.with_extension("rs.typed").is_file() {
+            continue;
+        }
+        let next = std::fs::read_to_string(next)?;
+        let Some(unit) = image.word(entry.address).and_then(|word| delay_entry(&entry.name, word, &next)) else { continue };
+        let path = out.join(format!("r_{:x}.rs", entry.address));
+        std::fs::write(&path, unit)?;
+        std::fs::write(path.with_extension("rs.typed"), "")?;
+        written += 1;
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_called_delay_slot_moves_its_argument_before_entering_the_next_routine() {
+        let next = "#[no_mangle]\npub unsafe extern \"C\" fn tail(mut arg0: *mut u8, arg1: u64) -> u64 { 0 }\n";
+        let unit = delay_entry("entry", 0x4085_e000, next).unwrap();
+        assert!(unit.contains("fn entry(arg0: *mut u8, arg1: u64) -> u64"), "{unit}");
+        assert!(unit.contains("recomp_rt::mtc0::<28>(arg1 as u32);\n    tail(arg0, arg1)"), "{unit}");
+        assert!(delay_entry("entry", 0x4005_e000, next).is_none());
+    }
 
     #[test]
     fn an_old_status_register_is_read_before_the_new_one_is_written() {

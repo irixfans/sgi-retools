@@ -34,6 +34,7 @@ pub struct Datum {
 #[derive(Debug, Default)]
 pub struct Facts {
     pub routines: Vec<Routine>,
+    pub delay_entries: Vec<Routine>,
     pub data: Vec<Datum>,
     /// The image's C type header, when chips has one.
     pub types: Option<String>,
@@ -124,7 +125,7 @@ pub fn symbol_rules(data: &[Datum], routines: &[Routine]) -> Result<String> {
 }
 
 /// Parse a chips `*.code.json` into routines sorted by address. Overlapping routines are a facts error.
-pub fn parse_code_map(text: &str) -> Result<(Vec<Routine>, Vec<Datum>)> {
+pub fn parse_code_map(text: &str) -> Result<Facts> {
     let map: CodeMap = serde_json::from_str(text)?;
     let mut uses: HashMap<&str, usize> = HashMap::new();
     for name in map.functions.iter().filter_map(|f| f.name.as_deref()) {
@@ -148,11 +149,16 @@ pub fn parse_code_map(text: &str) -> Result<(Vec<Routine>, Vec<Datum>)> {
     }
     routines.sort_by_key(|r| r.address);
     let mut end = 0;
+    let mut delay_entries = Vec::new();
     // a second entry at a return's delay slot shares that instruction, which Ghidra cannot give two routines
     routines.retain(|r| {
         let shared = r.address + 4 == end;
         if shared {
-            eprintln!("no routine for {} at {:#x}: it is the delay slot of the routine before", r.name, r.address);
+            if r.size == 4 {
+                delay_entries.push(r.clone());
+            } else {
+                eprintln!("no routine for {} at {:#x}: it is the delay slot of the routine before", r.name, r.address);
+            }
         } else {
             end = r.address + r.size;
         }
@@ -163,7 +169,7 @@ pub fn parse_code_map(text: &str) -> Result<(Vec<Routine>, Vec<Datum>)> {
             bail!("chips routines overlap: {} at {:#x} and {} at {:#x}", pair[0].name, pair[0].address, pair[1].name, pair[1].address);
         }
     }
-    Ok((routines, map.data))
+    Ok(Facts { routines, delay_entries, data: map.data, ..Facts::default() })
 }
 
 fn is_identifier(name: &str) -> bool {
@@ -213,12 +219,13 @@ fn restore_held_out(routines: &mut [Routine], text: &str) -> Result<()> {
 /// The facts of one image: `map` is the chips path without its `.code.json` suffix.
 pub fn load(chips: &Path, pin: &str, map: &str, image: &Image) -> Result<Facts> {
     let code = placed(image, show(chips, pin, &format!("{map}.code.json"))?.with_context(|| format!("chips at {pin} has no {map}.code.json"))?)?;
-    let (mut routines, data) = parse_code_map(&code)?;
+    let mut facts = parse_code_map(&code)?;
     if let Some(held) = show(chips, pin, &format!("{map}.heldout.json"))? {
-        restore_held_out(&mut routines, &placed(image, held)?)?;
+        restore_held_out(&mut facts.routines, &placed(image, held)?)?;
     }
-    let manifest = show(chips, pin, &format!("{map}.prom.json"))?;
-    Ok(Facts { routines, data, types: show(chips, pin, &format!("{map}.types.h"))?.map(|t| own_types(&t)), manifest })
+    facts.manifest = show(chips, pin, &format!("{map}.prom.json"))?;
+    facts.types = show(chips, pin, &format!("{map}.types.h"))?.map(|t| own_types(&t));
+    Ok(facts)
 }
 
 /// The same from the directory a `promkit build` wrote, which names its files after the image.
@@ -226,19 +233,19 @@ pub fn load_built(dir: &Path, map: &str, image: &Image) -> Result<Facts> {
     let stem = Path::new(map).file_name().with_context(|| format!("no file name in {map}"))?.to_string_lossy();
     let code = dir.join(format!("{stem}.code.json"));
     let text = std::fs::read_to_string(&code).with_context(|| format!("cannot read {}", code.display()))?;
-    let (mut routines, data) = parse_code_map(&placed(image, text)?)?;
+    let mut facts = parse_code_map(&placed(image, text)?)?;
     match std::fs::read_to_string(dir.join(format!("{stem}.heldout.json"))) {
-        Ok(held) => restore_held_out(&mut routines, &placed(image, held)?)?,
+        Ok(held) => restore_held_out(&mut facts.routines, &placed(image, held)?)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let types = match std::fs::read_to_string(dir.join(format!("{stem}.types.h"))) {
+    facts.types = match std::fs::read_to_string(dir.join(format!("{stem}.types.h"))) {
         Ok(types) => Some(own_types(&types)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let manifest = std::fs::read_to_string(dir.join(format!("{stem}.prom.json"))).ok();
-    Ok(Facts { routines, data, types, manifest })
+    facts.manifest = std::fs::read_to_string(dir.join(format!("{stem}.prom.json"))).ok();
+    Ok(facts)
 }
 
 #[cfg(test)]
@@ -295,7 +302,7 @@ mod tests {
     #[test]
     fn a_routine_in_a_linked_block_sits_where_it_runs() {
         let text = map(&row("0xbfc06fd0", "0x10", r#","link_address":"0xa0004000""#));
-        assert_eq!(parse_code_map(&text).unwrap().0[0].address, 0xa000_4000);
+        assert_eq!(parse_code_map(&text).unwrap().routines[0].address, 0xa000_4000);
     }
 
     #[test]
@@ -307,7 +314,7 @@ mod tests {
             row("0x1030", "0x10", r#","name":"twin","confidence":90"#),
         ]
         .join(","));
-        let (routines, _) = parse_code_map(&text).unwrap();
+        let routines = parse_code_map(&text).unwrap().routines;
         let names: Vec<_> = routines.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["good", "fn_1010", "twin_1020", "twin_1030"]);
     }
@@ -315,14 +322,16 @@ mod tests {
     #[test]
     fn shared_tails_are_not_routines() {
         let text = map(&[row("0x1000", "0x10", ""), row("0x1010", "0x10", r#","kind":"tail""#)].join(","));
-        assert_eq!(parse_code_map(&text).unwrap().0.len(), 1);
+        assert_eq!(parse_code_map(&text).unwrap().routines.len(), 1);
     }
 
     #[test]
-    fn an_entry_at_another_routines_delay_slot_gets_no_routine() {
-        let text = map(&[row("0x1000", "0x14", ""), row("0x1010", "0x10", ""), row("0x1020", "0x10", "")].join(","));
-        let addresses: Vec<u64> = parse_code_map(&text).unwrap().0.iter().map(|r| r.address).collect();
-        assert_eq!(addresses, [0x1000, 0x1020]);
+    fn an_entry_at_another_routines_delay_slot_is_retained_separately() {
+        let text = map(&[row("0x1000", "0x14", ""), row("0x1010", "0x4", ""), row("0x1014", "0x10", "")].join(","));
+        let facts = parse_code_map(&text).unwrap();
+        let addresses: Vec<u64> = facts.routines.iter().map(|r| r.address).collect();
+        assert_eq!(addresses, [0x1000, 0x1014]);
+        assert_eq!(facts.delay_entries[0].address, 0x1010);
     }
 
     #[test]
@@ -334,7 +343,7 @@ mod tests {
     #[test]
     fn data_addresses_have_the_same_shape_as_routine_ones() {
         let text = r#"{"functions":[],"data":[{"address":{"address":"0x81049234","segment":"s"},"name":"str_81049234","size":"0x8","type":"char[8]"}]}"#;
-        let (_, data) = parse_code_map(text).unwrap();
+        let data = parse_code_map(text).unwrap().data;
         assert_eq!((data[0].address.address.as_str(), data[0].ty.as_str()), ("0x81049234", "char[8]"));
     }
 
@@ -357,7 +366,7 @@ mod tests {
     #[test]
     fn sorted_with_prototypes_and_wide_addresses() {
         let text = map(&[row("0xc00000001fc00100", "0x8", r#","prototype":"int f(int a)""#), row("0xc00000001fc00000", "0x8", "")].join(","));
-        let (routines, _) = parse_code_map(&text).unwrap();
+        let routines = parse_code_map(&text).unwrap().routines;
         assert_eq!(routines[0].address, 0xc000_0000_1fc0_0000);
         assert_eq!(routines[1].prototype.as_deref(), Some("int f(int a)"));
     }

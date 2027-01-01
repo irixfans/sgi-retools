@@ -60,8 +60,13 @@ fn main() -> Result<()> {
     if command == "accessors" {
         let code = second::load_image(&work.join("unpack"), &image.image)?.0;
         let routines: Vec<(u64, u64)> = facts.routines.iter().map(|r| (r.address, r.size)).collect();
-        let replaced = accessors::run(&code, &routines, &path("--out")?)?;
+        let out = path("--out")?;
+        let replaced = accessors::run(&code, &routines, &out)?;
         println!("{replaced} register-move routines translated from their instructions");
+        let slots = accessors::write_delay_entries(&code, &facts.delay_entries, &out)?;
+        if slots != 0 {
+            println!("{slots} callable delay slots translated from their instructions");
+        }
         return Ok(());
     }
     if command == "second-look" {
