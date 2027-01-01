@@ -100,6 +100,8 @@ lines = ['#[link_section = ".text.fn_{offset:05x}"]', '#[export_name = "rb_fn_{o
 - In a routine listed in `[unaligned]`, an access of a listed width that would be `read_volatile` or `write_volatile` goes
   through a packed struct, which rustc compiles to the unaligned instructions. `sgi-recomp translate` writes the table to
   `symbols.toml`.
+- `*p = *p & mask | value`, where the mask is all ones shifted by whole bytes, is how Ghidra shows an `swl`, `swr`, `sdl` or `sdr`
+  on its own. It becomes byte stores of the bytes outside the mask.
 - With `[device_memory]`, an access reached through a pointer to a listed structure calls `read{bits}` or
   `write{bits}` in `path`, for the width of that access, which can differ from the field's. So does a local that is only ever
   assigned such a pointer. A pointer loaded out of such a structure does not carry the rule to what it points at. An access of unknown width is reported.

@@ -36,6 +36,35 @@ fn added(pointer: &Expr) -> Option<u32> {
     }
 }
 
+/// Is this all ones shifted by whole bytes, as in `-1i32 << n.wrapping_mul(8)`?
+fn byte_mask(e: &Expr) -> bool {
+    let ones = |e: &Expr| {
+        let text = quote::quote!(#e).to_string().replace(' ', "");
+        matches!(text.as_str(), "-1i32" | "-1i64" | "0xffffffffu32" | "0xffffffffffffffffu64")
+    };
+    match unparen(e) {
+        Expr::Cast(c) => byte_mask(&c.expr),
+        Expr::Binary(b) if matches!(b.op, BinOp::Shl(_) | BinOp::Shr(_)) => {
+            ones(unparen(&b.left))
+                && matches!(unparen(&b.right), Expr::MethodCall(m) if m.method == "wrapping_mul" && matches!(&m.args[0], Expr::Lit(l) if quote::quote!(#l).to_string() == "8"))
+        }
+        _ => false,
+    }
+}
+
+/// The mask and the new bytes in `*p = *p & mask | bytes`, which is how Ghidra shows an `swl` or `sdr` on its own.
+fn partial_store<'a>(place: &Expr, value: &'a Expr) -> Option<(&'a Expr, &'a Expr)> {
+    let Expr::Binary(or) = unparen(value) else { return None };
+    let kept = |e: &'a Expr| match unparen(e) {
+        Expr::Binary(and) if matches!(and.op, BinOp::BitAnd(_)) && unparen(&and.left) == place && byte_mask(&and.right) => Some(&*and.right),
+        _ => None,
+    };
+    if !matches!(or.op, BinOp::BitOr(_)) {
+        return None;
+    }
+    kept(&or.left).map(|mask| (mask, &*or.right)).or_else(|| kept(&or.right).map(|mask| (mask, &*or.left)))
+}
+
 /// rustc loads and stores a packed value with the unaligned instructions.
 pub fn unaligned_type() -> syn::Item {
     parse_quote! {
@@ -298,6 +327,22 @@ fn operator(op: &BinOp) -> Option<BinOp> {
 impl VisitMut for Volatile<'_> {
     fn visit_expr_mut(&mut self, e: &mut Expr) {
         match e {
+            // a load and store of the whole word would write back bytes the original leaves alone
+            Expr::Assign(a) if through_pointer(&a.left) && partial_store(&a.left, &a.right).is_some() => {
+                let (mask, new) = partial_store(&a.left, &a.right).expect("just matched");
+                let (mut mask, mut new) = (mask.clone(), new.clone());
+                self.visit_expr_mut(&mut mask);
+                self.visit_expr_mut(&mut new);
+                self.place(&mut a.left);
+                let (to, mask, new) = (atom(&pointer(&a.left, true)), atom(&mask), atom(&new));
+                *e = parse_quote! {
+                    for (__i, (__keep, __new)) in #mask.to_ne_bytes().into_iter().zip(#new.to_ne_bytes()).enumerate() {
+                        if __keep == 0 {
+                            ::core::ptr::write_volatile(#to.cast::<u8>().add(__i), __new);
+                        }
+                    }
+                };
+            }
             Expr::Assign(a) if through_pointer(&a.left) => {
                 self.place(&mut a.left);
                 self.visit_expr_mut(&mut a.right);

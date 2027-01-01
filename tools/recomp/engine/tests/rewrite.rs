@@ -476,3 +476,19 @@ fn a_variadic_routine_reads_its_further_registers_from_the_list() {
         has(&text, &format!("let in_a3: *mut u32 = *{list}(2usize) as *mut u32;"));
     }
 }
+
+#[test]
+fn a_partial_store_writes_only_its_own_bytes() {
+    let word = "*(a1.wrapping_sub(a1 & 3 as uint) as *mut uint)";
+    let shift = "(4 as uint).wrapping_sub(a1 & 3 as uint).wrapping_mul(8 as uint)";
+    let (left, _) = run("", &format!("{word} = {word} & (-(1 as ::core::ffi::c_int) << {shift}) as uint | *(a0 as *mut uint); return 0;"));
+    let (right, _) = run("", &format!("{word} = *(a0 as *mut uint) | {word} & 0xffffffff as ::core::ffi::c_uint >> {shift}; return 0;"));
+    for text in [left, right] {
+        has(&text, "cast::<u8>().add(__i), __new");
+        assert_eq!(text.matches("read_volatile").count(), 1, "{text}");
+    }
+    // an ordinary change of some bits stays one load and one store
+    let (text, _) = run("", "*(a1 as *mut uint) = *(a1 as *mut uint) & (-(1 as ::core::ffi::c_int) << a0) as uint | 7 as uint; return 0;");
+    assert_eq!(text.matches("read_volatile").count(), 1, "{text}");
+    assert!(!text.contains("cast::<u8>"), "{text}");
+}
