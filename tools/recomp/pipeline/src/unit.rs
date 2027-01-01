@@ -385,9 +385,11 @@ fn called_data(c: &str, data: &BTreeSet<&str>) -> String {
 }
 
 /// Ghidra types some byte pointers `code *` and steps through them, which only a byte pointer can do in Rust. What
-/// it stores through one is a byte.
+/// it stores through one is a byte,
 fn byte_pointers(c: &str) -> String {
     let c = &c.replace("(code)", "(undefined1)");
+    // and a local it types `code` holds one
+    let c = &c.split_inclusive('\n').map(|l| if l.starts_with("  code ") && !l.contains('*') { l.replacen("code", "undefined1", 1) } else { l.into() }).collect::<String>();
     let names: Vec<&str> = c.lines().filter_map(|l| l.strip_prefix("  code *")?.strip_suffix(';').filter(|n| !n.contains(['*', ' ']))).collect();
     let word = |ch: char| ch.is_alphanumeric() || ch == '_';
     let stepped = |name: &&str| {
@@ -1542,6 +1544,12 @@ mod tests {
     fn a_value_ghidra_types_as_code_is_a_byte() {
         let c = "  undefined1 uStack_f0;\n  uStack_f0 = (code)0x25;\n  (*(code *)a1)();\n";
         assert_eq!(byte_pointers(c), "  undefined1 uStack_f0;\n  uStack_f0 = (undefined1)0x25;\n  (*(code *)a1)();\n");
+    }
+
+    #[test]
+    fn a_local_ghidra_types_as_code_is_a_byte() {
+        let c = "  code cVar7;\n  code *pcVar8;\n  cVar7 = (code)(*pcVar8)();\n";
+        assert_eq!(byte_pointers(c), "  undefined1 cVar7;\n  code *pcVar8;\n  cVar7 = (undefined1)(*pcVar8)();\n");
     }
 
     #[test]
