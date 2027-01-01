@@ -782,6 +782,14 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let abi = side.abi;
     let fp_moves = side.fp_moves;
     let indirect = side.indirect.cloned();
+    let argument_data = if indirect.is_none() {
+        // Treat executable bytes in the rewrite as addresses even when the first byte is zero.
+        let start = physical(side.body.start);
+        let end = start + (side.body.end - side.body.start);
+        loaded.iter().flat_map(|r| [r.start..r.end.min(start), r.start.max(end)..r.end]).filter(|r| !r.is_empty()).collect()
+    } else {
+        loaded
+    };
     let recorded = case.recorded.clone();
     let limit = side.instructions;
     let (callees, signatures) = (side.callees.clone(), side.signatures.clone());
@@ -813,12 +821,12 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             let index = symbol_basename(&name) == "index";
             let result = if index { index_result(uc, &s, abi) } else { None };
             let mut sig = signatures.get(&name).cloned().unwrap_or_default();
-            let mut args = arguments(uc, &mut s, &loaded, abi, &sig);
+            let mut args = arguments(uc, &mut s, &argument_data, abi, &sig);
             // a variadic callee declares only what comes before what its format reads
             if let Some((at, read)) = format_reads(&name, &args) {
                 if signatures.contains_key(&name) && at + 1 + read.len() > sig.params.len() {
                     sig.params.extend_from_slice(&read[sig.params.len().saturating_sub(at + 1)..]);
-                    args = arguments(uc, &mut s, &loaded, abi, &sig);
+                    args = arguments(uc, &mut s, &argument_data, abi, &sig);
                 }
             }
             // what the last call left behind, which a site reached over another path never overwrote
@@ -871,7 +879,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
                 let word = if abi == Abi::O32 { u64::from(u32::MAX) } else { u64::MAX };
                 for &register in ARGS.iter().take(count as usize) {
                     let w = uc.reg_read(register).unwrap_or(0) & word;
-                    args.push(if indirect.is_some() && left(uc, register) { Value::Unset } else { value(uc, &loaded, w) });
+                    args.push(if indirect.is_some() && left(uc, register) { Value::Unset } else { value(uc, &argument_data, w) });
                 }
             }
             s.trace.calls.push((name.clone(), args));
@@ -1508,6 +1516,24 @@ mod tests {
             let trace = execute(&side, &case).unwrap();
             assert!(matches!(trace.end, End::Returned(result, _) if result == expected));
             assert_eq!(trace.calls.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_pointer_to_the_rewrite_code_is_kept_as_an_address() {
+        // nop; move s0,ra; jal observe; nop; jr s0; nop
+        let code = [NOP, 0x03e0_8025, 0x0c40_0400, NOP, 0x0200_0008, NOP];
+        let entry = extend(AT);
+        let text = entry + 0x2000;
+        let segments = [(entry, code.iter().flat_map(|w| w.to_be_bytes()).collect()), (text, vec![0])];
+        let callees = HashMap::from([(entry + 0x1000, "observe".to_string())]);
+        let signatures = HashMap::from([("observe".to_string(), Signature { params: vec![u64::MAX], result: 0 })]);
+        let body = entry..entry + 4 * code.len() as u64;
+        let side = Side { instructions: INSTRUCTIONS, abi: Abi::N64, segments: &segments, entry, body, tails: &[], callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None };
+        for (argument, expected) in [(entry, Value::Word(entry)), (text, Value::Text(Vec::new()))] {
+            let case = Case { args: vec![argument], seed: 7, pointers: false, recorded: None };
+            let trace = execute(&side, &case).unwrap();
+            assert_eq!(trace.calls[0].1, vec![expected]);
         }
     }
 
