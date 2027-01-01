@@ -1,4 +1,4 @@
-"""Two calls through pointers in a loop; the second passes a stack buffer set in its delay slot.
+"""Indirect calls that pass a stack buffer or a sign-extended halfword.
 
     python3 synthetic.py DIR      writes calls.bin, calls.tsv and variadics.tsv there
 """
@@ -6,7 +6,7 @@ import pathlib
 import struct
 import sys
 
-ZERO, AT, V0, A0, A1, A2, S2, T8, GP, SP, RA = 0, 1, 2, 4, 5, 6, 18, 24, 28, 29, 31
+ZERO, AT, V0, A0, A1, A2, S0, S2, T8, GP, SP, RA = 0, 1, 2, 4, 5, 6, 16, 18, 24, 28, 29, 31
 
 
 def itype(op):
@@ -36,3 +36,12 @@ out.mkdir(parents=True, exist_ok=True)
 calls = [f"{0x88000000 + 4 * n:x}\t3\n" for n, w in enumerate(words) if w >> 26 == 0 and w & 63 == 9]
 (out / "calls.tsv").write_text("".join(calls))
 (out / "variadics.tsv").write_text("")
+
+signed = out / "signed"
+signed.mkdir(exist_ok=True)
+words = [daddiu(SP, SP, -32), sd(SP, RA, 24), sd(SP, S0, 16), move(S0, A1), jalr(A0), move(A0, ZERO)]
+# dsll32 and dsra32 by 16 preserve the sign of the low halfword.
+words += [0x00022c3c, jalr(S0), 0x0005243f, ld(SP, S0, 16), ld(SP, RA, 24), RA << 21 | 8, daddiu(SP, SP, 32)]
+(signed / "calls.bin").write_bytes(struct.pack(f">{len(words)}I", *words))
+(signed / "calls.tsv").write_text("88000010\t0\n8800001c\t1\n")
+(signed / "variadics.tsv").write_text("")

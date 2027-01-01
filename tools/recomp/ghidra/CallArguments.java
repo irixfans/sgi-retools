@@ -16,12 +16,14 @@ import java.util.stream.Collectors;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.data.AbstractIntegerDataType;
 import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.FunctionDefinitionDataType;
 import ghidra.program.model.data.LongDataType;
 import ghidra.program.model.data.LongLongDataType;
 import ghidra.program.model.data.ParameterDefinition;
 import ghidra.program.model.data.ParameterDefinitionImpl;
+import ghidra.program.model.data.Undefined;
 import ghidra.program.model.data.Undefined4DataType;
 import ghidra.program.model.data.Undefined8DataType;
 import ghidra.program.model.data.VoidDataType;
@@ -40,7 +42,8 @@ public class CallArguments extends GhidraScript {
         decompiler.openProgram(currentProgram);
         List<String[]> waiting = Files.readAllLines(calls.toPath()).stream().map(line -> line.split("\t")).collect(Collectors.toList());
         // o32 addresses and arguments are both four bytes, n64 eight
-        DataType word = currentProgram.getDefaultPointerSize() == 8 ? Undefined8DataType.dataType : Undefined4DataType.dataType;
+        boolean wide = currentProgram.getDefaultPointerSize() == 8;
+        DataType word = wide ? Undefined8DataType.dataType : Undefined4DataType.dataType;
         // the most arguments each call has shown: pinning one call can make Ghidra drop another's
         Map<String, Integer> counts = new HashMap<>();
         Set<String> pinned = new HashSet<>();
@@ -75,15 +78,21 @@ public class CallArguments extends GhidraScript {
                 int count = Math.max(counts.getOrDefault(field[0], Integer.parseInt(field[1])), call.getNumInputs() - 1);
                 counts.put(field[0], count);
                 // under o32 a later pass may still widen an argument, so every signature is pinned there
-                if (word.getLength() == 8 && count == call.getNumInputs() - 1) {
-                    continue;
-                }
+                boolean needsOverride = !wide || count != call.getNumInputs() - 1;
                 ParameterDefinition[] parameters = new ParameterDefinition[count];
                 for (int i = 0; i < count; i++) {
                     DataType type = i + 1 < call.getNumInputs() ? call.getInput(i + 1).getHigh().getDataType() : word;
                     // an o32 register reads as eight bytes, but passes four
                     type = type.getLength() > word.getLength() ? word : type;
+                    if (wide && type.getLength() < word.getLength()
+                            && (type instanceof AbstractIntegerDataType || Undefined.isUndefined(type))) {
+                        type = word();
+                        needsOverride = true;
+                    }
                     parameters[i] = new ParameterDefinitionImpl("a" + i, type, null);
+                }
+                if (!needsOverride) {
+                    continue;
                 }
                 FunctionDefinitionDataType signature = new FunctionDefinitionDataType("indirect" + field[0]);
                 signature.setArguments(parameters);
