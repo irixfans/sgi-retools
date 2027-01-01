@@ -539,6 +539,16 @@ fn privileged(uc: &mut Unicorn<()>, pc: u64, fp_moves: bool, little: bool) -> Op
     }
 }
 
+/// The code of a breakpoint a programmer wrote. A compiler's own checks use 6 for overflow and 7 for division by
+/// zero, in either half of the field, and a rewrite need not repeat those.
+fn breakpoint(uc: &Unicorn<()>, pc: u64, little: bool) -> Option<u64> {
+    let mut bytes = [0; 4];
+    uc.mem_read(physical(pc), &mut bytes).ok()?;
+    let w = order(little, bytes);
+    let code = w >> 6 & 0xf_ffff;
+    (w & 0xfc00_003f == 13 && !matches!(code, 6 | 7) && !matches!(code >> 10, 6 | 7)).then_some(code.into())
+}
+
 /// What a stubbed callee leaves in a buffer of the caller's frame: a short string or a number, so a caller
 /// that reads it back does more than see its own zeroes.
 fn left_behind(r: u64) -> [u8; 4] {
@@ -804,6 +814,13 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             s.trace.privileged.push(effect);
         }
         if within(&body, pc) {
+            // one that ends the routine has nothing to carry on with and stays a fault
+            if let Some(code) = breakpoint(uc, pc, s.little).filter(|_| within(&body, pc + 4)) {
+                // among the calls, so that one the other side lacks shows however the runs end
+                s.trace.calls.push(("break".into(), vec![Value::Word(code)]));
+                let _ = uc.reg_write(R::PC, pc + 4);
+                return;
+            }
             s.uncached = if abi == Abi::O32 { uncached_load(uc, pc, s.little, &s.loaded) } else { None };
             prepare_jump(uc, &mut s, &body, pc);
             return;

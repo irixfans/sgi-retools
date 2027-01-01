@@ -641,6 +641,24 @@ mod tests {
     }
 
     #[test]
+    fn a_breakpoint_is_an_event_on_both_sides() {
+        let unit = |body: &str| format!("#![feature(asm_experimental_arch)]\nextern \"C\" {{ fn helper(a0: i32) -> i32; }}\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) {{ {body} }}\n");
+        let checked = |code: &[u32], body: &str, tag| verdict_of(None, code, &[], &unit(body), tag, &Extra::default());
+        // break 1; j helper; nop
+        let code = [0x0001_000d, 0x0840_0400, 0];
+        assert_eq!(checked(&code, "core::arch::asm!(\"break 1\"); helper(x);", "break"), Verdict::Pass);
+        for (body, tag) in [("helper(x);", "break-lost"), ("core::arch::asm!(\"break 2\"); helper(x);", "break-code"), ("core::arch::asm!(\"break 1\");", "break-after"), ("helper(x); core::arch::asm!(\"break 1\");", "break-late")] {
+            assert!(matches!(checked(&code, body, tag), Verdict::Differs(c, _) if c == "calls" || c == "call arguments"), "{tag}");
+        }
+        // j helper; nop
+        assert!(matches!(checked(&[0x0840_0400, 0], "core::arch::asm!(\"break 1\"); helper(x);", "break-added"), Verdict::Differs(..)));
+        // a compiler's own division check: break 7; jr ra; nop
+        assert_eq!(checked(&[0x0007_000d, 0x03e0_0008, 0], "", "break-divide"), Verdict::Unchecked("the original faults on every input".into()));
+        // nothing follows: the next routine is not where it goes on
+        assert_eq!(checked(&[0x0001_000d], "core::arch::asm!(\"break 1\");", "break-last"), Verdict::Unchecked("the original faults on every input".into()));
+    }
+
+    #[test]
     fn a_jump_into_the_routines_own_uncached_alias_runs_it() {
         // lui t0,0xa100; addiu t0,16; jr t0; nop; li v0,7; jr ra; nop
         let code = [0x3c08_a100, 0x2508_0010, 0x0100_0008, 0, 0x2402_0007, 0x03e0_0008, 0];
