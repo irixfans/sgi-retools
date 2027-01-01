@@ -355,7 +355,8 @@ fn passed_through(
             }
             let words: Vec<u32> = (0..r.size / 4).map_while(|i| code.word(r.address + 4 * i)).collect();
             let needs = |target: u64| taken.get(&target).map_or(0, |&n| n as u32);
-            let passed = asm::passed_on(&words, r.address, needs, argument_registers as u32) as usize;
+            let cases = |i| asm::switch_targets(&words, r.address, i, code);
+            let passed = asm::passed_on(&words, r.address, needs, argument_registers as u32, cases) as usize;
             if passed > taken[&r.address] {
                 taken.insert(r.address, passed);
                 grew = true;

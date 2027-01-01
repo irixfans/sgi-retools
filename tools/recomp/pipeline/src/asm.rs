@@ -177,8 +177,9 @@ fn read(w: u32) -> u32 {
 }
 
 /// How many argument registers a routine takes as they came: the highest it reads, or a callee takes (`needs` of
-/// its address), that some path from the entry reaches without setting it or calling anything first.
-pub fn passed_on(code: &[u32], base: u64, needs: impl Fn(u64) -> u32, argument_registers: u32) -> u32 {
+/// its address), that some path from the entry reaches without setting it or calling anything first. `cases` gives
+/// the case addresses of a switch through the `jr` at an index.
+pub fn passed_on(code: &[u32], base: u64, needs: impl Fn(u64) -> u32, argument_registers: u32, cases: impl Fn(usize) -> Vec<u64>) -> u32 {
     let bit = |i: usize| {
         let register = code.get(i).copied().and_then(written).and_then(|r| r.checked_sub(4)).filter(|&n| n < argument_registers);
         register.map_or(0u32, |n| 1 << n)
@@ -214,6 +215,14 @@ pub fn passed_on(code: &[u32], base: u64, needs: impl Fn(u64) -> u32, argument_r
                 Some(at) => work.push((at, through_delay)),
                 None => call(jump_target(w, pc)),
             },
+            (0, 8) if rs != 31 => {
+                for target in cases(i) {
+                    match inside(target) {
+                        Some(at) => work.push((at, through_delay)),
+                        None => call(target),
+                    }
+                }
+            }
             (0, 8 | 9) => {}
             (1, _) if matches!(rt, 16 | 17) => {}
             (1 | 4..=7 | 20..=23, _) | (17, _) if op != 17 || rs == 8 => {
@@ -231,6 +240,68 @@ pub fn passed_on(code: &[u32], base: u64, needs: impl Fn(u64) -> u32, argument_r
         }
     }
     taken
+}
+
+/// The cases of a switch through the `jr` at index `i`: the entries of the table its target is loaded from, as
+/// many as the nearest `sltiu` before it allows. The table's address must be a constant the routine builds.
+pub fn switch_targets(code: &[u32], base: u64, i: usize, image: &Image) -> Vec<u64> {
+    let Some(&jump) = code.get(i) else { return Vec::new() };
+    let Some(load) = defined(code, i, fields(jump).1) else { return Vec::new() };
+    let (op, index_base, _) = fields(code[load]);
+    let width = match op {
+        55 => 8,
+        35 => 4,
+        _ => return Vec::new(),
+    };
+    // the entry's address adds the table's to the scaled index
+    let Some(sum) = defined(code, load, index_base) else { return Vec::new() };
+    let (op, rs, rt) = fields(code[sum]);
+    if !(op == 0 && matches!(code[sum] & 63, 33 | 45)) {
+        return Vec::new();
+    }
+    let Some(table) = constant(code, sum, rs).or_else(|| constant(code, sum, rt)) else { return Vec::new() };
+    let table = table.wrapping_add_signed(signed(code[load]));
+    let Some(count) = (i.saturating_sub(16)..i).rev().find(|&k| code[k] >> 26 == 11).map(|k| u64::from(code[k] & 0xffff)) else {
+        return Vec::new();
+    };
+    (0..count)
+        .map_while(|n| image.read(table + width * n, width))
+        .map(|b| b.iter().fold(0u64, |v, &b| v << 8 | u64::from(b)))
+        .map(|e| if width == 4 { e as u32 as i32 as i64 as u64 } else { e })
+        .filter(|&e| e % 4 == 0 && e.abs_diff(base) < 0x10_0000)
+        .collect()
+}
+
+/// The index of the nearest instruction before `before` that writes `register`.
+fn defined(code: &[u32], before: usize, register: u32) -> Option<usize> {
+    (0..before).rev().find(|&k| written(code[k]) == Some(register))
+}
+
+/// The value `register` holds at `at`, when the instructions before build it from constants.
+fn constant(code: &[u32], at: usize, register: u32) -> Option<u64> {
+    if register == 0 {
+        return Some(0);
+    }
+    let k = defined(code, at, register)?;
+    let w = code[k];
+    let (op, rs, rt) = fields(w);
+    let (shift, funct) = ((w >> 6) & 31, w & 63);
+    let immediate = w & 0xffff;
+    Some(match op {
+        15 => (immediate << 16) as i32 as i64 as u64,
+        9 => (constant(code, k, rs)? as u32).wrapping_add(signed(w) as u32) as i32 as i64 as u64,
+        25 => constant(code, k, rs)?.wrapping_add_signed(signed(w)),
+        13 => constant(code, k, rs)? | u64::from(immediate),
+        0 => match funct {
+            56 => constant(code, k, rt)? << shift,
+            60 => constant(code, k, rt)? << (shift + 32),
+            37 => constant(code, k, rs)? | constant(code, k, rt)?,
+            33 => (constant(code, k, rs)? as u32).wrapping_add(constant(code, k, rt)? as u32) as i32 as i64 as u64,
+            44 | 45 => constant(code, k, rs)?.wrapping_add(constant(code, k, rt)?),
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 /// objdump's text for each instruction address: mnemonic and operands.
@@ -653,42 +724,54 @@ mod tests {
     fn a_callee_takes_on_the_registers_no_path_sets_before_the_call() {
         let needs = |target: u64| if target == 0x2000 { 4 } else { 1 };
         // li a0,1; li a1,2; jal 0x2000; nop: a2 and a3 come from the routine's own caller
-        assert_eq!(passed_on(&[0x2404_0001, 0x2405_0002, 0x0c00_0800, 0], 0x1000, needs, 8), 4);
+        assert_eq!(passed_on(&[0x2404_0001, 0x2405_0002, 0x0c00_0800, 0], 0x1000, needs, 8, |_| Vec::new()), 4);
         // beqz a0,+3; li a2,1 (delay slot); li a3,1; jal 0x2000; li a1,1: a path without a3 reaches the call
-        assert_eq!(passed_on(&[0x1080_0002, 0x2406_0001, 0x2407_0001, 0x0c00_0800, 0x2405_0001], 0x1000, needs, 8), 4);
+        assert_eq!(passed_on(&[0x1080_0002, 0x2406_0001, 0x2407_0001, 0x0c00_0800, 0x2405_0001], 0x1000, needs, 8, |_| Vec::new()), 4);
         // li a1..a3; j 0x2000 (a tail call); li a0,0: everything is set
         let set = [0x2405_0001, 0x2406_0001, 0x2407_0001, 0x0800_0800, 0x2404_0000];
-        assert_eq!(passed_on(&set, 0x1000, needs, 8), 0);
+        assert_eq!(passed_on(&set, 0x1000, needs, 8, |_| Vec::new()), 0);
         // jal 0x3000; nop; jal 0x2000; nop: registers after a call are its leftovers, not the caller's
-        assert_eq!(passed_on(&[0x0c00_0c00, 0, 0x0c00_0800, 0], 0x1000, needs, 8), 1);
+        assert_eq!(passed_on(&[0x0c00_0c00, 0, 0x0c00_0800, 0], 0x1000, needs, 8, |_| Vec::new()), 1);
     }
 
     #[test]
     fn a_register_read_before_anything_sets_it_is_taken_too() {
         let needs = |_: u64| 0;
         // addu v0,a0,a1; jr ra; nop
-        assert_eq!(passed_on(&[0x0085_1021, 0x03e0_0008, 0], 0x1000, needs, 8), 2);
+        assert_eq!(passed_on(&[0x0085_1021, 0x03e0_0008, 0], 0x1000, needs, 8, |_| Vec::new()), 2);
         // jr ra; move v0,a2: the delay slot reads it before the return
-        assert_eq!(passed_on(&[0x03e0_0008, 0x00c0_1025], 0x1000, needs, 8), 3);
+        assert_eq!(passed_on(&[0x03e0_0008, 0x00c0_1025], 0x1000, needs, 8, |_| Vec::new()), 3);
         // sd t0,0(sp): a store reads the register it stores
-        assert_eq!(passed_on(&[0xffa8_0000, 0x03e0_0008, 0], 0x1000, needs, 8), 5);
+        assert_eq!(passed_on(&[0xffa8_0000, 0x03e0_0008, 0], 0x1000, needs, 8, |_| Vec::new()), 5);
         // jal 0x3000; nop; move v0,a3; jr ra; nop: after a call it is the callee's leftover
-        assert_eq!(passed_on(&[0x0c00_0c00, 0, 0x00e0_1025, 0x03e0_0008, 0], 0x1000, needs, 8), 0);
+        assert_eq!(passed_on(&[0x0c00_0c00, 0, 0x00e0_1025, 0x03e0_0008, 0], 0x1000, needs, 8, |_| Vec::new()), 0);
         // li a1,1; move v0,a1: set first
-        assert_eq!(passed_on(&[0x2405_0001, 0x00a0_1025, 0x03e0_0008, 0], 0x1000, needs, 8), 0);
+        assert_eq!(passed_on(&[0x2405_0001, 0x00a0_1025, 0x03e0_0008, 0], 0x1000, needs, 8, |_| Vec::new()), 0);
+    }
+
+    #[test]
+    fn a_switch_leaves_each_case_the_registers() {
+        // sltiu at,a2,2; lui t1,0; daddiu t1,t1,0x2000; dsll t2,a2,3; daddu t1,t1,t2; ld t2,0(t1); jr t2; nop
+        let words = [0x2cc1_0002, 0x3c09_0000, 0x6529_2000, 0x0006_50f8, 0x012a_482d, 0xdd2a_0000, 0x0140_0008, 0];
+        let table: Vec<u8> = [0x3000u64, 0x3008].iter().flat_map(|e| e.to_be_bytes()).collect();
+        let image = Image { spans: vec![(0x2000, table)] };
+        assert_eq!(switch_targets(&words, 0x1000, 6, &image), [0x3000, 0x3008]);
+        // a case outside the routine reads a3
+        let needs = |target: u64| if target == 0x3000 { 4 } else { 0 };
+        assert_eq!(passed_on(&words, 0x1000, needs, 8, |i| switch_targets(&words, 0x1000, i, &image)), 4);
     }
 
     #[test]
     fn an_unaligned_load_pair_sets_its_register_without_reading_it() {
         // ldl t0,32(a0); ldr t0,39(a0); jr ra; nop
-        assert_eq!(passed_on(&[0x6888_0020, 0x6c88_0027, 0x03e0_0008, 0], 0x1000, |_| 0, 8), 1);
+        assert_eq!(passed_on(&[0x6888_0020, 0x6c88_0027, 0x03e0_0008, 0], 0x1000, |_| 0, 8, |_| Vec::new()), 1);
     }
 
     #[test]
     fn a_branch_out_of_the_routine_leaves_its_target_the_registers() {
         // b 0xf84; lw t1,136(a0): a shared tail at 0xf84 takes seven, and this entry sets the sixth
         let needs = |target: u64| if target == 0xf84 { 7 } else { 0 };
-        assert_eq!(passed_on(&[0x1000_ffe0, 0x8c89_0088], 0x1000, needs, 8), 7);
+        assert_eq!(passed_on(&[0x1000_ffe0, 0x8c89_0088], 0x1000, needs, 8, |_| Vec::new()), 7);
     }
 
     fn asm(at: u64, words: &[(u32, &str, &str)], data: &[(u64, &[u8])], n64: bool, gp: Option<u64>) -> String {
