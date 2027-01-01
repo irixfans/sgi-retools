@@ -523,6 +523,8 @@ fn privileged(uc: &mut Unicorn<()>, pc: u64, fp_moves: bool, little: bool) -> Op
     let w = order(little, bytes);
     let register = |n: u32| uc.reg_read(GPR[(n & 31) as usize]).unwrap_or(0);
     match (w >> 26, w >> 21 & 31) {
+        // mfc0 of Random or Count, which change by themselves
+        (16, 0) if matches!(w >> 11 & 31, 1 | 9) => Some((w & !(31 << 16), 0)),
         // mtc0, dmtc0
         (16, 4) => Some((w & !(31 << 16), register(w >> 16) & 0xffff_ffff)),
         (16, 5) => Some((w & !(31 << 16), register(w >> 16))),
@@ -1245,6 +1247,15 @@ mod tests {
         assert_eq!(t.uncached, BTreeSet::from([(0x0070_0004, 4)]));
         // the same through cached space is nobody's business
         assert!(run(&[0x3c01_8070, 0x8c20_0004, JR_RA, NOP], 0).uncached.is_empty());
+    }
+
+    #[test]
+    fn every_read_of_a_register_that_counts_is_an_effect() {
+        // mfc0 v1,Count; mfc0 v1,Count; jr ra; nop
+        let original = run(&[0x4003_4800, 0x4003_4800, JR_RA, NOP], 0);
+        // into another register
+        assert_eq!(difference(&original, &run(&[0x4005_4800, 0x4006_4800, JR_RA, NOP], 0), Abi::O32, 0), None);
+        assert_eq!(difference(&original, &run(&[0x4003_4800, JR_RA, NOP], 0), Abi::O32, 0), Some("coprocessor effects"));
     }
 
     #[test]
