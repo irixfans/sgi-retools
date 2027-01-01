@@ -467,6 +467,12 @@ public class ReDecompileExport extends GhidraScript {
             row.put("type", symbol.getDataType().getDisplayName());
             row.put("size", symbol.getSize());
             out.add(row);
+            // The C can address an anonymous global by its program label.
+            if (label != null && symbol.getName().startsWith("DAT_") && !label.getName().equals(symbol.getName())) {
+                Map<String, Object> alias = new LinkedHashMap<>(row);
+                alias.put("name", label.getName());
+                out.add(alias);
+            }
         }
         return out;
     }
