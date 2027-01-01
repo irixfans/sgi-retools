@@ -38,6 +38,7 @@ struct Function {
     size: String,
     name: Option<String>,
     confidence: Option<u32>,
+    kind: Option<String>,
     /// Where it runs, when that is not where its bytes sit.
     link_address: Option<String>,
 }
@@ -68,10 +69,14 @@ fn image(abi: Abi, code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<
     let map: CodeMap = serde_json::from_str(code_map).context("code map")?;
     let mut uses: HashMap<&str, usize> = HashMap::new();
     map.functions.iter().filter_map(|f| f.name.as_deref()).for_each(|n| *uses.entry(n).or_default() += 1);
-    let (mut routines, mut names) = (HashMap::new(), HashMap::new());
+    let (mut routines, mut names, mut tails) = (HashMap::new(), HashMap::new(), Vec::new());
     for f in &map.functions {
         let at = hex(f.link_address.as_ref().unwrap_or(&f.address.address))?;
         let address = loaded(&segments, canonical(abi, at));
+        if f.kind.as_deref() == Some("tail") {
+            tails.push(address..address + hex(&f.size)?);
+            continue;
+        }
         // the pipeline names a 64-bit image's routines by the address it loads them at
         let at = if abi == Abi::N64 { address } else { at };
         // spelled as the pipeline spells them, which is what a rewrite links against
@@ -85,7 +90,7 @@ fn image(abi: Abi, code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<
         names.insert(address, name);
     }
     let gp = if abi == Abi::N64 { emu::global_pointer(&segments) } else { 0 };
-    Ok(Image { abi, segments, routines, names, recorded: HashMap::new(), indirect: HashMap::new(), cpu: Mips64CpuModel::R10000, little: false, gp, trace: false })
+    Ok(Image { abi, segments, routines, names, tails, recorded: HashMap::new(), indirect: HashMap::new(), cpu: Mips64CpuModel::R10000, little: false, gp, trace: false })
 }
 
 /// Each loaded routine's address and bytes, a line apiece.
@@ -261,6 +266,13 @@ mod tests {
         let code = format!(r#"{{"functions":[{},{}]}}"#, row("0xbfc00100"), row("0xbfc00200"));
         let image = image(Abi::O32, &code, Vec::new()).unwrap();
         assert_eq!(image.routines["twin_bfc00200"].1, 0x10);
+    }
+
+    #[test]
+    fn a_shared_tail_is_code_of_others_and_no_routine() {
+        let code = r#"{"functions":[{"address":{"address":"0xbfc00100"},"size":"0x10","kind":"tail"}]}"#;
+        let image = image(Abi::O32, code, Vec::new()).unwrap();
+        assert_eq!((image.routines.len(), image.tails), (0, vec![canonical(Abi::O32, 0xbfc0_0100)..canonical(Abi::O32, 0xbfc0_0110)]));
     }
 
     #[test]

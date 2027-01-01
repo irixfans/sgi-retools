@@ -45,6 +45,8 @@ pub struct Image {
     /// Routine name to address and size.
     pub routines: HashMap<String, (u64, u64)>,
     pub names: HashMap<u64, String>,
+    /// Code that routines jump into, which has no unit of its own.
+    pub tails: Vec<std::ops::Range<u64>>,
     pub recorded: HashMap<u64, Vec<Recorded>>,
     /// Indirect call sites and how many argument registers each sets, from the pipeline.
     pub indirect: HashMap<u64, u32>,
@@ -307,6 +309,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         segments: &image.segments,
         entry: address,
         body: address..address + size,
+        tails: &image.tails,
         callees: &image.names,
         signatures: &unit.externs,
         gp: image.gp,
@@ -324,6 +327,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         segments: &[image.segments.clone(), rewrite.segments].concat(),
         entry: rewrite.entry,
         body: rewrite.text,
+        tails: &[],
         callees: &callees,
         signatures: &unit.externs,
         gp: image.gp,
@@ -443,7 +447,7 @@ mod tests {
             segments: first.into_iter().chain([(AT, code.iter().flat_map(|w| w.to_be_bytes()).chain(data.iter().copied()).collect())]).collect(),
             // an image's own memset may be in another 256 MB region
             routines: HashMap::from([("caller".into(), (AT, 4 * code.len() as u64)), ("helper".into(), (HELPER, 8)), ("memset".into(), (0xffff_ffff_a000_0100, 8))]),
-            names: HashMap::from([(AT, "caller".into()), (HELPER, "helper".into())]),
+            tails: Vec::new(), names: HashMap::from([(AT, "caller".into()), (HELPER, "helper".into())]),
             recorded: HashMap::from([(AT, calls.to_vec())]),
             indirect: HashMap::new(),
             cpu: Mips64CpuModel::R4000,
@@ -636,7 +640,7 @@ mod tests {
                 abi: Abi::N64,
                 segments: vec![(HIGH, code.iter().flat_map(|w| w.to_be_bytes()).collect())],
                 routines: HashMap::from([("caller".into(), (HIGH, 28)), ("helper".into(), (HIGH + 0x1000, 8))]),
-                names: HashMap::from([(HIGH, "caller".into()), (HIGH + 0x1000, "helper".into())]),
+                tails: Vec::new(), names: HashMap::from([(HIGH, "caller".into()), (HIGH + 0x1000, "helper".into())]),
                 recorded: HashMap::new(),
                 indirect: HashMap::new(),
                 cpu: Mips64CpuModel::R10000,
@@ -671,7 +675,7 @@ mod tests {
             let body = format!("((x >> 5) & 0x3f) ^ (x & !0xff00 | 0x1200) ^ x.swap_bytes() ^ (x as i8 as {ty}) ^ x.rotate_right(9)");
             std::fs::write(&source, format!("#[no_mangle]\npub unsafe extern \"C\" fn f(x: {ty}) -> {ty} {{ {body} }}\n")).unwrap();
             let unit = unit::parse(&std::fs::read_to_string(&source).unwrap(), abi).unwrap();
-            let image = Image { abi, segments: Vec::new(), routines: HashMap::new(), names: HashMap::new(), recorded: HashMap::new(), indirect: HashMap::new(), cpu: Mips64CpuModel::R10000, little: false, gp: 0, trace: false };
+            let image = Image { abi, segments: Vec::new(), routines: HashMap::new(), names: HashMap::new(), tails: Vec::new(), recorded: HashMap::new(), indirect: HashMap::new(), cpu: Mips64CpuModel::R10000, little: false, gp: 0, trace: false };
             let rewrite = build(&source, &unit, AT, &image, &Extra::default(), &dir).unwrap();
             for (at, bytes) in rewrite.segments.iter().filter(|s| rewrite.text.contains(&s.0)) {
                 for (i, w) in bytes.chunks_exact(4).enumerate() {
