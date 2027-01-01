@@ -107,6 +107,7 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     normalize::types(&mut file, rules);
     normalize::fresh(&mut file);
     normalize::constant_calls(&mut file, rules);
+    normalize::pointer_calls(&mut file);
     normalize::names(&mut file, rules);
     normalize::varargs(&mut file, rules);
     let mut left = BTreeSet::new();

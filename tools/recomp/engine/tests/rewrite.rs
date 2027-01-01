@@ -145,6 +145,21 @@ fn constant_and_unnamed_calls_take_their_names() {
 }
 
 #[test]
+fn a_call_through_a_code_pointer_jumps_to_whatever_word_it_holds() {
+    let (t, _) = run(
+        "",
+        "::core::mem::transmute::<_, unsafe extern \"C\" fn(_) -> ::core::ffi::c_long>(Some((*((a1 as ::core::ffi::c_long + 8 as ::core::ffi::c_long) \
+         as *mut Option<unsafe extern \"C\" fn() -> ::core::ffi::c_long>)).expect(\"non-null function pointer\")).expect(\"non-null function pointer\"))(a0); 0",
+    );
+    has(&t, "::core::mem::transmute::< usize, unsafe extern \"C\" fn(_) -> i32, >( match ::core::mem::transmute::< _, usize, >(");
+    has(&t, "0 => f_null_call as usize, word => word,");
+    has(&t, "#![feature(asm_experimental_arch)]");
+    has(&t, "fn f_null_call();");
+    has(&t, "f_null_call:\\n jr $0");
+    assert!(!t.contains("expect"), "{t}");
+}
+
+#[test]
 fn privileged_calls_and_cp0_statics_go_to_the_runtime_and_lose_their_externs() {
     let (t, _) = run("static mut Status: ::core::ffi::c_ulonglong; fn setCopReg(a: uint, b: uint, c: uint);", "setCopReg(0 as uint, 12 as uint, a1); Status = (Status as uint | 1 as uint) as ::core::ffi::c_ulonglong; 0");
     has(&t, "recomp_rt::mtc0::<12>(arg1);");

@@ -183,6 +183,72 @@ impl VisitMut for ConstantCalls<'_> {
     }
 }
 
+/// What c2rust's `Some(p.expect(..)).expect(..)` wraps: the Option holding a code pointer, if `e` is that chain.
+fn unchecked_pointer(e: &Expr) -> Option<&Expr> {
+    let mut e = unparen(e);
+    let mut stripped = false;
+    loop {
+        match e {
+            Expr::MethodCall(m) if m.method == "expect" && m.args.len() == 1 => e = unparen(&m.receiver),
+            Expr::Call(c) if c.args.len() == 1 && matches!(unparen(&c.func), Expr::Path(p) if p.path.is_ident("Some")) => {
+                e = unparen(&c.args[0])
+            }
+            _ => return stripped.then_some(e),
+        }
+        stripped = true;
+    }
+}
+
+struct PointerCalls {
+    stub: syn::Ident,
+    used: bool,
+}
+
+impl VisitMut for PointerCalls {
+    fn visit_expr_call_mut(&mut self, call: &mut syn::ExprCall) {
+        visit_mut::visit_expr_call_mut(self, call);
+        let Expr::Call(cast) = unparen(&call.func) else { return };
+        let Expr::Path(path) = unparen(&cast.func) else { return };
+        let Some(last) = path.path.segments.last() else { return };
+        let syn::PathArguments::AngleBracketed(generics) = &last.arguments else { return };
+        let Some(syn::GenericArgument::Type(target)) = generics.args.last() else { return };
+        if last.ident != "transmute" || cast.args.len() != 1 {
+            return;
+        }
+        let Some(pointer) = unchecked_pointer(&cast.args[0]) else { return };
+        // A Rust code pointer may not be 0, so a 0 word goes through a stub that jumps to 0 as the original does.
+        let stub = &self.stub;
+        *call.func = parse_quote!(::core::mem::transmute::<usize, #target>(match ::core::mem::transmute::<_, usize>(#pointer) {
+            0 => #stub as usize,
+            word => word,
+        }));
+        self.used = true;
+    }
+}
+
+/// Calls through a code pointer, which c2rust checks for null, call whatever the pointer holds.
+pub fn pointer_calls(file: &mut syn::File) {
+    let Some(name) = file.items.iter().find_map(|i| match i {
+        Item::Fn(f) => Some(f.sig.ident.to_string()),
+        _ => None,
+    }) else {
+        return;
+    };
+    let mut calls = PointerCalls { stub: quote::format_ident!("{name}_null_call"), used: false };
+    calls.visit_file_mut(file);
+    if !calls.used {
+        return;
+    }
+    let stub = calls.stub;
+    // named after the routine, so units linked into one image never define it twice
+    let text = format!(
+        ".pushsection .text.{stub},\"ax\",@progbits\n.globl {stub}\n.hidden {stub}\n.set push\n.set noreorder\n{stub}:\n jr $0\n nop\n.set pop\n.popsection"
+    );
+    file.attrs.push(parse_quote!(#![feature(asm_experimental_arch)]));
+    file.items.push(parse_quote!(extern "C" { fn #stub(); }));
+    file.items.push(parse_quote!(::core::arch::global_asm!(#text);));
+}
+
 pub fn constant_calls(file: &mut syn::File, rules: &Rules) {
     let declared = file
         .items

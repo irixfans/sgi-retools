@@ -503,6 +503,39 @@ mod tests {
     }
 
     #[test]
+    fn a_call_through_a_null_code_pointer_jumps_to_0_on_both_sides() {
+        const HIGH: u64 = 0xc000_0000_1fc0_0000;
+        // move s0,ra; move t9,zero; jalr t9; nop; jr s0; li v0,7
+        let code: [u32; 6] = [0x03e0_8025, 0x0000_c825, 0x0320_f809, 0, 0x0200_0008, 0x2402_0007];
+        // the form the engine writes for a call through a code pointer
+        let stub = ".pushsection .text.caller_null_call,\\\"ax\\\",@progbits\\n.globl caller_null_call\\n.hidden caller_null_call\\n.set push\\n.set noreorder\\ncaller_null_call:\\n jr $0\\n nop\\n.set pop\\n.popsection";
+        let jump = "::core::mem::transmute::<usize, unsafe extern \"C\" fn()>(match ::core::mem::transmute::<_, usize>(p) { 0 => caller_null_call as usize, word => word })();";
+        let run = |call: &str, tag: &str| {
+            let dir = std::env::temp_dir().join(format!("sgi-check-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("r.rs");
+            std::fs::write(&source, format!("#![feature(asm_experimental_arch)]\nextern \"C\" {{ fn caller_null_call(); }}\ncore::arch::global_asm!(\"{stub}\");\n#[no_mangle]\npub unsafe extern \"C\" fn caller() -> i64 {{ let p: Option<unsafe extern \"C\" fn()> = core::hint::black_box(None); {call} 7 }}\n")).unwrap();
+            let image = Image {
+                abi: Abi::N64,
+                segments: vec![(HIGH, code.iter().flat_map(|w| w.to_be_bytes()).collect())],
+                routines: HashMap::from([("caller".into(), (HIGH, 24))]),
+                tails: Vec::new(), names: HashMap::from([(HIGH, "caller".into())]),
+                recorded: HashMap::new(),
+                indirect: HashMap::new(),
+                cpu: Mips64CpuModel::R10000,
+                little: false,
+                gp: 0,
+                trace: false,
+            };
+            let v = check(&source, HIGH, &image, &Extra::default(), 8, &dir).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            v
+        };
+        assert_eq!(run(jump, "null-call"), Verdict::Pass);
+        assert!(matches!(run("let _ = p;", "null-no-call"), Verdict::Differs(..)));
+    }
+
+    #[test]
     fn a_unit_that_moves_through_fp_registers_builds() {
         // mtc1 a0,$f12; jr ra; nop
         let code = [0x4484_6000, 0x03e0_0008, 0];
