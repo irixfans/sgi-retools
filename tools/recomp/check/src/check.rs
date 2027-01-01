@@ -340,7 +340,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         pointers: false,
         recorded: Some(r.clone()),
     });
-    let (mut compared, mut replayed, mut faults, mut endless) = (0, 0, 0, 0);
+    let (mut compared, mut replayed, mut faults, mut endless, mut quiet) = (0, 0, 0, 0, 0);
     let mut partial = false;
     // a second round, for a routine every ordinary case faulted in
     for case in real.chain((0..2 * cases).map(|n| case(&unit, image.abi, n, n >= cases))) {
@@ -348,17 +348,18 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
             break;
         }
         let a = execute(&original, &case)?;
-        if a.end == End::Limit && a.events() > 0 {
+        if a.end == End::Limit && (a.events() > 0 || a.stuck) {
             // on the original's own budget: with more, one that only gets further would leave nothing to compare
             let b = run_rewrite(&Side { instructions: INSTRUCTIONS, body: translated.body.clone(), ..translated }, &case, &unit)?;
             // a rewrite that gets out may only have spent fewer instructions on the same long loop
-            if matches!(b.end, End::Returned(..)) {
+            if !a.stuck && matches!(b.end, End::Returned(..)) {
                 continue;
             }
             if let Some(cause) = prefix_difference(&a, &b) {
                 return Ok(Verdict::Differs(cause.into(), detail(&a, &b, cause)));
             }
-            endless += 1;
+            // on other memory the spin may end, so it does not rule out the second round
+            *if a.stuck { &mut quiet } else { &mut endless } += 1;
             continue;
         }
         if !matches!(a.end, End::Returned(..)) {
@@ -384,7 +385,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         }
     }
     Ok(match compared {
-        0 if endless > 0 => Verdict::PassPrefix,
+        0 if endless + quiet > 0 => Verdict::PassPrefix,
         0 if partial => Verdict::Unchecked("only an unfinished recorded call could be compared".into()),
         0 if faults >= cases => Verdict::Unchecked("the original faults on every input".into()),
         0 => Verdict::Unchecked("the original never returns within the instruction limit".into()),
@@ -462,7 +463,7 @@ mod tests {
 
     #[test]
     fn an_unfinished_recording_checks_for_differences_without_a_full_pass() {
-        let code = [0x3c08_54c0, 0x3508_a45f, 0x1488_0003, 0, 0x03e0_0008, 0x2402_0001, 0x1000_ffff, 0];
+        let code = [0x3c08_54c0, 0x3508_a45f, 0x1488_0003, 0, 0x03e0_0008, 0x2402_0001, 0x1000_ffff, 0x2529_0001];
         let checked = |returned, output, tag| {
             let call = Recorded { routine: AT, args: vec![0x54c0_a45f], sp: 0, returned, reads: vec![], stack_writes: vec![], returns: vec![] };
             let unit = format!("#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) -> i32 {{ if x != 0x54c0a45f {{ loop {{ core::hint::spin_loop(); }} }} {output} }}");
@@ -656,6 +657,36 @@ mod tests {
         assert_eq!(checked(&[0x0007_000d, 0x03e0_0008, 0], "", "break-divide"), Verdict::Unchecked("the original faults on every input".into()));
         // nothing follows: the next routine is not where it goes on
         assert_eq!(checked(&[0x0001_000d], "core::arch::asm!(\"break 1\");", "break-last"), Verdict::Unchecked("the original faults on every input".into()));
+    }
+
+    #[test]
+    fn a_routine_that_only_spins_is_compared_up_to_the_spin() {
+        // sw zero,0(a0); b .; nop
+        let code = [0xac80_0000, 0x1000_ffff, 0];
+        let checked = |body: &str, tag| verdict_of(None, &code, &[], &format!("#[no_mangle]\npub unsafe extern \"C\" fn caller(p: *mut i32) {{ {body} }}\n"), tag, &Extra::default());
+        assert_eq!(checked("core::ptr::write_volatile(p, 0); loop {}", "spin"), Verdict::PassPrefix);
+        for (body, tag) in [
+            ("core::ptr::write_volatile(p, 0);", "spin-returns"),
+            ("core::ptr::write_volatile(p, 1); loop {}", "spin-store"),
+            ("core::ptr::write_volatile(p, 0); core::ptr::read_volatile(1 as *const i32); loop {}", "spin-faults"),
+            ("core::ptr::write_volatile(p, 0); let mut n = 0u32; loop { n = core::hint::black_box(n + 1); }", "spin-counts"),
+        ] {
+            assert!(matches!(checked(body, tag), Verdict::Differs(..)), "{tag}");
+        }
+        // a loop that still changes something may yet end: 1: addiu a0,a0,1; b 1b; nop
+        let counts = [0x2484_0001, 0x1000_fffe, 0];
+        let v = verdict_of(None, &counts, &[], "#[no_mangle]\npub unsafe extern \"C\" fn caller() { loop {} }\n", "counts", &Extra::default());
+        assert_eq!(v, Verdict::Unchecked("the original never returns within the instruction limit".into()));
+    }
+
+    #[test]
+    fn a_routine_that_spins_on_most_memory_is_tried_with_pointers() {
+        // li t2,0x802; three times: lw t0,N(a0); srl t0,t0,20; bne t0,t2,.; nop; then jr ra; li v0,7
+        let wait = |at: u32| [0x8c88_0000 | at, 0x0008_4502, 0x150a_ffff, 0];
+        let code = [&[0x340a_0802][..], &wait(0), &wait(4), &wait(8), &[0x03e0_0008, 0x2402_0007]].concat();
+        let unit = |v: u32| format!("#[no_mangle]\npub unsafe extern \"C\" fn caller(p: *mut u32) -> u32 {{ for i in 0..3 {{ if core::ptr::read_volatile(p.add(i)) >> 20 != 0x802 {{ loop {{}} }} }} {v} }}\n");
+        assert_eq!(verdict_of(None, &code, &[], &unit(7), "waits", &Extra::default()), Verdict::Pass);
+        assert!(matches!(verdict_of(None, &code, &[], &unit(8), "waits-wrong", &Extra::default()), Verdict::Differs(c, _) if c == "return value"));
     }
 
     #[test]

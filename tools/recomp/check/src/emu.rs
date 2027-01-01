@@ -16,6 +16,8 @@ const STACK: Range<u64> = 0x006f_0000..0x0071_0000;
 pub const INSTRUCTIONS: u64 = 20_000;
 /// A rewrite is built without the FPU, and each float operation is then a long routine.
 pub const REWRITE_INSTRUCTIONS: u64 = 50 * INSTRUCTIONS;
+/// The longest loop, in instructions, recognised as going round for ever.
+const SPIN: u64 = 1_000;
 /// Physical addresses from here up are the O2's devices; hooks do not see which segment an access used.
 const DEVICES: u64 = 0x1000_0000;
 /// Marks a physical address as an Origin's uncached I/O or HSPEC space, which its attribute bits say.
@@ -169,6 +171,8 @@ pub struct Access {
 pub struct Trace {
     pub end: End,
     pub calls: Vec<(String, Vec<Value>)>,
+    /// The run got back to an instruction with nothing changed, so it goes round for ever.
+    pub stuck: bool,
     /// Device accesses, in order.
     pub device: Vec<Access>,
     /// Address and size of each RAM load through o32's uncached segment.
@@ -283,6 +287,8 @@ struct State {
     native: HashSet<u64>,
     /// The uncached load the current instruction makes, if it runs: a branch-likely can skip it.
     uncached: Option<(u64, usize)>,
+    /// Where a run near its limit was and what its registers held, if it has stored nothing since.
+    spin: Option<(u64, [u64; 32])>,
 }
 
 fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
@@ -655,8 +661,8 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let e = |x| anyhow!("unicorn: {x:?}");
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | if side.little.is_some() { Mode::LITTLE_ENDIAN } else { Mode::BIG_ENDIAN }).map_err(e)?;
     uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
-    let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), device: Vec::new(), uncached: BTreeSet::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new(), before: BTreeMap::new() };
-    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, pointers: case.pointers, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new(), uncached: None }));
+    let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), stuck: false, device: Vec::new(), uncached: BTreeSet::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new(), before: BTreeMap::new() };
+    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, pointers: case.pointers, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new(), uncached: None, spin: None }));
     let mut loaded = Vec::new();
     {
         let mut s = state.borrow_mut();
@@ -734,6 +740,9 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     uc.add_mem_hook(HookType::MEM_READ | HookType::MEM_WRITE, 1, 0, move |uc, kind, address, size, written| {
         let mut s = s.borrow_mut();
         let write = matches!(kind, unicorn_engine::MemType::WRITE);
+        if write {
+            s.spin = None;
+        }
         let phys = physical(address);
         if !write && s.uncached == Some((phys, size)) {
             s.uncached = None;
@@ -809,6 +818,10 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         if s.steps > limit {
             let _ = uc.emu_stop();
             return;
+        }
+        if s.steps + SPIN > limit && !s.trace.stuck && s.trace.events() == 0 && s.spin.is_none_or(|(at, _)| at == pc) {
+            let now = (pc, GPR.map(|r| uc.reg_read(r).unwrap_or(0)));
+            s.trace.stuck = s.spin.replace(now) == Some(now);
         }
         if let Some(effect) = privileged(uc, pc, fp_moves, s.little) {
             s.trace.privileged.push(effect);
@@ -1018,6 +1031,10 @@ pub fn prefix_difference(original: &Trace, rewrite: &Trace) -> Option<&'static s
     fn apart<T: PartialEq>(a: &[T], b: &[T], needed: usize) -> bool {
         let n = a.len().min(b.len());
         a[..n] != b[..n] || b.len() < a.len().min(needed)
+    }
+    if original.stuck {
+        // nothing more will happen, so what was stored is final
+        return if !rewrite.stuck { Some("endless loop") } else { first_write_apart(original, rewrite).map(|_| "memory writes") };
     }
     if let End::Fault(_) = rewrite.end {
         if rewrite.events() < original.events() {
