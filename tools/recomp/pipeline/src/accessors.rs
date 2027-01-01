@@ -228,6 +228,48 @@ fn read_entry_register(words: &[u32]) -> Option<(Vec<String>, bool)> {
     (reads == 1).then_some((instructions, true))
 }
 
+fn tlb_sequence(words: &[u32]) -> Option<(Vec<String>, bool)> {
+    let [.., 0x03e0_0008, _] = words else { return None };
+    let mut used_tlb = false;
+    let mut result = false;
+    let body = words.iter().enumerate().map(|(index, &word)| {
+        let (op, rs, rt, rd) = (word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31);
+        let (shift, func) = (word >> 6 & 31, word & 63);
+        let immediate = word as u16;
+        let (op, dest, operands) = match word {
+            0 => return Some("nop".to_owned()),
+            0x03e0_0008 if index == words.len() - 2 => return Some("jr $31".to_owned()),
+            0x4200_0001 | 0x4200_0002 | 0x4200_0008 => {
+                used_tlb = true;
+                return Some(match func { 1 => "tlbr", 2 => "tlbwi", _ => "tlbp" }.to_owned());
+            }
+            _ => match (op, rs, shift, func) {
+                (16, 0, 0, 0) => ("mfc0", rt, format!("${rt},${rd}")),
+                (16, 1, 0, 0) => ("dmfc0", rt, format!("${rt},${rd}")),
+                (16, 4, 0, 0) => ("mtc0", 0, format!("${rt},${rd}")),
+                (16, 5, 0, 0) => ("dmtc0", 0, format!("${rt},${rd}")),
+                (0, 0, _, 0) => ("sll", rd, format!("${rd},${rt},{shift}")),
+                (0, 0, _, 0x38) => ("dsll", rd, format!("${rd},${rt},{shift}")),
+                (0, 0, _, 0x3c) => ("dsll32", rd, format!("${rd},${rt},{shift}")),
+                (0, _, 0, 0x24) => ("and", rd, format!("${rd},${rs},${rt}")),
+                (0, _, 0, 0x25) => ("or", rd, format!("${rd},${rs},${rt}")),
+                (9, _, _, _) => ("addiu", rt, format!("${rt},${rs},{}", immediate as i16)),
+                (12, _, _, _) => ("andi", rt, format!("${rt},${rs},{immediate}")),
+                (13, _, _, _) => ("ori", rt, format!("${rt},${rs},{immediate}")),
+                (14, _, _, _) => ("xori", rt, format!("${rt},${rs},{immediate}")),
+                (35, 29, _, _) => ("lw", rt, format!("${rt},{}($29)", immediate as i16)),
+                _ => return None,
+            },
+        };
+        if !matches!(dest, 0..=15 | 24 | 25) {
+            return None;
+        }
+        result |= dest == 2;
+        Some(format!("{op} {operands}"))
+    }).collect::<Option<Vec<_>>>()?;
+    used_tlb.then_some((body, result))
+}
+
 fn naked_accessor(unit: &str, body: &[String], returns_value: bool) -> Option<String> {
     let start = unit.find("#[no_mangle]").or_else(|| unit.find("#[export_name"))?;
     let open = start + unit[start..].find('{')?;
@@ -245,12 +287,12 @@ fn naked_accessor(unit: &str, body: &[String], returns_value: bool) -> Option<St
         &head[..start]))
 }
 
-/// These routines need the register values at entry, before a compiler prologue can change them.
+/// Preserve entry registers and TLB operations that the decompiler models as expressions.
 pub fn write_context_accessors(image: &Image, routines: &[(u64, u64)], raw: &Path, out: &Path) -> Result<usize> {
     let mut written = 0;
     for &(address, size) in routines {
         let words = (0..size / 4).map(|i| image.word(address + 4 * i)).collect::<Option<Vec<_>>>();
-        let Some((body, returns_value)) = words.as_deref().and_then(|w| frame_stores(w).or_else(|| read_entry_register(w))) else { continue };
+        let Some((body, returns_value)) = words.as_deref().and_then(|w| frame_stores(w).or_else(|| read_entry_register(w)).or_else(|| tlb_sequence(w))) else { continue };
         let file = format!("r_{address:x}.rs");
         let path = out.join(&file);
         let source = if path.is_file() { path.clone() } else { raw.join(file) };
@@ -280,6 +322,15 @@ mod tests {
         assert_eq!(fir, ["cfc1 $2,$0", "nop", "jr $31", "nop"]);
         assert!(read_entry_register(&[0x03a0_1025, 0x4442_0000, 0x03e0_0008, 0]).is_none());
         assert!(read_entry_register(&[0x03e0_0008, 0x03e0_0008, 0x03a0_1025]).is_none());
+    }
+
+    #[test]
+    fn a_tlb_sequence_keeps_the_original_register_moves() {
+        let words = [0x402d_5000, 0x40a4_5000, 0x4200_0008, 0x4002_0000, 0x03e0_0008, 0x40ad_5000];
+        let (body, returns) = tlb_sequence(&words).unwrap();
+        assert!(returns);
+        assert_eq!(body, ["dmfc0 $13,$10", "dmtc0 $4,$10", "tlbp", "mfc0 $2,$0", "jr $31", "dmtc0 $13,$10"]);
+        assert!(tlb_sequence(&[0x1000_0001, 0x4200_0008, 0x03e0_0008, 0]).is_none());
     }
 
     #[test]
