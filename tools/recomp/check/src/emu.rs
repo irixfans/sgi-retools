@@ -637,6 +637,22 @@ fn index_result(uc: &Unicorn<()>, state: &State, abi: Abi) -> Option<u64> {
     None
 }
 
+/// What o32's 64-bit division helpers return. Their callers loop until a quotient is 0 and index with a remainder.
+fn division(uc: &Unicorn<()>, name: &str, swapped: bool) -> Option<u64> {
+    let pair = |high: R, low: R| {
+        let [high, low] = if swapped { [low, high] } else { [high, low] }.map(|r| uc.reg_read(r).unwrap_or(0));
+        high << 32 | low & 0xffff_ffff
+    };
+    let (n, d) = (pair(R::A0, R::A1), pair(R::A2, R::A3));
+    match symbol_basename(name) {
+        "__udivdi3" => n.checked_div(d),
+        "__umoddi3" => n.checked_rem(d),
+        "__divdi3" => (n as i64).checked_div(d as i64).map(|q| q as u64),
+        "__moddi3" => (n as i64).checked_rem(d as i64).map(|r| r as u64),
+        _ => None,
+    }
+}
+
 /// The byte-moving helpers a compiler emits calls to; they are not calls the original made.
 fn builtin(uc: &mut Unicorn<()>, state: &mut State, name: &str) -> bool {
     let [a, b, n] = [R::A0, R::A1, R::A2].map(|r| uc.reg_read(r).unwrap_or(0));
@@ -920,11 +936,18 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             if let Some(recorded) = &recorded {
                 replay_stack_writes(uc, &mut s, abi, recorded, calls);
             }
+            // declared with 64-bit parameters, a little-endian caller passes the low halves first
+            let swapped = s.little && sig.params.first() == Some(&u64::MAX);
+            let divided = if abi == Abi::O32 { division(uc, &name, swapped) } else { None };
             let r = mix(s.seed, 0x2000 + calls as u64);
             for (i, reg) in CLOBBERED.iter().enumerate() {
                 let _ = uc.reg_write(*reg, extend(mix(r, i as u64) as u32));
             }
             let _ = uc.reg_write(R::V0, result.unwrap_or_else(|| extend(found(s.pointers, r))));
+            if let Some(v) = divided {
+                let _ = uc.reg_write(R::V0, extend((v >> 32) as u32));
+                let _ = uc.reg_write(R::V1, extend(v as u32));
+            }
             if let Some(recorded) = &recorded {
                 if let Some(&(v0, v1)) = recorded.returns.get(calls - 1) {
                     let _ = uc.reg_write(R::V0, v0);

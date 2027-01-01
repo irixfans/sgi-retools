@@ -425,6 +425,7 @@ mod tests {
         v
     }
 
+    thread_local!(static HELPER_NAME: std::cell::Cell<&'static str> = const { std::cell::Cell::new("helper") });
     thread_local!(static LITTLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
     /// `data` follows the routine in the image.
@@ -451,8 +452,8 @@ mod tests {
             abi: Abi::O32,
             segments: first.into_iter().chain([(AT, code.iter().flat_map(|w| w.to_be_bytes()).chain(data.iter().copied()).collect())]).collect(),
             // an image's own memset may be in another 256 MB region
-            routines: HashMap::from([("caller".into(), (AT, 4 * code.len() as u64)), ("helper".into(), (HELPER, 8)), ("memset".into(), (0xffff_ffff_a000_0100, 8))]),
-            tails: Vec::new(), names: HashMap::from([(AT, "caller".into()), (HELPER, "helper".into())]),
+            routines: HashMap::from([("caller".into(), (AT, 4 * code.len() as u64)), (HELPER_NAME.get().into(), (HELPER, 8)), ("memset".into(), (0xffff_ffff_a000_0100, 8))]),
+            tails: Vec::new(), names: HashMap::from([(AT, "caller".into()), (HELPER, HELPER_NAME.get().into())]),
             recorded: HashMap::from([(AT, calls.to_vec())]),
             indirect: HashMap::new(),
             cpu: Mips64CpuModel::R4000,
@@ -700,6 +701,28 @@ mod tests {
         let checked = |words: u32, tag| verdict_of(None, &code, &[], &format!("#[no_mangle]\npub unsafe extern \"C\" fn caller() {{ let p = 0x8030_0000u32 as *mut u32; for i in 0..{words} {{ core::ptr::write_volatile(p.add(i), 0); }} }}\n"), tag, &Extra::default());
         assert_eq!(checked(0x3000, "clears"), Verdict::Pass);
         assert!(matches!(checked(0x2fff, "clears-less"), Verdict::Differs(c, _) if c == "memory writes"));
+    }
+
+    #[test]
+    fn a_compilers_64_bit_division_divides() {
+        // 1: the quotient by 10 until it is 0, counting: s0=ra; s1=0; a1=a0; a0=0; 1: a2=0; jal helper; li a3,10;
+        // addiu s1,1; move a0,v0; or t0,v0,v1; bnez t0,1b; move a1,v1; move v0,s1; jr s0; nop
+        let code = [
+            0x03e0_8025, 0x0000_8825, 0x0080_2825, 0x0000_2025, 0x0000_3025, 0x0c40_0400, 0x2407_000a, 0x2631_0001, 0x0040_2025,
+            0x0043_4025, 0x1500_fff9, 0x0060_2825, 0x0220_1025, 0x0200_0008, 0,
+        ];
+        let unit = |result: &str| format!("extern \"C\" {{ fn __udivdi3(a: u32, b: u32, c: u32, d: u32) -> u64; }}\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: u32) -> i32 {{ let (mut v, mut n) = (x as u64, 0); loop {{ v = __udivdi3((v >> 32) as u32, v as u32, 0, 10); n += 1; if v == 0 {{ return {result}; }} }} }}\n");
+        HELPER_NAME.set("__udivdi3");
+        let verdicts = (verdict_of(None, &code, &[], &unit("n"), "divides", &Extra::default()), verdict_of(None, &code, &[], &unit("n + 1"), "divides-wrong", &Extra::default()));
+        // and by 10: what it counts is the digits
+        let digits = verdict_of(None, &code, &[], &unit("x.max(1).ilog10() as i32 + 1"), "divides-by-10", &Extra::default());
+        let whole = "extern \"C\" { fn __udivdi3(a: u64, b: u64) -> u64; }\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: u32) -> i32 { let (mut v, mut n) = (x as u64, 0); loop { v = __udivdi3(v, 10); n += 1; if v == 0 { return n; } } }\n";
+        let swapped = [(unit("n"), "divides-halves"), (whole.into(), "divides-whole")].map(|(u, tag)| little(&code, &[], &u, tag));
+        HELPER_NAME.set("helper");
+        assert_eq!(digits, Verdict::Pass);
+        assert_eq!(swapped, [Verdict::Pass, Verdict::Pass]);
+        assert_eq!(verdicts.0, Verdict::Pass);
+        assert!(matches!(verdicts.1, Verdict::Differs(c, _) if c == "return value"));
     }
 
     #[test]
