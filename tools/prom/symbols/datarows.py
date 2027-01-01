@@ -83,9 +83,9 @@ def _strings(img, lo, hi, taken):
     i = max(off, 0)
     while i < end:
         j = i
-        while j < end and img.data[j] in PRINTABLE:
+        while j < end and (img.data[j] in PRINTABLE or j > i and 0 < img.data[j] < 32):    # a control code a print routine reads
             j += 1
-        if j < end and img.data[j] == 0 and j - i >= MIN_TEXT and (i % 4 == 0 or i == 0 or img.data[i - 1] == 0):
+        if j < end and img.data[j] == 0 and j - i >= MIN_TEXT and _text(img.data[i:i + MIN_TEXT]) and (i % 4 == 0 or i == 0 or img.data[i - 1] == 0):
             out.append((img.base + i, j - i + 1))
             i = j + 1
         else:

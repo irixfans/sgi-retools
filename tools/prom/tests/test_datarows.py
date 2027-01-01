@@ -87,6 +87,13 @@ class Rows(unittest.TestCase):
         self.assertEqual((r['type'], r['size']), ('char[7]', '0x7'))
 
 
+class ControlCodes(unittest.TestCase):
+    def test_a_string_holding_print_control_codes_is_one_string(self):
+        data = b'Press \x01 Esc \x06 to go\0'.ljust(32, b'\0')
+        img = binary.Image(binary.Unit('seg', BASE, data, None))
+        self.assertEqual(datarows._strings(img, BASE, BASE + 32, ()), [(BASE, 20)])
+
+
 class LateRows(unittest.TestCase):
     def test_a_pointer_whose_target_a_later_pass_rows_is_listed(self):
         at = image()[1]
