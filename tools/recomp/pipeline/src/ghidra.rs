@@ -276,7 +276,12 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
             .flatten()
             .filter_map(|p| Some((parse_hex(p["address"].as_str()?).ok()?, p["prototype"].as_str()?.to_string())))
             .collect();
-        let mut widened = passed_through(&export, &known, argument_registers as usize, image.abi == "n64", &code, &facts.routines);
+        let formatted = std::fs::read_to_string(input.join("format-calls.tsv"))?;
+        let formatted: BTreeMap<u64, u32> = formatted.lines().map(|line| {
+            let (address, count) = line.split_once('\t').context("format call site and argument count")?;
+            Ok((parse_hex(address)?, count.parse()?))
+        }).collect::<Result<_>>()?;
+        let mut widened = passed_through(&export, &known, &formatted, argument_registers as usize, image.abi == "n64", &code, &facts.routines);
         widened.retain(|w| applied.insert([format!("{:#x}", w.0), w.1.clone()]));
         if rules.is_empty() && widened.is_empty() {
             break (file, export);
@@ -349,6 +354,7 @@ fn call_arguments(code: &asm::Image, routines: &[Routine], argument_registers: u
 fn passed_through(
     export: &Export,
     known: &BTreeMap<u64, String>,
+    formatted: &BTreeMap<u64, u32>,
     argument_registers: usize,
     n64: bool,
     code: &asm::Image,
@@ -378,7 +384,10 @@ fn passed_through(
                 continue;
             }
             let words: Vec<u32> = (0..r.size / 4).map_while(|i| code.word(r.address + 4 * i)).collect();
-            let needs = |target: u64| taken.get(&target).map_or(0, |&n| n as u32);
+            let needs = |site: u64, target: u64| {
+                let fixed = taken.get(&target).map_or(0, |&n| n as u32);
+                formatted.get(&site).copied().unwrap_or(0).max(fixed)
+            };
             let cases = |i| asm::switch_targets(&words, r.address, i, code);
             let passed = asm::passed_on(&words, r.address, needs, argument_registers as u32, cases) as usize;
             if passed > taken[&r.address] {
@@ -589,12 +598,12 @@ mod tests {
         let code = image(0x10, &words);
         let routines = [routine(0x10, "load_abs", None), routine(0x20, "show", None), routine(0x30, "more", None), Routine { size: 8, ..routine(0x40, "take", None) }];
         assert_eq!(
-            passed_through(&export, &known, 8, true, &code, &routines),
+            passed_through(&export, &known, &BTreeMap::new(), 8, true, &code, &routines),
             [(0x10, "LONG load_abs(CHAR * a0, ULONG * a1, long a2, long a3)".to_string()),
              (0x20, "void show(long a0, long a1, long a2, long a3, long a4)".to_string())]
         );
         // o32 passes four in registers, so t0 is no argument there.
-        assert_eq!(passed_through(&export, &known, 4, false, &code, &routines), [(0x10, "LONG load_abs(CHAR * a0, ULONG * a1, int a2, int a3)".to_string())]);
+        assert_eq!(passed_through(&export, &known, &BTreeMap::new(), 4, false, &code, &routines), [(0x10, "LONG load_abs(CHAR * a0, ULONG * a1, int a2, int a3)".to_string())]);
     }
 
     #[test]
@@ -608,7 +617,7 @@ mod tests {
         let words = [0x03e0_0008, 0x00e0_1025, 0, 0, 0x2405_0000, 0x0c00_0004, 0, 0x03e0_0008, 0];
         let routines = [routine(0x10, "load_abs", None), Routine { size: 20, ..routine(0x20, "caller", None) }];
         assert_eq!(
-            passed_through(&export, &BTreeMap::new(), 8, true, &image(0x10, &words), &routines),
+            passed_through(&export, &BTreeMap::new(), &BTreeMap::new(), 8, true, &image(0x10, &words), &routines),
             [(0x10, "long load_abs(long a0,long a1, long a2, long a3)".to_string()),
              (0x20, "void caller(long a0, long a1, long a2, long a3)".to_string())]
         );
@@ -621,9 +630,22 @@ mod tests {
         let export: Export = serde_json::from_value(json!({"functions": [{"address": "0x10", "c": c}]})).unwrap();
         let code = image(0x10, &[0x03e0_0008, 0]);
         let routines = [Routine { size: 8, ..routine(0x10, "show", None) }];
-        assert_eq!(passed_through(&export, &BTreeMap::new(), 8, true, &code, &routines), [(0x10, "void show(long a0, long a1, long a2, long a3, long a4)".to_string())]);
+        assert_eq!(passed_through(&export, &BTreeMap::new(), &BTreeMap::new(), 8, true, &code, &routines), [(0x10, "void show(long a0, long a1, long a2, long a3, long a4)".to_string())]);
         // o32 passes four in registers, so t0 is no argument there
-        assert_eq!(passed_through(&export, &BTreeMap::new(), 4, false, &code, &routines), [(0x10, "void show(long a0, int a1)".to_string())]);
+        assert_eq!(passed_through(&export, &BTreeMap::new(), &BTreeMap::new(), 4, false, &code, &routines), [(0x10, "void show(long a0, int a1)".to_string())]);
+    }
+
+    #[test]
+    fn a_format_call_can_read_argument_registers_the_wrapper_leaves_alone() {
+        let export: Export = serde_json::from_value(json!({"functions": [
+            {"address": "0x1000", "c": "void show(long a0)\n{\n}\n"},
+            {"address": "0x2000", "c": "void print(char *format,...)\n{\n}\n"},
+        ]})).unwrap();
+        // move a2,a0; jal 0x2000; li a0,1; jr ra; nop. The string argument in a1 comes from show's caller.
+        let words = [0x0080_3025, 0x0c00_0800, 0x2404_0001, 0x03e0_0008, 0];
+        let routines = [Routine { size: 20, ..routine(0x1000, "show", None) }];
+        assert_eq!(passed_through(&export, &BTreeMap::new(), &BTreeMap::from([(0x1004, 3)]), 8, true, &image(0x1000, &words), &routines),
+            [(0x1000, "void show(long a0, long a1)".to_owned())]);
     }
 
     #[test]

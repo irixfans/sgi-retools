@@ -106,12 +106,14 @@ public class CallArguments extends GhidraScript {
         int given = pinned.size();
         println("CallArguments: " + given + " indirect call signatures corrected");
         File variadics = new File(calls.getParentFile(), "variadics.tsv");
-        println("CallArguments: " + formatted(decompiler, variadics) + " calls given the arguments their format names");
+        List<String> formatCalls = new ArrayList<>();
+        println("CallArguments: " + formatted(decompiler, variadics, formatCalls) + " calls given the arguments their format names");
+        Files.write(new File(calls.getParentFile(), "format-calls.tsv").toPath(), formatCalls);
         decompiler.dispose();
     }
 
     /** Gives calls to printf-like routines the arguments their literal format converts. */
-    private int formatted(DecompInterface decompiler, File variadics) throws Exception {
+    private int formatted(DecompInterface decompiler, File variadics, List<String> formatCalls) throws Exception {
         int given = 0;
         // the facts know which routines are variadic; the program does not always
         for (String line : Files.readAllLines(variadics.toPath())) {
@@ -145,16 +147,21 @@ public class CallArguments extends GhidraScript {
                     }
                     List<DataType> converted = format == null ? List.of() : conversions(format);
                     int count = format == null ? 0 : fixed + converted.size();
-                    if (fromGpSlot && (count <= call.getNumInputs() - 1 || !fixesCount(format))) {
+                    boolean exact = format != null && fixesCount(format);
+                    // In n64 each argument named by the format occupies one register slot.
+                    boolean wide = currentProgram.getDefaultPointerSize() == 8;
+                    if (wide && exact && count > 0) {
+                        formatCalls.add(Long.toUnsignedString(at.getOffset(), 16) + "\t" + count);
+                    }
+                    if (fromGpSlot && (count <= call.getNumInputs() - 1 || !exact)) {
                         continue;
                     }
                     // pinned even when it has them all here: a later pass can drop one
-                    boolean wide = currentProgram.getDefaultPointerSize() == 8;
-                    if (count == 0 || !wide && call.getNumInputs() - 1 > count && !fixesCount(format)) {
+                    if (count == 0 || !wide && call.getNumInputs() - 1 > count && !exact) {
                         continue;
                     }
                     // Keep the existing arguments when the format uses an unknown conversion.
-                    if (!fixesCount(format)) {
+                    if (!exact) {
                         count = Math.max(count, call.getNumInputs() - 1);
                     }
                     ParameterDefinition[] parameters = new ParameterDefinition[count];

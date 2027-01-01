@@ -224,9 +224,9 @@ fn read(w: u32) -> u32 {
 }
 
 /// How many argument registers a routine takes as they came: the highest it reads, or a callee takes (`needs` of
-/// its address), that some path from the entry reaches without setting it or calling anything first. `cases` gives
+/// the site and target), along a path that has not set it or called anything first. `cases` gives
 /// the case addresses of a switch through the `jr` at an index.
-pub fn passed_on(code: &[u32], base: u64, needs: impl Fn(u64) -> u32, argument_registers: u32, cases: impl Fn(usize) -> Vec<u64>) -> u32 {
+pub fn passed_on(code: &[u32], base: u64, needs: impl Fn(u64, u64) -> u32, argument_registers: u32, cases: impl Fn(usize) -> Vec<u64>) -> u32 {
     let bit = |i: usize| {
         let register = code.get(i).copied().and_then(written).and_then(|r| r.checked_sub(4)).filter(|&n| n < argument_registers);
         register.map_or(0u32, |n| 1 << n)
@@ -252,7 +252,7 @@ pub fn passed_on(code: &[u32], base: u64, needs: impl Fn(u64) -> u32, argument_r
         let unset = (arguments(w) & !joined) | if transfer { arguments(code.get(i + 1).copied().unwrap_or(0)) & !joined } else { 0 };
         taken = taken.max(32 - unset.leading_zeros());
         let mut call = |target: u64| {
-            let want = needs(target).min(argument_registers);
+            let want = needs(pc, target).min(argument_registers);
             let missing = ((1u64 << want) - 1) as u32 & !through_delay;
             taken = taken.max(32 - missing.leading_zeros());
         };
@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn a_callee_takes_on_the_registers_no_path_sets_before_the_call() {
-        let needs = |target: u64| if target == 0x2000 { 4 } else { 1 };
+        let needs = |_, target: u64| if target == 0x2000 { 4 } else { 1 };
         // li a0,1; li a1,2; jal 0x2000; nop: a2 and a3 come from the routine's own caller
         assert_eq!(passed_on(&[0x2404_0001, 0x2405_0002, 0x0c00_0800, 0], 0x1000, needs, 8, |_| Vec::new()), 4);
         // beqz a0,+3; li a2,1 (delay slot); li a3,1; jal 0x2000; li a1,1: a path without a3 reaches the call
@@ -818,7 +818,7 @@ mod tests {
 
     #[test]
     fn a_register_read_before_anything_sets_it_is_taken_too() {
-        let needs = |_: u64| 0;
+        let needs = |_: u64, _: u64| 0;
         // addu v0,a0,a1; jr ra; nop
         assert_eq!(passed_on(&[0x0085_1021, 0x03e0_0008, 0], 0x1000, needs, 8, |_| Vec::new()), 2);
         // jr ra; move v0,a2: the delay slot reads it before the return
@@ -839,20 +839,20 @@ mod tests {
         let image = Image { spans: vec![(0x2000, table)] };
         assert_eq!(switch_targets(&words, 0x1000, 6, &image), [0x3000, 0x3008]);
         // a case outside the routine reads a3
-        let needs = |target: u64| if target == 0x3000 { 4 } else { 0 };
+        let needs = |_, target: u64| if target == 0x3000 { 4 } else { 0 };
         assert_eq!(passed_on(&words, 0x1000, needs, 8, |i| switch_targets(&words, 0x1000, i, &image)), 4);
     }
 
     #[test]
     fn an_unaligned_load_pair_sets_its_register_without_reading_it() {
         // ldl t0,32(a0); ldr t0,39(a0); jr ra; nop
-        assert_eq!(passed_on(&[0x6888_0020, 0x6c88_0027, 0x03e0_0008, 0], 0x1000, |_| 0, 8, |_| Vec::new()), 1);
+        assert_eq!(passed_on(&[0x6888_0020, 0x6c88_0027, 0x03e0_0008, 0], 0x1000, |_, _| 0, 8, |_| Vec::new()), 1);
     }
 
     #[test]
     fn a_branch_out_of_the_routine_leaves_its_target_the_registers() {
         // b 0xf84; lw t1,136(a0): a shared tail at 0xf84 takes seven, and this entry sets the sixth
-        let needs = |target: u64| if target == 0xf84 { 7 } else { 0 };
+        let needs = |_, target: u64| if target == 0xf84 { 7 } else { 0 };
         assert_eq!(passed_on(&[0x1000_ffe0, 0x8c89_0088], 0x1000, needs, 8, |_| Vec::new()), 7);
     }
 
