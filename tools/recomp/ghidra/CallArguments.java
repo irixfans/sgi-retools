@@ -215,6 +215,13 @@ public class CallArguments extends GhidraScript {
             case PcodeOp.COPY:
             case PcodeOp.CAST:
                 return formatAddress(high, def.getInput(0), at, depth - 1);
+            case PcodeOp.MULTIEQUAL:
+                Long common = formatAddress(high, def.getInput(0), at, depth - 1);
+                if (common == null) return null;
+                for (int i = 1; i < def.getNumInputs(); i++) {
+                    if (!common.equals(formatAddress(high, def.getInput(i), at, depth - 1))) return null;
+                }
+                return common;
             case PcodeOp.INDIRECT:
                 // Ghidra marks the same RAM value as possibly changed across a call.
                 PcodeOp effect = high.getOpRef((int) def.getInput(1).getOffset());

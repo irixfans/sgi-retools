@@ -73,3 +73,12 @@ struct.pack_into(">Q", image, 0x8000, 0x88000100)
 (format_call / "calls.bin").write_bytes(image)
 (format_call / "calls.tsv").write_text("")
 (format_call / "variadics.tsv").write_text("88000080\t1\n")
+
+branch_format = out / "branch-format"
+branch_format.mkdir(exist_ok=True)
+# Only one branch calls prepare, so the GP slot's memory version differs at the merge.
+words[2:4] = [bne(A0, ZERO, 3), 0, 0x0e000024, 0]
+struct.pack_into(f">{len(words)}I", image, 0, *words)
+(branch_format / "calls.bin").write_bytes(image)
+(branch_format / "calls.tsv").write_text("")
+(branch_format / "variadics.tsv").write_text("88000080\t1\n")

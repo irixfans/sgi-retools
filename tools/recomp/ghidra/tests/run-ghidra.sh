@@ -29,4 +29,6 @@ check_calls "$1/signed" '((long)sVar1)' PointerCalls
 check_calls "$1/format" 'GOT printf has four arguments' GotFormat
 grep -Fq 'CallArguments: 1 calls given the arguments their format names' "$dir/headless.txt"
 check_calls "$1/variadic" 'CallArguments: 1 calls given the arguments their format names' PointerCalls print
+check_calls "$1/branch-format" 'GOT printf has four arguments' GotFormat
+grep -Fq 'CallArguments: 1 calls given the arguments their format names' "$dir/headless.txt"
 echo ok
