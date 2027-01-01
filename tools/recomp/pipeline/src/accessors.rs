@@ -286,6 +286,28 @@ fn tlb_sequence(words: &[u32]) -> Option<(Vec<String>, bool)> {
     used_tlb.then_some((body, result))
 }
 
+fn frame_restore(words: &[u32]) -> Option<(Vec<String>, bool)> {
+    let [0x00a0_1025, loads @ .., 0x1440_0002, delay, 0x2402_0001, 0x03e0_0008, 0] = words else { return None };
+    let mut restored = 0u32;
+    let mut load = |word: u32| {
+        if word & 0xffe0_0000 != 0xdc80_0000 { return None; }
+        let register = word >> 16 & 31;
+        let bit = 1 << register;
+        if restored & bit != 0 { return None; }
+        restored |= bit;
+        Some(format!("ld ${register},{}($4)", word as i16))
+    };
+    let mut body = vec!["or $2,$5,$0".to_owned()];
+    for &word in loads {
+        body.push(load(word)?);
+    }
+    body.extend(["bne $2,$0,2f".to_owned(), load(*delay)?]);
+    // The restored continuation uses the saved registers and treats a zero result as one.
+    if restored != 0xe0ff_0000 { return None; }
+    body.extend(["addiu $2,$0,1", "2:", "jr $31", "nop"].map(str::to_owned));
+    Some((body, true))
+}
+
 fn naked_accessor(unit: &str, body: &[String], returns_value: bool) -> Option<String> {
     let start = unit.find("#[no_mangle]").or_else(|| unit.find("#[export_name"))?;
     let open = start + unit[start..].find('{')?;
@@ -309,7 +331,8 @@ pub fn write_context_accessors(image: &Image, routines: &[(u64, u64)], raw: &Pat
     for &(address, size) in routines {
         let words = (0..size / 4).map(|i| image.word(address + 4 * i)).collect::<Option<Vec<_>>>();
         let Some((body, returns_value)) = words.as_deref().and_then(|w| {
-            frame_stores(w).or_else(|| read_entry_register(w)).or_else(|| update_entry_result(w)).or_else(|| tlb_sequence(w))
+            frame_stores(w).or_else(|| read_entry_register(w)).or_else(|| update_entry_result(w))
+                .or_else(|| tlb_sequence(w)).or_else(|| frame_restore(w))
         }) else { continue };
         let file = format!("r_{address:x}.rs");
         let path = out.join(&file);

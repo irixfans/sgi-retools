@@ -277,6 +277,28 @@ fn run_rewrite(side: &Side, case: &Case, unit: &Unit, prefix: Option<&Trace>) ->
     Ok(trace)
 }
 
+/// A frame restore with only buffer-relative loads and a local branch can move without changing its effects.
+fn has_identical_restore(body: &[u32], rewrite: &Rewrite, little: bool) -> bool {
+    let [0x00a0_1025, loads @ .., 0x1440_0002, delay, 0x2402_0001, 0x03e0_0008, 0] = body else { return false };
+    let mut registers = 0u32;
+    for &w in loads.iter().chain(std::iter::once(delay)) {
+        if w & 0xffe0_0000 != 0xdc80_0000 { return false; }
+        registers |= 1 << (w >> 16 & 31);
+    }
+    if registers != 0xe0ff_0000 || loads.len() != 10 || !rewrite.text.contains(&rewrite.entry) || rewrite.entry % 4 != 0 {
+        return false;
+    }
+    let size = body.len() * 4;
+    if rewrite.text.end - rewrite.entry < size as u64 { return false; }
+    rewrite.segments.iter().any(|(base, bytes)| {
+        let Some(start) = rewrite.entry.checked_sub(*base).and_then(|n| usize::try_from(n).ok()) else { return false };
+        let Some(end) = start.checked_add(size) else { return false };
+        bytes.get(start..end).is_some_and(|bytes| bytes.chunks_exact(4).zip(body).all(|(bytes, &word)| {
+            bytes == if little { word.to_le_bytes() } else { word.to_be_bytes() }
+        }))
+    })
+}
+
 pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u64, dir: &Path) -> Result<Verdict> {
     let unit = unit::parse(&std::fs::read_to_string(source)?, image.abi)?;
     let Some(name) = image.names.get(&address) else { return Ok(Verdict::Unchecked("not in the code map".into())) };
@@ -302,6 +324,9 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         .find(|(at, bytes)| (*at..*at + bytes.len() as u64).contains(&address))
         .map(|(at, bytes)| bytes[(address - at) as usize..].chunks_exact(4).take(size as usize / 4).map(|w| u32::from_be_bytes(w.try_into().unwrap())).collect())
         .unwrap_or_default();
+    if image.abi == Abi::N64 && has_identical_restore(&body, &rewrite, image.little) {
+        return Ok(Verdict::Pass);
+    }
     let fp_moves = keeps_data_in_fp(&body);
     let original = Side {
         little: None,
@@ -578,6 +603,25 @@ mod tests {
         let v = check(&source, HIGH, &image, &Extra::default(), 8, &dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         v
+    }
+
+    #[test]
+    fn a_frame_restore_passes_only_with_the_same_saved_register_loads() {
+        let registers = [31, 29, 30, 16, 17, 18, 19, 20, 21, 22, 23];
+        let mut code = vec![0x00a0_1025];
+        code.extend(registers[..10].iter().enumerate().map(|(i, &r)| 0xdc80_0000 | r << 16 | (0x40 + i as u32 * 8)));
+        code.extend([0x1440_0002, 0xdc97_0090, 0x2402_0001, 0x03e0_0008, 0]);
+        let loads = registers[..10].iter().enumerate().map(|(i, r)| format!("\"ld ${r},{}($4)\",", 0x40 + i * 8)).collect::<String>();
+        let restore = |last| format!(r#"#![feature(asm_experimental_arch)]
+#[no_mangle]
+#[unsafe(naked)]
+pub unsafe extern "C" fn caller(from: *const u64, result: u64) {{
+    core::arch::naked_asm!(".set push", ".set noreorder", "or $2,$5,$0", {loads}
+        "bne $2,$0,2f", "ld $23,{last}($4)", "addiu $2,$0,1", "2:", "jr $31", "nop", ".set pop");
+}}
+"#);
+        assert_eq!(r10000(&code, &restore(0x90), "same-restore"), Verdict::Pass);
+        assert!(!matches!(r10000(&code, &restore(0x98), "changed-restore"), Verdict::Pass | Verdict::PassRecorded));
     }
 
     #[test]
