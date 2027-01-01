@@ -437,6 +437,33 @@ fn stack_local(line: &str) -> Option<(&str, &str, bool, i64)> {
     Some((ty, name, array, offset))
 }
 
+/// A discarded assignment to an unnamed Ghidra temporary still evaluates its value.
+fn discard_unused_unique(c: &str) -> String {
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let value = |line: &str| {
+        let (name, value) = line.strip_suffix(';')?.split_once(" = ")?;
+        let id = name.strip_prefix("unique0x")?;
+        if id.is_empty() || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let once = c.match_indices(name).filter(|(at, _)| {
+            !c[..*at].ends_with(word) && !c[*at + name.len()..].starts_with(word)
+        }).nth(1).is_none();
+        once.then(|| value.to_owned())
+    };
+    let mut out = String::with_capacity(c.len());
+    for line in c.split_inclusive('\n') {
+        let statement = line.trim_start();
+        if let Some(value) = value(statement.trim_end()) {
+            out.push_str(&line[..line.len() - statement.len()]);
+            out.push_str(&format!("(void)({value});\n"));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Code that runs past one stack local into the next needs them where the original had them, so a routine with a
 /// stack array, or with argument slots it may walk, gets one block laid out as Ghidra names it.
 fn one_frame(c: &str) -> String {
@@ -1142,7 +1169,7 @@ pub struct Context<'a> {
 /// The translation unit for the routine `name` whose Ghidra C is `c`.
 pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &[Access]) -> String {
     let mut c = array_words(&whole_arrays(&whole_tlb_reads(&whole_registers(&respell(c, globals)))), globals);
-    c = aliased_cases(&one_frame(&byte_pointers(&c)));
+    c = aliased_cases(&one_frame(&byte_pointers(&discard_unused_unique(&c))));
     let code_pointer = |g: &&Global| {
         let ty = c_type(&g.ty, g.size);
         ty.starts_with("undefined *") || ty.starts_with("void *")
@@ -1684,6 +1711,12 @@ mod tests {
         assert!(unit.contains("#define _local_53 GET3((char *)stack_block + 5)"), "{unit}");
         assert!(unit.contains("return CONCAT13(0, _local_53);"), "{unit}");
         assert!(unit.contains("#define local_52 (*(ushort *)((char *)stack_block + 6))"), "{unit}");
+    }
+
+    #[test]
+    fn an_unused_unique_assignment_still_evaluates_its_value() {
+        let c = "  unique0x123 = read_value();\n  unique0x1234 = 2;\n  return unique0x1234;\n";
+        assert_eq!(discard_unused_unique(c), "  (void)(read_value());\n  unique0x1234 = 2;\n  return unique0x1234;\n");
     }
 
     #[test]
