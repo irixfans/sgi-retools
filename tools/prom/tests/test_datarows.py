@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import build  # noqa: E402
 from prom.symbols import access, binary, components, datarows  # noqa: E402
-from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, i_type, lw, main_calling, pop, push, unit  # noqa: E402
+from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, daddu, i_type, lw, main_calling, pop, push, unit  # noqa: E402
 
 
 def image():
@@ -51,6 +51,33 @@ def run():
     data, at = image()
     out, rep = build.build(data, 'blob.img', None, [], None)
     return json.loads(out['blob.img.code.json']), json.loads(out['blob.img.pointers.json']), at, rep
+
+
+class Indexed(unittest.TestCase):
+    def test_a_byte_indexed_table_is_one_row_though_part_of_it_reads_as_text(self):
+        andi_t1_a0 = i_type(0xc, 4, T1, 0xff)
+        items = [*main_calling('x', 'y', 'z', 'v', 'w'),
+                 ('label', 'x'), *push(), ('la', T0, 'table'), andi_t1_a0, *daddu(2, T1, T0), i_type(0x24, 2, 3, 1), *pop(),
+                 ('label', 'y'), *push(), ('la', T0, 'table'), *daddu(2, 4, T0), i_type(0x24, 2, 3, 1), ('bnez', T0, 'y'), NOP, i_type(0x24, 2, 3, 0x102), *pop(),
+                 ('label', 'z'), *push(), *pop(), ('label', 'v'), *push(), *pop(), ('label', 'w'), *push(), *pop(), *[NOP] * 8,
+                 ('label', 'table'), *[0x01020100] * 24, 0x41424344, 0x45464700, *[0x01020100] * 120]
+        data, at = assemble(items)
+        out, _ = build.build(data, 'blob.img', None, [], None)
+        rows = {int(r['address']['address'], 16) - BASE: r for r in json.loads(out['blob.img.code.json'])['data']}
+        row = next(r for a, r in sorted(rows.items(), reverse=True) if a <= at['table'] + 1)
+        self.assertGreaterEqual(int(row['address']['address'], 16) + int(row['size'], 16), BASE + at['table'] + 0x202)
+        self.assertTrue(row['type'].startswith('unsigned char['), row['type'])
+
+    def test_text_past_every_loaded_offset_stays_a_string(self):
+        items = [*main_calling('x', 'y', 'z', 'v', 'w'),
+                 ('label', 'x'), *push(), ('la', T0, 'table'), i_type(0xc, 4, T1, 0xff), *daddu(2, T1, T0), i_type(0x24, 2, 3, 0), *pop(),
+                 ('label', 'y'), *push(), *pop(), ('label', 'z'), *push(), *pop(), ('label', 'v'), *push(), *pop(),
+                 ('label', 'w'), *push(), *pop(), *[NOP] * 8,
+                 ('label', 'table'), *[0x01000100] * 8, 0x41424344, 0x45464700, *[0x01000100] * 60]
+        data, at = assemble(items)
+        out, _ = build.build(data, 'blob.img', None, [], None)
+        rows = {int(r['address']['address'], 16) - BASE: r for r in json.loads(out['blob.img.code.json'])['data']}
+        self.assertTrue(rows[at['table'] + 32]['type'].startswith('char['), rows)
 
 
 class Rows(unittest.TestCase):

@@ -9,6 +9,8 @@ from collections import defaultdict
 
 from .. import layouts
 from . import access, components, corrections, data_span, formats, pointers, prepare, protos, regions, settle, units
+from .abi import effect
+from .bounds import _simm
 
 CAP = 0x100             # bytes a row at a pointer target takes when nothing after it says where it ends
 MIN_TEXT = 4            # characters of a string a gap is searched for
@@ -375,6 +377,84 @@ def state(doc, fixes, refs):
         doc['data'] = sorted(out, key=lambda o: (o['address']['segment'], int(o['address']['address'], 16)))
 
 
+def indexed_spans(img, funcs):
+    """[(low, top, high)] of the byte tables the code indexes: a constant base plus a variable, loaded with lb or lbu at
+    constant offsets. top is the highest offset loaded, and high adds the range of the index that an andi or a byte
+    load gives, which bounds the table and may overshoot it. funcs is [(address, size)]."""
+    offsets, ranges = defaultdict(set), {}
+    for addr, size in funcs:
+        const, ranged, based, slot = {}, {}, {}, -1
+        first = (addr - img.base) // 4
+        for i in range(first, min(first + size // 4, len(img.words))):
+            w = img.words[i]
+            op, rs, rt, rd, f = w >> 26, (w >> 21) & 31, (w >> 16) & 31, (w >> 11) & 31, w & 63
+            new, table = None, None
+            if op in (0x20, 0x24) and rs in based:
+                base, n = based[rs]
+                offsets[base].add(_simm(w))
+                if n:
+                    ranges[base] = max(n, ranges.get(base, 0))
+            if op == 0xf:
+                new = (rt, const, ((w & 0xffff) << 16) & 0xffffffff)
+            elif op in (9, 0x19) and rs in const:
+                new = (rt, const, (const[rs] + _simm(w)) & 0xffffffff)
+            elif op == 0xd and rs in const:
+                new = (rt, const, const[rs] | (w & 0xffff))
+            elif op == 0xc and not (w & 0xffff) & ((w & 0xffff) + 1):
+                new = (rt, ranged, (w & 0xffff) + 1)
+            elif op == 0x24:
+                new = (rt, ranged, 0x100)
+            elif op == 0 and f in (0x21, 0x2d):
+                for a, b in ((rs, rt), (rt, rs)):
+                    if a in const and b and b not in const and img.base <= img.canon(const[a]) < img.base + img.size:
+                        new = (rd, based, (img.canon(const[a]), ranged.get(b, 0)))
+            for r in range(1, 32):
+                if effect(w)[1] >> r & 1:
+                    for m in (const, ranged, based):
+                        m.pop(r, None)
+            if new and new[0]:
+                new[1][new[0]] = new[2]
+            if op in (2, 3) or op == 4 and rs == rt or op == 0 and f in (8, 9):
+                slot = i + 1        # a call or an unconditional jump: nothing runs on past its delay slot
+            elif i == slot:
+                const, ranged, based = {}, {}, {}
+    return sorted((b + min(offsets[b]), b + max(offsets[b]), b + max(offsets[b]) + ranges[b]) for b in ranges)
+
+
+def join_indexed(doc, ready):
+    """One byte array over each indexed table the rows cut apart, strings a gap search found inside it among them."""
+    for unit, img in ready:
+        seg = unit.segment
+        if img is None or img.base >> 32:
+            continue
+        funcs = [(int(f['address']['address'], 16), int(f['size'], 16)) for f in doc['functions']
+                 if f['address']['segment'] == seg and f.get('size')]
+        spans = []
+        for x, t, y in indexed_spans(img, funcs):
+            if spans and x <= spans[-1][2] + 1:
+                spans[-1][1:] = max(spans[-1][1], t), max(spans[-1][2], y)
+            else:
+                spans.append([x, t, y])
+        for x, top, y in spans:
+            bounds = lambda r: (int(r['address']['address'], 16), int(r['address']['address'], 16) + int(r['size'], 16))
+            # the index range overshoots a short table: text that starts past every loaded offset is its own
+            y = min([y, *(bounds(r)[0] for r in doc['data'] if r['address']['segment'] == seg and r['name'].startswith('str_')
+                          and top < bounds(r)[0] < y)])
+            hit = [r for r in doc['data'] if r['address']['segment'] == seg and bounds(r)[0] < y and x < bounds(r)[1]]
+            bytes_ = lambda r: r['name_kind'] == 'placeholder' and r['type'].partition('[')[0] in ('char', 'unsigned char')
+            if len(hit) < 2 or not all(map(bytes_, hit)):
+                continue
+            x, y = min(x, *(bounds(r)[0] for r in hit)), max(y, *(bounds(r)[1] for r in hit))
+            first = min(hit, key=lambda r: bounds(r)[0])
+            for r in hit:
+                doc['data'].remove(r)
+            row = {k: v for k, v in first.items() if k not in ('padding', 'accessed')}
+            row.update(address={'segment': seg, 'address': '0x%x' % x}, size='0x%x' % (y - x), type='unsigned char[%d]' % (y - x),
+                       name='data_%08x' % x, accessed=True)
+            doc['data'].append(row)
+    doc['data'].sort(key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
+
+
 def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
     """(pointer rows, left) for the code document, whose data list it extends in place: rows at the targets of the pointers the
     image stores to its data, typed rows for the tables, strings in the gaps and element types. tables is the prom
@@ -518,6 +598,7 @@ def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
                 r.update(sure=True, why='a pointer field of a table printf decodes')
         carve(doc, rows)
     cover(an, doc, ready, refs, rows)
+    join_indexed(doc, ready)
     retarget(doc, rows)
     access.pad(doc, ready, refs, {(r['segment'], int(r[k], 16)) for r in rows for k in ('address', 'target')
                                   if k == 'address' or r['target_kind'] != 'bss'})
