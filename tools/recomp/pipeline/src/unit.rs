@@ -366,7 +366,14 @@ fn called_data(c: &str, data: &BTreeSet<&str>) -> String {
         let end = part.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).unwrap_or(part.len());
         let (name, tail) = part.split_at(end);
         let after = match tail.strip_prefix('[') {
-            Some(index) => index.split_once(']').map_or("", |(_, after)| after),
+            Some(index) => {
+                let mut depth = 1;
+                let close = index.find(|ch| {
+                    depth += i32::from(ch == '[') - i32::from(ch == ']');
+                    depth == 0
+                });
+                close.map_or("", |at| &index[at + 1..])
+            }
             None => tail,
         };
         let called = after.strip_prefix(')').is_some_and(|rest| rest.trim_start().starts_with('('));
@@ -1572,6 +1579,16 @@ mod tests {
         let c = "void me(void)\n{\n  void *target;\n  void **table;\n  (*target)(1);\n  (*table[2])(*(int *)p);\n  (*table)(3);\n}";
         let unit = called_data(c, &BTreeSet::new());
         assert!(unit.contains("(*(code *)target)(1);\n  (*(code *)table[2])(*(int *)p);\n  (*table)(3);"));
+    }
+
+    #[test]
+    fn a_pointer_table_call_keeps_a_nested_index() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 8 };
+        let globals = [global("table", "0x81000000", "void *[4]", 32)];
+        let c = "void me(int *slots) { consume(table[slots[0]]); (*table[slots[0] * 5])\n  (1); }";
+        let unit = build(&ctx, "me", c, &globals, &[]);
+        assert!(unit.contains("consume(table[slots[0]]); (*(code *)table[slots[0] * 5])\n  (1);"));
     }
 
     #[test]
