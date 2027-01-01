@@ -384,6 +384,28 @@ fn switch_stack_for_call(words: &[u32], name: &str) -> Option<String> {
     naked_accessor(&unit, &body, false)
 }
 
+fn read_performance_counter(words: &[u32], name: &str) -> Option<String> {
+    let [0x1480_0004, 0, 0x4002_c801, 0x03e0_0008, 0, cases @ .., 0x0000_1025, 0x03e0_0008, 0] = words else { return None };
+    if cases.len() != 18 || !cases.chunks_exact(6).zip(1..=3).all(|(case, index)| {
+        case == [0x2401_0000 | index, 0x1481_0004, 0, 0x4002_c801 | index << 1, 0x03e0_0008, 0]
+    }) {
+        return None;
+    }
+    let mut body = Vec::new();
+    for index in 0..4 {
+        if index == 0 {
+            body.push("bne $4,$0,2f".to_owned());
+        } else {
+            body.extend([format!("addiu $1,$0,{index}"), "bne $4,$1,2f".to_owned()]);
+        }
+        let read = format!(".word {:#010x}", 0x4002_c801 | index << 1);
+        body.extend(["nop".to_owned(), read, "jr $31".to_owned(), "nop".to_owned(), "2:".to_owned()]);
+    }
+    body.extend(["or $2,$0,$0", "jr $31", "nop"].map(str::to_owned));
+    let unit = format!("#[no_mangle]\npub unsafe extern \"C\" fn {name}(index: i64) -> i64 {{}}");
+    naked_accessor(&unit, &body, true)
+}
+
 fn keep_sync_restore(unit: &str, register: u32) -> Option<String> {
     let (_, signature) = unit.split_once("pub unsafe extern \"C\" fn ")?;
     let (_, formals) = signature.split_once('(')?;
@@ -415,12 +437,12 @@ pub fn write_context_accessors(image: &Image, routines: &[Routine], raw: &Path, 
             .or_else(|| tlb_sequence(words)).or_else(|| frame_restore(words))
             .or_else(|| save_incoming_gprs_to_fprs(words)).or_else(snapshot).or_else(|| clear_fprs(words));
         let restore = restore_after_sync(words);
-        let stack_switch = switch_stack_for_call(words, &routine.name);
-        if body.is_none() && restore.is_none() && stack_switch.is_none() { continue; }
+        let native = switch_stack_for_call(words, &routine.name).or_else(|| read_performance_counter(words, &routine.name));
+        if body.is_none() && restore.is_none() && native.is_none() { continue; }
         let file = format!("r_{address:x}.rs");
         let path = out.join(&file);
-        let replacement = if stack_switch.is_some() {
-            stack_switch
+        let replacement = if native.is_some() {
+            native
         } else {
             let typed = path.is_file() && path.with_extension("rs.typed").is_file();
             let source = if path.is_file() { path.clone() } else { raw.join(file) };
@@ -446,6 +468,21 @@ pub fn write_context_accessors(image: &Image, routines: &[Routine], raw: &Path, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_performance_counter_reader_keeps_each_selector() {
+        let mut words = vec![0x1480_0004, 0, 0x4002_c801, 0x03e0_0008, 0];
+        for index in 1..=3 {
+            words.extend([0x2401_0000 | index, 0x1481_0004, 0, 0x4002_c801 | index << 1, 0x03e0_0008, 0]);
+        }
+        words.extend([0x0000_1025, 0x03e0_0008, 0]);
+        let unit = read_performance_counter(&words, "counter").unwrap();
+        for selected in [0x4002_c801, 0x4002_c803, 0x4002_c805, 0x4002_c807] {
+            assert!(unit.contains(&format!(".word {selected:#010x}")));
+        }
+        words[2] = 0x4002_c800;
+        assert!(read_performance_counter(&words, "counter").is_none());
+    }
 
     #[test]
     fn a_call_on_another_stack_keeps_the_switch_in_the_delay_slot() {
