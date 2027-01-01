@@ -166,8 +166,9 @@ fn read(w: u32) -> u32 {
             12 | 13 | 15 | 16 | 18 => &[],
             _ => &[rs, rt],
         },
-        1 | 6 | 7 | 22 | 23 | 8..=14 | 24 | 25 | 32 | 33 | 35..=37 | 39 | 47 | 48..=55 | 57 | 61 => &[rs],
-        4 | 5 | 20 | 21 | 26 | 27 | 34 | 38 | 40..=46 | 56 | 60 | 63 => &[rs, rt],
+        // an unaligned load pair replaces every byte of its register, so neither half counts as reading it
+        1 | 6 | 7 | 22 | 23 | 8..=14 | 24..=27 | 32..=39 | 47 | 48..=55 | 57 | 61 => &[rs],
+        4 | 5 | 20 | 21 | 40..=46 | 56 | 60 | 63 => &[rs, rt],
         16 if rs == 4 || rs == 5 => &[rt],
         17 if matches!(rs, 4 | 5 | 6) => &[rt],
         _ => &[],
@@ -216,7 +217,12 @@ pub fn passed_on(code: &[u32], base: u64, needs: impl Fn(u64) -> u32, argument_r
             (0, 8 | 9) => {}
             (1, _) if matches!(rt, 16 | 17) => {}
             (1 | 4..=7 | 20..=23, _) | (17, _) if op != 17 || rs == 8 => {
-                work.extend(inside(pc.wrapping_add_signed(4 + signed(w) * 4)).map(|at| (at, through_delay)));
+                // a branch out of the routine is a tail call, often into a shared tail
+                let target = pc.wrapping_add_signed(4 + signed(w) * 4);
+                match inside(target) {
+                    Some(at) => work.push((at, through_delay)),
+                    None => call(target),
+                }
                 if !(op == 4 && rs == 0 && rt == 0) {
                     work.push((i + 2, through_delay));
                 }
@@ -670,6 +676,19 @@ mod tests {
         assert_eq!(passed_on(&[0x0c00_0c00, 0, 0x00e0_1025, 0x03e0_0008, 0], 0x1000, needs, 8), 0);
         // li a1,1; move v0,a1: set first
         assert_eq!(passed_on(&[0x2405_0001, 0x00a0_1025, 0x03e0_0008, 0], 0x1000, needs, 8), 0);
+    }
+
+    #[test]
+    fn an_unaligned_load_pair_sets_its_register_without_reading_it() {
+        // ldl t0,32(a0); ldr t0,39(a0); jr ra; nop
+        assert_eq!(passed_on(&[0x6888_0020, 0x6c88_0027, 0x03e0_0008, 0], 0x1000, |_| 0, 8), 1);
+    }
+
+    #[test]
+    fn a_branch_out_of_the_routine_leaves_its_target_the_registers() {
+        // b 0xf84; lw t1,136(a0): a shared tail at 0xf84 takes seven, and this entry sets the sixth
+        let needs = |target: u64| if target == 0xf84 { 7 } else { 0 };
+        assert_eq!(passed_on(&[0x1000_ffe0, 0x8c89_0088], 0x1000, needs, 8), 7);
     }
 
     fn asm(at: u64, words: &[(u32, &str, &str)], data: &[(u64, &[u8])], n64: bool, gp: Option<u64>) -> String {
