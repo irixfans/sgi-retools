@@ -496,6 +496,17 @@ fn a_routine_with_unaligned_instructions_takes_unaligned_pointers() {
 }
 
 #[test]
+fn a_load_through_an_unaligned_pointer_keeps_its_type() {
+    let body = "return **(a0 as *mut *mut ::core::ffi::c_char) as ::core::ffi::c_int;";
+    let unit = format!("{HEAD}#[no_mangle]\npub unsafe extern \"C\" fn f(a0: uint) -> ::core::ffi::c_int {{ {body} }}\n");
+    let mut rules = Rules::parse(RULES).unwrap();
+    rules.merge("format = 1\n[unaligned]\n\"0x81000000\" = [32]\n").unwrap();
+    let t = rewrite(&unit, &rules, 0x8100_0000).unwrap().text;
+    // otherwise rustc takes the inner load for one of a `*const`
+    has(&t, "Unaligned::read(arg0 as *mut *mut i8).cast_const()");
+}
+
+#[test]
 fn a_read_at_an_odd_offset_is_unaligned() {
     let body = "let mut x: u16 = *((a0 as i64 + 1) as *mut u16); x = *((a0 as i64 + 0x4d0) as *mut u16); return x as ::core::ffi::c_int;";
     let unit = format!("{HEAD}#[no_mangle]\npub unsafe extern \"C\" fn f(a0: ::core::ffi::c_int, a1: uint) -> ::core::ffi::c_int {{ {body} }}\n");

@@ -393,7 +393,7 @@ impl VisitMut for Volatile<'_> {
                 self.place(e);
                 let mut from = pointer(e, false);
                 // the inner load would otherwise be inferred `*const`, which a `*mut` static or cast is not
-                if matches!(&from, Expr::Call(c) if is_call(c, "read_volatile")) {
+                if matches!(&from, Expr::Call(c) if is_call(c, "read_volatile") || is_call(c, "read")) {
                     from = parse_quote!(#from.cast_const());
                 }
                 *e = self.load(&from);
