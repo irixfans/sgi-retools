@@ -340,7 +340,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         pointers: false,
         recorded: Some(r.clone()),
     });
-    let (mut compared, mut replayed, mut faults, mut endless, mut quiet) = (0, 0, 0, 0, 0);
+    let (mut compared, mut replayed, mut faults, mut endless, mut quiet, mut overran) = (0, 0, 0, 0, 0, 0);
     let mut partial = false;
     // a second round, for a routine every ordinary case faulted in
     for case in real.chain((0..2 * cases).map(|n| case(&unit, image.abi, n, n >= cases))) {
@@ -364,6 +364,14 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
             }
             // on other memory a spin or a long loop may end, so neither rules out the second round
             *if a.stuck || budget > INSTRUCTIONS { &mut quiet } else { &mut endless } += 1;
+            continue;
+        }
+        if a.end == End::Overran {
+            let b = run_rewrite(&translated, &case, &unit)?;
+            if let Some(cause) = prefix_difference(&a, &b) {
+                return Ok(Verdict::Differs(cause.into(), detail(&a, &b, cause)));
+            }
+            overran += 1;
             continue;
         }
         if !matches!(a.end, End::Returned(..)) {
@@ -391,6 +399,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
     Ok(match compared {
         0 if endless + quiet > 0 => Verdict::PassPrefix,
         0 if partial => Verdict::Unchecked("only an unfinished recorded call could be compared".into()),
+        0 if overran > 0 => Verdict::Unchecked("the original overruns its frame on the inputs tried".into()),
         0 if faults >= cases => Verdict::Unchecked("the original faults on every input".into()),
         0 => Verdict::Unchecked("the original never returns within the instruction limit".into()),
         _ if replayed > 0 => Verdict::PassRecorded,
@@ -736,6 +745,23 @@ mod tests {
         let unit = |one: u32| format!("extern \"C\" {{ fn helper(a0: *mut u32) -> *mut u32; }}\n#[no_mangle]\npub unsafe extern \"C\" fn caller(p: *mut u32) -> u32 {{ if p.is_null() {{ return 0; }} let n = {one} + caller(helper(p)); n + caller(helper(p)) }}\n");
         assert_eq!(verdict_of(None, &code, &[], &unit(1), "tree", &Extra::default()), Verdict::Pass);
         assert!(matches!(verdict_of(None, &code, &[], &unit(2), "tree-wrong", &Extra::default()), Verdict::Differs(..)));
+    }
+
+    /// Hands out the first `helper(buffer)` bytes of an 8-byte buffer, the last thing in the frame.
+    const HANDS_OUT: [u32; 21] = [
+        0x27bd_ffe0, 0xafbf_0010, 0xafb0_0014, 0xafb1_0008, 0xafa4_0020, 0x0c40_0400, 0x27a4_0018, 0x1840_0007, 0x27b0_0018, 0x0202_8821,
+        0x9204_0000, 0x0c40_0400, 0x2610_0001, 0x1611_fffc, 0, 0x8fbf_0010, 0x8fb0_0014, 0x8fb1_0008, 0x0000_1025, 0x03e0_0008, 0x27bd_0020,
+    ];
+
+    #[test]
+    fn a_made_up_length_that_leaves_the_frame_ends_the_comparison_there() {
+        let unit = |byte: &str| format!("extern \"C\" {{ fn helper(a0: *mut u8) -> i32; }}\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) -> i32 {{ let mut b = [0u8; 8]; let b = core::hint::black_box(&mut b).as_mut_ptr(); let n = helper(b); let mut i = 0; while i < n {{ helper({byte} as usize as *mut u8); i += 1; }} 0 }}\n");
+        let checked = |byte: &str, tag| verdict_of(None, &HANDS_OUT, &[], &unit(byte), tag, &Extra::default());
+        assert_eq!(checked("core::ptr::read_volatile(b.offset(i as isize))", "overrun"), Verdict::Pass);
+        // the last byte that is the buffer's
+        assert!(matches!(checked("(core::ptr::read_volatile(b.offset(i as isize)) ^ (i == 7) as u8)", "overrun-wrong"), Verdict::Differs(c, _) if c == "calls"));
+        // stopping where the buffer ends is not what the original does with a length of 8
+        assert!(matches!(checked("{ if i == 7 { return 0; } core::ptr::read_volatile(b.offset(i as isize)) }", "overrun-short"), Verdict::Differs(..)));
     }
 
     #[test]

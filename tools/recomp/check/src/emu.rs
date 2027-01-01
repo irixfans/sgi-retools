@@ -161,6 +161,8 @@ pub enum End {
     Returned(u64, u64),
     Limit,
     Fault(String),
+    /// A loop over the frame ran off its top into the caller's, whose layout a rewrite need not share.
+    Overran,
 }
 
 #[derive(Debug, PartialEq)]
@@ -300,6 +302,11 @@ struct State {
     uncached: Option<(u64, usize)>,
     /// Where a run near its limit was and what its registers held, if it has stored nothing since.
     spin: Option<(u64, [u64; 32])>,
+    /// The instruction, stack pointer and address of the load or store about to run, unless it names a fixed slot.
+    moving: Option<(u64, u64, u64)>,
+    /// The last stack address each of those used.
+    walks: HashMap<(u64, u64), u64>,
+    overran: bool,
 }
 
 fn map(uc: &mut Unicorn<()>, state: &mut State, address: u64) -> bool {
@@ -533,6 +540,16 @@ fn uncached_load(uc: &Unicorn<()>, pc: u64, little: bool, loaded: &[Range<u64>])
     ram.then_some((address, size))
 }
 
+/// Where the load or store at `pc` goes, with the stack pointer, when its base is another register.
+fn moving_access(uc: &Unicorn<()>, pc: u64, little: bool) -> Option<(u64, u64, u64)> {
+    let mut bytes = [0; 4];
+    uc.mem_read(physical(pc), &mut bytes).ok()?;
+    let w = order(little, bytes);
+    let register = |n: u32| uc.reg_read(GPR[(n & 31) as usize]).unwrap_or(0);
+    let access = w >> 26 >= 32 && !matches!(w >> 26, 47 | 51) && w >> 21 & 31 != 29;
+    access.then(|| (pc, register(29), register(w >> 21).wrapping_add(w as i16 as u64)))
+}
+
 /// What the instruction at `pc` does to the processor, which leaves no other trace.
 fn privileged(uc: &mut Unicorn<()>, pc: u64, fp_moves: bool, little: bool) -> Option<(u32, u64)> {
     let mut bytes = [0; 4];
@@ -689,7 +706,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | if side.little.is_some() { Mode::LITTLE_ENDIAN } else { Mode::BIG_ENDIAN }).map_err(e)?;
     uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
     let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), stuck: false, device: Vec::new(), uncached: BTreeSet::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new(), before: BTreeMap::new() };
-    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, pointers: case.pointers, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new(), uncached: None, spin: None }));
+    let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, pointers: case.pointers, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new(), uncached: None, spin: None, moving: None, walks: HashMap::new(), overran: false }));
     let mut loaded = Vec::new();
     {
         let mut s = state.borrow_mut();
@@ -762,6 +779,8 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let s = state.clone();
     uc.add_mem_hook(HookType::MEM_INVALID, 1, 0, move |uc, _, address, _, _| map(uc, &mut s.borrow_mut(), address)).map_err(e)?;
 
+    // a real call's lengths are what they are
+    let bounded = side.indirect.is_some() && case.recorded.is_none();
     let s = state.clone();
     let abi = side.abi;
     uc.add_mem_hook(HookType::MEM_READ | HookType::MEM_WRITE, 1, 0, move |uc, kind, address, size, written| {
@@ -771,6 +790,10 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             s.spin = None;
         }
         let phys = physical(address);
+        if let Some((pc, sp, at)) = s.moving.take().filter(|m| physical(m.2) == phys && STACK.contains(&phys)) {
+            let top = extend(STACK_TOP);
+            s.overran |= s.walks.insert((pc, sp), at).is_some_and(|last| last < top && (top..last + 64).contains(&at));
+        }
         if !write && s.uncached == Some((phys, size)) {
             s.uncached = None;
             s.trace.uncached.insert((phys, size));
@@ -842,10 +865,11 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     uc.add_code_hook(1, 0, move |uc, pc, _| {
         let mut s = s.borrow_mut();
         s.steps += 1;
-        if s.steps > limit {
+        if s.steps > limit || s.overran {
             let _ = uc.emu_stop();
             return;
         }
+        s.moving = if bounded { moving_access(uc, pc, s.little) } else { None };
         if s.steps + SPIN > limit && !s.trace.stuck && s.trace.events() == 0 && s.spin.is_none_or(|(at, _)| at == pc) {
             let now = (pc, GPR.map(|r| uc.reg_read(r).unwrap_or(0)));
             s.trace.stuck = s.spin.replace(now) == Some(now);
@@ -982,6 +1006,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let run = uc.emu_start(side.entry, extend(STOP), 0, 0);
     let end = match (run, uc.reg_read(R::PC).map_err(e)?) {
         (Ok(()), pc) if pc == extend(STOP) => End::Returned(uc.reg_read(R::V0).map_err(e)?, uc.reg_read(R::V1).map_err(e)?),
+        (Ok(()), _) if state.borrow().overran => End::Overran,
         (Ok(()), _) => End::Limit,
         (Err(x), pc) => End::Fault(format!("{x:?} at {pc:#x}")),
     };
@@ -1058,10 +1083,11 @@ impl Trace {
 /// Events the slower side must match when neither returns, where the other got further.
 const PREFIX: usize = 32;
 
-/// For two runs cut off at the instruction limit: whether what both got to do differs.
+/// For two runs cut off, at the instruction limit or where the original overran its frame: whether what both got to do differs.
 pub fn prefix_difference(original: &Trace, rewrite: &Trace) -> Option<&'static str> {
     // the faster side may reach a fault the other was cut off before, so only an early one counts
-    let needed = if matches!(rewrite.end, End::Fault(_)) { usize::MAX } else { PREFIX };
+    // and before it overran its frame the original did nothing a rewrite may leave out
+    let needed = if matches!(rewrite.end, End::Fault(_)) || original.end == End::Overran { usize::MAX } else { PREFIX };
     fn apart<T: PartialEq>(a: &[T], b: &[T], needed: usize) -> bool {
         let n = a.len().min(b.len());
         a[..n] != b[..n] || b.len() < a.len().min(needed)
