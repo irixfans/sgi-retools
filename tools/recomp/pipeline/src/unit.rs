@@ -878,6 +878,44 @@ pub fn widen(mut routines: Vec<(&str, &mut Vec<Global>)>) {
     }
 }
 
+/// The arguments of the call whose bracket opens at `open`.
+fn argument_count(c: &str, open: usize) -> usize {
+    let inside = &c[open + 1..];
+    let (mut depth, mut count, mut quote, mut escaped) = (0, 1, None, false);
+    for (at, ch) in inside.char_indices() {
+        match (quote, ch) {
+            _ if escaped => escaped = false,
+            (Some(_), '\\') => escaped = true,
+            (Some(q), _) => quote = Some(q).filter(|q| *q != ch),
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '(') => depth += 1,
+            (None, ')') if depth == 0 => return if inside[..at].trim().is_empty() { 0 } else { count },
+            (None, ')') => depth -= 1,
+            (None, ',') if depth == 0 => count += 1,
+            _ => {}
+        }
+    }
+    0
+}
+
+/// A call resolved through a table passes what the table's other routines take. A routine that declares fewer
+/// arguments ignores the rest, but C refuses the call unless it goes through a pointer.
+fn surplus_arguments(c: &str, own: &str, signatures: &BTreeMap<&str, &str>) -> String {
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let mut out = c.to_owned();
+    for name in identifiers(c).into_iter().filter(|name| *name != own) {
+        let Some(signature) = signatures.get(name).filter(|s| !s.contains("...") && !s.ends_with("()")) else { continue };
+        let Some(open) = signature.find('(') else { continue };
+        let declared = if signature.ends_with("(void)") { 0 } else { argument_count(signature, open) };
+        for (at, _) in out.clone().rmatch_indices(&format!("{name}(")) {
+            if !out[..at].ends_with(word) && argument_count(&out, at + name.len()) > declared {
+                out.replace_range(at..at + name.len(), &format!("(*(code *){name})"));
+            }
+        }
+    }
+    out
+}
+
 /// What one unit may refer to.
 pub struct Context<'a> {
     /// Every exported function's name and C signature.
@@ -902,7 +940,7 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
         identifiers(&c).into_iter().find(|id| made_up(id).is_some_and(|(at, _)| at == address)).map(str::to_owned)
     });
     let data: Vec<String> = data.into_iter().chain(untyped).collect();
-    let c = &called_data(&c, &data.iter().map(String::as_str).collect());
+    let c = &surplus_arguments(&called_data(&c, &data.iter().map(String::as_str).collect()), name, ctx.signatures);
     let used = identifiers(c);
     let mut out = String::from(PRELUDE);
     if let Some(types) = ctx.types {
@@ -1183,6 +1221,14 @@ mod tests {
         let access = Access { address: "0x81000000".into(), size: 4, ty: Some("code *".into()), signed: false };
         let unit = build(&ctx, "me", "void me(void) { (*_DAT_81000000)(); }", &[], &[access]);
         assert!(unit.contains("#define _DAT_81000000 (*(__typeof__(code *) *)0x81000000U)"));
+    }
+
+    #[test]
+    fn a_call_with_more_arguments_than_the_routine_declares_goes_through_a_pointer() {
+        let signatures = BTreeMap::from([("h", "long h(void)"), ("g", "void g(int a,char *b)"), ("p", "int p(char *a,...)")]);
+        let c = "x = h(a,g(1,f(2,3)),\")\"); g(1,2,3); p(1,2,3); h(); ah(1);";
+        let want = "x = (*(code *)h)(a,g(1,f(2,3)),\")\"); (*(code *)g)(1,2,3); p(1,2,3); h(); ah(1);";
+        assert_eq!(surplus_arguments(c, "me", &signatures), want);
     }
 
     #[test]
