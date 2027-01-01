@@ -98,7 +98,7 @@ lines = ['#[link_section = ".text.fn_{offset:05x}"]', '#[export_name = "rb_fn_{o
   keeps its width and its place. On a 32-bit image rustc splits a 64-bit one in two, so with `[access64]` it
   calls the runtime instead; neither function swaps bytes.
 - In a routine listed in `[unaligned]`, an access of a listed width that would be `read_volatile` or `write_volatile` goes
-  through a packed struct, which rustc compiles to the unaligned instructions. `sgi-recomp translate` writes the table to
+  through a packed struct where its address is misaligned, which rustc compiles to the unaligned instructions. `sgi-recomp translate` writes the table to
   `symbols.toml`.
 - `*p = *p & mask | value`, where the mask is all ones shifted by whole bytes, is how Ghidra shows an `swl`, `swr`, `sdl` or `sdr`
   on its own. It becomes byte stores of the bytes outside the mask.

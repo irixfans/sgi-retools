@@ -163,7 +163,7 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
     }
     file.items[at] = Item::Fn(function);
     if packed {
-        file.items.insert(at, volatile::unaligned_type());
+        file.items.splice(at..at, volatile::unaligned_type());
     }
     if let Some(frame) = frame {
         file.items.insert(at, frame);

@@ -446,9 +446,10 @@ fn a_routine_with_unaligned_instructions_takes_unaligned_pointers() {
     let text = |at| rewrite(&unit, &rules, at).unwrap().text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" .", ".");
     let t = text(0x8100_0000);
     has(&t, "#[repr(C, packed)]");
-    has(&t, "read_volatile(p.cast::<Unaligned<u64>>()).0");
-    has(&t, "write_volatile( p.offset(1 as isize).cast::<Unaligned<u64>>(),");
-    has(&t, "write_volatile( __at.cast::<Unaligned<u64>>(), Unaligned(");
+    has(&t, "Unaligned::write(p.offset(1 as isize), Unaligned::read(p));");
+    has(&t, "Unaligned::write(__at, Unaligned::read(__at) | __value)");
+    // the original's aligned accesses in the same routine keep being one access each
+    has(&t, "if at.is_aligned() { ::core::ptr::read_volatile(at) }");
     // a width the routine has no unaligned instruction for stays as it was, as does another routine
     has(&t, "read_volatile(arg0 as *mut u32)");
     assert!(!text(0x8100_0100).contains("Unaligned"));
@@ -459,7 +460,7 @@ fn a_read_at_an_odd_offset_is_unaligned() {
     let body = "let mut x: u16 = *((a0 as i64 + 1) as *mut u16); x = *((a0 as i64 + 0x4d0) as *mut u16); return x as ::core::ffi::c_int;";
     let unit = format!("{HEAD}#[no_mangle]\npub unsafe extern \"C\" fn f(a0: ::core::ffi::c_int, a1: uint) -> ::core::ffi::c_int {{ {body} }}\n");
     let t = rewrite(&unit, &Rules::parse(RULES).unwrap(), 0x8100_0000).unwrap().text;
-    assert_eq!(t.matches("cast::<Unaligned<u16>>()").count(), 1, "{t}");
+    assert_eq!(t.matches("Unaligned::read(").count(), 1, "{t}");
 }
 
 #[test]

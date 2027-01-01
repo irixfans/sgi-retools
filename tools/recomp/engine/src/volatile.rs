@@ -65,13 +65,28 @@ fn partial_store<'a>(place: &Expr, value: &'a Expr) -> Option<(&'a Expr, &'a Exp
     kept(&or.left).map(|mask| (mask, &*or.right)).or_else(|| kept(&or.right).map(|mask| (mask, &*or.left)))
 }
 
-/// rustc loads and stores a packed value with the unaligned instructions.
-pub fn unaligned_type() -> syn::Item {
-    parse_quote! {
-        #[repr(C, packed)]
-        #[derive(Clone, Copy)]
-        struct Unaligned<T>(T);
-    }
+/// rustc loads and stores a packed value with the unaligned instructions. Ghidra shows those and the aligned ones
+/// alike, but only they work on a misaligned address, so the address decides.
+pub fn unaligned_type() -> [syn::Item; 2] {
+    [
+        parse_quote! {
+            #[repr(C, packed)]
+            #[derive(Clone, Copy)]
+            struct Unaligned<T>(T);
+        },
+        parse_quote! {
+            impl<T: Copy> Unaligned<T> {
+                #[inline(always)]
+                unsafe fn read(at: *const T) -> T {
+                    if at.is_aligned() { ::core::ptr::read_volatile(at) } else { ::core::ptr::read_volatile(at.cast::<Self>()).0 }
+                }
+                #[inline(always)]
+                unsafe fn write(at: *mut T, value: T) {
+                    if at.is_aligned() { ::core::ptr::write_volatile(at, value) } else { ::core::ptr::write_volatile(at.cast::<Self>(), Self(value)) }
+                }
+            }
+        },
+    ]
 }
 
 /// The runtime's calls for one access, and the type of the value there.
@@ -208,43 +223,38 @@ impl Volatile<'_> {
         }
     }
 
-    /// The type at `pointer`, when the routine may access it misaligned.
-    fn misaligned(&self, pointer: &Expr) -> Option<syn::Type> {
-        let Some(Ty::Ptr(to)) = self.env.type_of(pointer) else { return None };
+    /// May the routine access this pointer misaligned?
+    fn misaligned(&self, pointer: &Expr) -> bool {
+        let Some(Ty::Ptr(to)) = self.env.type_of(pointer) else { return false };
         let bits = match *to {
             Ty::Int { bits, .. } => bits,
             Ty::Ptr(_) => self.env.pointer_bits,
-            _ => return None,
+            _ => return false,
         };
-        let wanted = self.unaligned.contains(&bits) || bits >= 16 && added(pointer).is_some_and(|n| n % (bits / 8) != 0);
-        wanted.then(|| syn::parse_str(&to.spell()).expect("a type c2rust wrote"))
+        self.unaligned.contains(&bits) || bits >= 16 && added(pointer).is_some_and(|n| n % (bits / 8) != 0)
     }
 
-    fn plain_load(&mut self, from: &Expr, misaligned: Option<&syn::Type>) -> Expr {
-        let Some(ty) = misaligned else { return parse_quote!(::core::ptr::read_volatile(#from)) };
-        self.packed = true;
-        let from = atom(from);
-        parse_quote!(::core::ptr::read_volatile(#from.cast::<Unaligned<#ty>>()).0)
+    fn plain_load(&mut self, from: &Expr, misaligned: bool) -> Expr {
+        self.packed |= misaligned;
+        if misaligned { parse_quote!(Unaligned::read(#from)) } else { parse_quote!(::core::ptr::read_volatile(#from)) }
     }
 
-    fn plain_store(&mut self, to: &Expr, value: &Expr, misaligned: Option<&syn::Type>) -> Expr {
-        let Some(ty) = misaligned else { return parse_quote!(::core::ptr::write_volatile(#to, #value)) };
-        self.packed = true;
-        let to = atom(to);
-        parse_quote!(::core::ptr::write_volatile(#to.cast::<Unaligned<#ty>>(), Unaligned(#value)))
+    fn plain_store(&mut self, to: &Expr, value: &Expr, misaligned: bool) -> Expr {
+        self.packed |= misaligned;
+        if misaligned { parse_quote!(Unaligned::write(#to, #value)) } else { parse_quote!(::core::ptr::write_volatile(#to, #value)) }
     }
 
     fn load(&mut self, from: &Expr) -> Expr {
         match self.via(from) {
             Some(via) => self.read(&via, from),
-            None => self.plain_load(from, self.misaligned(from).as_ref()),
+            None => self.plain_load(from, self.misaligned(from)),
         }
     }
 
     fn store(&mut self, to: &Expr, value: &Expr) -> Expr {
         match self.via(to) {
             Some(via) => self.write(&via, to, value),
-            None => self.plain_store(to, value, self.misaligned(to).as_ref()),
+            None => self.plain_store(to, value, self.misaligned(to)),
         }
     }
 
@@ -361,9 +371,9 @@ impl VisitMut for Volatile<'_> {
                         self.write(&via, &held, &parse_quote!(#read #op #value))
                     }
                     None => {
-                        let (held, ty): (Expr, _) = (parse_quote!(__at), self.misaligned(&at));
-                        let read = self.plain_load(&held, ty.as_ref());
-                        self.plain_store(&held, &parse_quote!(#read #op __value), ty.as_ref())
+                        let (held, misaligned): (Expr, _) = (parse_quote!(__at), self.misaligned(&at));
+                        let read = self.plain_load(&held, misaligned);
+                        self.plain_store(&held, &parse_quote!(#read #op __value), misaligned)
                     }
                 };
                 *e = parse_quote!({
@@ -390,12 +400,12 @@ impl VisitMut for Volatile<'_> {
             }
             // c2rust's own volatile accesses split the same way
             Expr::Call(c) if is_call(c, "read_volatile") && c.args.len() == 1
-                && (self.via(&c.args[0]).is_some() || self.misaligned(&c.args[0]).is_some()) => {
+                && (self.via(&c.args[0]).is_some() || self.misaligned(&c.args[0])) => {
                 self.visit_expr_mut(&mut c.args[0]);
                 *e = self.load(&raw(&c.args[0]));
             }
             Expr::Call(c) if is_call(c, "write_volatile") && c.args.len() == 2
-                && (self.via(&c.args[0]).is_some() || self.misaligned(&c.args[0]).is_some()) => {
+                && (self.via(&c.args[0]).is_some() || self.misaligned(&c.args[0])) => {
                 c.args.iter_mut().for_each(|a| self.visit_expr_mut(a));
                 *e = self.store(&raw(&c.args[0]), &c.args[1]);
             }
