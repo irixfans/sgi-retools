@@ -664,10 +664,15 @@ fn whole_registers(c: &str) -> String {
 }
 
 /// Ghidra writes one `tlbr` as the four registers it loads. Keep the instruction; the registers are read where used.
-fn whole_tlb_reads(c: &str) -> String {
+fn tlb_operations(c: &str) -> String {
     let mut out = String::with_capacity(c.len());
     for line in c.split_inclusive('\n') {
         let text = line.trim();
+        if let Some(entry_hi) = text.strip_prefix("Index = TLB_probe_for_matching_entry(").and_then(|args| args.strip_suffix(");")) {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            out.push_str(&format!("{indent}setCopReg(0,EntryHi,{entry_hi});\n{indent}TLB_probe_for_matching_entry(0);\n"));
+            continue;
+        }
         let read = ["entryHi", "entryLo0", "entryLo1", "entryPageMask"].iter().find_map(|register| {
             let (to, index) = text.split_once(&format!("TLB_read_indexed_{register}("))?;
             let target = to.trim_end().strip_suffix('=').map_or("", str::trim);
@@ -1172,7 +1177,7 @@ pub struct Context<'a> {
 
 /// The translation unit for the routine `name` whose Ghidra C is `c`.
 pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &[Access]) -> String {
-    let mut c = array_words(&whole_arrays(&whole_tlb_reads(&whole_registers(&respell(c, globals)))), globals);
+    let mut c = array_words(&whole_arrays(&tlb_operations(&whole_registers(&respell(c, globals)))), globals);
     c = aliased_cases(&one_frame(&byte_pointers(&discard_unused_unique(&c))));
     let code_pointer = |g: &&Global| {
         let ty = c_type(&g.ty, g.size);
@@ -1836,7 +1841,14 @@ mod tests {
     #[test]
     fn a_tlb_read_is_one_instruction() {
         let c = "  EntryHi = TLB_read_indexed_entryHi(Index);\n  TLB_read_indexed_entryHi(Index);\n  EntryLo0 = TLB_read_indexed_entryLo0(Index);\n  PageMask = TLB_read_indexed_entryPageMask(Index);\n  x = TLB_read_indexed_entryLo1(Index);\n";
-        assert_eq!(whole_tlb_reads(c), "  TLB_read_indexed_entry(Index);\n  TLB_read_indexed_entry(Index);\n  x = TLB_read_indexed_entryLo1(Index);\n");
+        assert_eq!(tlb_operations(c), "  TLB_read_indexed_entry(Index);\n  TLB_read_indexed_entry(Index);\n  x = TLB_read_indexed_entryLo1(Index);\n");
+    }
+
+    #[test]
+    fn a_tlb_probe_reads_entry_hi_and_writes_index_in_hardware() {
+        let c = "  Index = TLB_probe_for_matching_entry(a0 & mask | (long)a1);\n  return Index._4_4_;\n";
+        let expected = "  setCopReg(0,EntryHi,a0 & mask | (long)a1);\n  TLB_probe_for_matching_entry(0);\n  return Index._4_4_;\n";
+        assert_eq!(tlb_operations(c), expected);
     }
 
     #[test]
