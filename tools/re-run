@@ -196,6 +196,12 @@ if ! $engine image exists "$tag" >/dev/null 2>&1; then
             case $old in *[!0-9a-f]*|"") continue ;; esac
             [ ${#old} -eq 12 ] && [ "$name:$old" != "$tag" ] || continue
             if [ "$keep" -gt 0 ]; then keep=$((keep - 1)); continue; fi
+            # A killed job can take a container's monitor with it: --rm never runs and the container stays "Up".
+            for id in $($engine ps -a -q --filter "ancestor=$name:$old" 2>/dev/null); do
+                pid=$($engine inspect --format '{{.State.ConmonPid}}' "$id" 2>/dev/null) || continue
+                case $pid in *[!0-9]*|""|0) continue ;; esac
+                [ ! -d /proc/self ] || [ -d "/proc/$pid" ] || $engine rm -f "$id" >/dev/null 2>&1 || true
+            done
             if [ -n "$($engine ps -a -q --filter "ancestor=$name:$old" 2>/dev/null)" ]; then
                 printf 're-run: keeping %s:%s, a container uses it\n' "$name" "$old" >&2
             elif ! $engine rmi "$name:$old" >/dev/null 2>&1; then
