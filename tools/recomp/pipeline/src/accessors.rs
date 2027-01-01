@@ -81,6 +81,9 @@ fn translate(words: &[u32]) -> Option<(usize, bool, Vec<String>)> {
 
 /// The C prototype the instructions support, so callers and the routine agree on what is passed.
 pub fn prototype(words: &[u32], name: &str) -> Option<String> {
+    if clear_fprs(words).is_some() {
+        return Some(format!("void {name}(void)"));
+    }
     // only the 64-bit FP accessors lack prototypes of their own
     words.iter().take_while(|&&w| w != 0x03e0_0008).any(|w| w >> 26 == 17).then_some(())?;
     let (params, returns, _) = translate(words)?;
@@ -353,6 +356,23 @@ fn enter_fp_snapshot(words: &[u32], target: &str) -> Option<(Vec<String>, bool)>
     Some((body, false))
 }
 
+fn clear_fprs(words: &[u32]) -> Option<(Vec<String>, bool)> {
+    let [save, moves @ .., jump, 0] = words else { return None };
+    let through = save >> 11 & 31;
+    if save & 0xffff_07ff != 0x03e0_0025 || !(16..=23).contains(&through) || *jump != (through << 21 | 8) || moves.is_empty() {
+        return None;
+    }
+    let mut body = vec![format!("or ${through},$31,$0")];
+    for &word in moves {
+        if word & 0xffff_07ff != 0x44a0_0000 {
+            return None;
+        }
+        body.push(format!("dmtc1 $0,$f{}", word >> 11 & 31));
+    }
+    body.extend([format!("jr ${through}"), "nop".to_owned()]);
+    Some((body, false))
+}
+
 fn keep_sync_restore(unit: &str, register: u32) -> Option<String> {
     let (_, signature) = unit.split_once("pub unsafe extern \"C\" fn ")?;
     let (_, formals) = signature.split_once('(')?;
@@ -382,7 +402,7 @@ pub fn write_context_accessors(image: &Image, routines: &[Routine], raw: &Path, 
         };
         let body = frame_stores(words).or_else(|| read_entry_register(words)).or_else(|| update_entry_result(words))
             .or_else(|| tlb_sequence(words)).or_else(|| frame_restore(words))
-            .or_else(|| save_incoming_gprs_to_fprs(words)).or_else(snapshot);
+            .or_else(|| save_incoming_gprs_to_fprs(words)).or_else(snapshot).or_else(|| clear_fprs(words));
         let restore = restore_after_sync(words);
         if body.is_none() && restore.is_none() { continue; }
         let file = format!("r_{address:x}.rs");
@@ -410,6 +430,16 @@ pub fn write_context_accessors(image: &Image, routines: &[Routine], raw: &Path, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_fpr_clear_through_a_saved_return_has_no_c_result() {
+        let words = [0x03e0_8025, 0x44a0_0000, 0x44a0_0800, 0x0200_0008, 0];
+        assert_eq!(prototype(&words, "clear").as_deref(), Some("void clear(void)"));
+        let (body, result) = clear_fprs(&words).unwrap();
+        assert_eq!(body, ["or $16,$31,$0", "dmtc1 $0,$f0", "dmtc1 $0,$f1", "jr $16", "nop"]);
+        assert!(!result);
+        assert!(clear_fprs(&[0x03e0_8025, 0x44a0_0000, 0x0220_0008, 0]).is_none());
+    }
 
     #[test]
     fn fp_snapshot_keeps_registers_outside_the_c_abi() {
