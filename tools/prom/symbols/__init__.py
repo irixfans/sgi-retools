@@ -193,7 +193,7 @@ def _dispatches(words, s, e):
 
 
 def jumped(img, funcs):
-    """Byte offsets where a j from one routine lands inside another: a shared tail that needs an entry of its own."""
+    """Byte offsets where a j or b from one routine lands inside another: a shared tail that needs an entry of its own."""
     words, out = img.words, set()
     spans = sorted((f.start, f.start + f.size) for f in funcs)
     starts = [s for s, _ in spans]
@@ -201,6 +201,8 @@ def jumped(img, funcs):
     for s, e in spans:
         for i in range(s // 4, e // 4) if s in code else ():
             to = img.offset28((words[i] & 0x3ffffff) << 2, 4 * i) if words[i] >> 26 == 2 else None
+            if words[i] >> 16 == 0x1000:         # b
+                to = 4 * (i + 1 + _simm(words[i]))
             if to is None or to % 4 or s <= to < e or not to or _transfers(words[to // 4 - 1]):
                 continue
             k = bisect(starts, to) - 1

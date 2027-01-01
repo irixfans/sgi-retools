@@ -83,6 +83,12 @@ class Vectors(unittest.TestCase):
         got = {f.start: (f.size, f.tail) for f in split_at(img, funcs, jumped(img, funcs), tail=True)}
         self.assertEqual((got[at['other']], got[at['body']]), ((4, False), (12, True)))
 
+    def test_a_branch_into_the_middle_of_another_routine_marks_a_shared_tail(self):
+        items = [('label', 'main'), JR_RA, NOP, ('label', 'other'), addiu(T0, 0, 1), ('label', 'body'), addiu(T0, T0, 1), JR_RA, NOP,
+                 ('label', 'stub'), ('b', 'body'), NOP, *[NOP] * 4]
+        img, spans, at = unit(items, ('main', 'other', 'stub'))
+        self.assertEqual(jumped(img, binary.analyse(img, [s for s, _ in spans])), {at['body']})
+
     def test_a_shared_tail_a_vector_slot_targets_is_a_routine(self):
         items = [('j', 'reset'), NOP, *[('j', 'body'), NOP] * (SLOTS - 1), 0x61626364, 0x65666768, *[NOP] * 6, ('label', 'reset'), *push(), ('jal', 'other'), NOP,
                  ('jal', 'stub'), NOP, *pop(), ('label', 'other'), addiu(T0, 0, 1), ('label', 'body'), addiu(T0, T0, 1), JR_RA, NOP,
