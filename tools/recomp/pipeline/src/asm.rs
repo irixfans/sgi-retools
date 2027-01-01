@@ -155,6 +155,78 @@ pub fn indirect_arguments(code: &[u32], base: u64, params: u32, argument_registe
     found.into_iter().map(|(at, mask)| (at, 32 - mask.leading_zeros())).collect()
 }
 
+/// The general registers an integer instruction reads, as a mask by register number.
+fn read(w: u32) -> u32 {
+    let (op, rs, rt) = fields(w);
+    let funct = w & 63;
+    let registers: &[u32] = match op {
+        0 => match funct {
+            0 | 2 | 3 | 56 | 58 | 59 | 60 | 62 | 63 => &[rt],
+            8 | 9 | 17 | 19 => &[rs],
+            12 | 13 | 15 | 16 | 18 => &[],
+            _ => &[rs, rt],
+        },
+        1 | 6 | 7 | 22 | 23 | 8..=14 | 24 | 25 | 32 | 33 | 35..=37 | 39 | 47 | 48..=55 | 57 | 61 => &[rs],
+        4 | 5 | 20 | 21 | 26 | 27 | 34 | 38 | 40..=46 | 56 | 60 | 63 => &[rs, rt],
+        16 if rs == 4 || rs == 5 => &[rt],
+        17 if matches!(rs, 4 | 5 | 6) => &[rt],
+        _ => &[],
+    };
+    registers.iter().fold(0, |mask, &r| mask | 1 << r)
+}
+
+/// How many argument registers a routine takes as they came: the highest it reads, or a callee takes (`needs` of
+/// its address), that some path from the entry reaches without setting it or calling anything first.
+pub fn passed_on(code: &[u32], base: u64, needs: impl Fn(u64) -> u32, argument_registers: u32) -> u32 {
+    let bit = |i: usize| {
+        let register = code.get(i).copied().and_then(written).and_then(|r| r.checked_sub(4)).filter(|&n| n < argument_registers);
+        register.map_or(0u32, |n| 1 << n)
+    };
+    let inside = |at: u64| at.checked_sub(base).map(|o| o as usize / 4).filter(|&i| i < code.len());
+    let mut given: Vec<Option<u32>> = vec![None; code.len()];
+    let mut taken = 0u32;
+    let mut work = vec![(0usize, 0u32)];
+    while let Some((i, mask)) = work.pop() {
+        let Some(&w) = code.get(i) else { continue };
+        // fewer registers set is the stronger claim, so a path in keeps only what every path so far set
+        let joined = given[i].map_or(mask, |g| g & mask);
+        if given[i] == Some(joined) {
+            continue;
+        }
+        given[i] = Some(joined);
+        let (op, rs, rt) = fields(w);
+        let through_delay = joined | bit(i + 1);
+        let pc = base + 4 * i as u64;
+        let arguments = |w: u32| (read(w) >> 4) & ((1u64 << argument_registers) - 1) as u32;
+        // a transfer's delay slot runs before it lands
+        let transfer = matches!(op, 1..=7 | 20..=23) || (op == 0 && matches!(w & 63, 8 | 9)) || (op == 17 && rs == 8);
+        let unset = (arguments(w) & !joined) | if transfer { arguments(code.get(i + 1).copied().unwrap_or(0)) & !joined } else { 0 };
+        taken = taken.max(32 - unset.leading_zeros());
+        let mut call = |target: u64| {
+            let want = needs(target).min(argument_registers);
+            let missing = ((1u64 << want) - 1) as u32 & !through_delay;
+            taken = taken.max(32 - missing.leading_zeros());
+        };
+        match (op, w & 63) {
+            (3, _) => call(jump_target(w, pc)),
+            (2, _) => match inside(jump_target(w, pc)) {
+                Some(at) => work.push((at, through_delay)),
+                None => call(jump_target(w, pc)),
+            },
+            (0, 8 | 9) => {}
+            (1, _) if matches!(rt, 16 | 17) => {}
+            (1 | 4..=7 | 20..=23, _) | (17, _) if op != 17 || rs == 8 => {
+                work.extend(inside(pc.wrapping_add_signed(4 + signed(w) * 4)).map(|at| (at, through_delay)));
+                if !(op == 4 && rs == 0 && rt == 0) {
+                    work.push((i + 2, through_delay));
+                }
+            }
+            _ => work.push((i + 1, joined | bit(i))),
+        }
+    }
+    taken
+}
+
 /// objdump's text for each instruction address: mnemonic and operands.
 pub type Listing = HashMap<u64, (String, String)>;
 
@@ -569,6 +641,35 @@ mod tests {
         let words: [u32; 4] = [0x0c00_0400, 0, 0x1440_0003, 0xafa3_0044];
         let image = Image { spans: vec![(0, words.iter().flat_map(|w| w.to_be_bytes()).collect())] };
         assert_eq!(pair_results(&image, &[(0, 16)]), BTreeSet::from([0x1000]));
+    }
+
+    #[test]
+    fn a_callee_takes_on_the_registers_no_path_sets_before_the_call() {
+        let needs = |target: u64| if target == 0x2000 { 4 } else { 1 };
+        // li a0,1; li a1,2; jal 0x2000; nop: a2 and a3 come from the routine's own caller
+        assert_eq!(passed_on(&[0x2404_0001, 0x2405_0002, 0x0c00_0800, 0], 0x1000, needs, 8), 4);
+        // beqz a0,+3; li a2,1 (delay slot); li a3,1; jal 0x2000; li a1,1: a path without a3 reaches the call
+        assert_eq!(passed_on(&[0x1080_0002, 0x2406_0001, 0x2407_0001, 0x0c00_0800, 0x2405_0001], 0x1000, needs, 8), 4);
+        // li a1..a3; j 0x2000 (a tail call); li a0,0: everything is set
+        let set = [0x2405_0001, 0x2406_0001, 0x2407_0001, 0x0800_0800, 0x2404_0000];
+        assert_eq!(passed_on(&set, 0x1000, needs, 8), 0);
+        // jal 0x3000; nop; jal 0x2000; nop: registers after a call are its leftovers, not the caller's
+        assert_eq!(passed_on(&[0x0c00_0c00, 0, 0x0c00_0800, 0], 0x1000, needs, 8), 1);
+    }
+
+    #[test]
+    fn a_register_read_before_anything_sets_it_is_taken_too() {
+        let needs = |_: u64| 0;
+        // addu v0,a0,a1; jr ra; nop
+        assert_eq!(passed_on(&[0x0085_1021, 0x03e0_0008, 0], 0x1000, needs, 8), 2);
+        // jr ra; move v0,a2: the delay slot reads it before the return
+        assert_eq!(passed_on(&[0x03e0_0008, 0x00c0_1025], 0x1000, needs, 8), 3);
+        // sd t0,0(sp): a store reads the register it stores
+        assert_eq!(passed_on(&[0xffa8_0000, 0x03e0_0008, 0], 0x1000, needs, 8), 5);
+        // jal 0x3000; nop; move v0,a3; jr ra; nop: after a call it is the callee's leftover
+        assert_eq!(passed_on(&[0x0c00_0c00, 0, 0x00e0_1025, 0x03e0_0008, 0], 0x1000, needs, 8), 0);
+        // li a1,1; move v0,a1: set first
+        assert_eq!(passed_on(&[0x2405_0001, 0x00a0_1025, 0x03e0_0008, 0], 0x1000, needs, 8), 0);
     }
 
     fn asm(at: u64, words: &[(u32, &str, &str)], data: &[(u64, &[u8])], n64: bool, gp: Option<u64>) -> String {

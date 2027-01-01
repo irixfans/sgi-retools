@@ -250,10 +250,26 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
             rules.extend(wide_results(&export, &pair_names).into_iter().map(|r| ["--return-type".into(), r]));
         }
         rules.retain(|r| applied.insert(r.clone()));
-        if rules.is_empty() {
+        let known: BTreeMap<u64, String> = spec["prototypes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| Some((parse_hex(p["address"].as_str()?).ok()?, p["prototype"].as_str()?.to_string())))
+            .collect();
+        let mut widened = passed_through(&export, &known, argument_registers as usize, image.abi == "n64", &code, &facts.routines);
+        widened.retain(|w| applied.insert([format!("{:#x}", w.0), w.1.clone()]));
+        if rules.is_empty() && widened.is_empty() {
             break (file, export);
         }
-        println!("decompiling again with {} corrected types", rules.len());
+        if let Some(prototypes) = spec["prototypes"].as_array_mut() {
+            for (address, prototype) in &widened {
+                let address = format!("{address:#x}");
+                prototypes.retain(|p| p["address"] != address.as_str());
+                prototypes.push(json!({"address": address, "prototype": prototype}));
+            }
+        }
+        std::fs::write(input.join("types.json"), spec.to_string())?;
+        println!("decompiling again with {} corrected types and {} routines given the registers they read", rules.len(), widened.len());
         args.extend(rules.into_iter().flatten());
     };
     let out = paths.work.join("ghidra");
@@ -301,6 +317,66 @@ fn call_arguments(code: &asm::Image, routines: &[Routine], argument_registers: u
                 out.push_str(&format!("{at:x}\t{count}\n"));
             }
         }
+    }
+    out
+}
+
+/// Prototypes widened to the argument registers a routine takes as they came, reading them or leaving them to a
+/// callee, which the original passes on and the rewrite would zero. Each is built on the `known` prototype at its
+/// address, else on Ghidra's.
+fn passed_through(
+    export: &Export,
+    known: &BTreeMap<u64, String>,
+    argument_registers: usize,
+    n64: bool,
+    code: &asm::Image,
+    routines: &[Routine],
+) -> Vec<(u64, String)> {
+    // (prototype, declared, whether it may grow) and the registers each takes, by address
+    let mut shown: BTreeMap<u64, (String, usize, bool)> = BTreeMap::new();
+    let mut taken: BTreeMap<u64, usize> = BTreeMap::new();
+    for f in &export.functions {
+        let (Some(c), Ok(address)) = (f.c.as_deref(), parse_hex(&f.address)) else { continue };
+        let Some(head) = header(c) else { continue };
+        let base = known.get(&address).cloned().unwrap_or(head);
+        let variadic = base.contains("...");
+        let declared = parameter_count(&base) as usize - usize::from(variadic);
+        // o32 gives a 64-bit parameter two registers, so a parameter's index is not its register's.
+        let grows = !variadic && (n64 || !base.to_lowercase().contains("longlong")) && base.contains('(');
+        taken.insert(address, declared);
+        shown.insert(address, (base, declared, grows));
+    }
+    // Ghidra also shows a register left over from a call as one passed in, so the binary decides.
+    loop {
+        let mut grew = false;
+        for r in routines {
+            if !shown.get(&r.address).is_some_and(|s| s.2) {
+                continue;
+            }
+            let words: Vec<u32> = (0..r.size / 4).map_while(|i| code.word(r.address + 4 * i)).collect();
+            let needs = |target: u64| taken.get(&target).map_or(0, |&n| n as u32);
+            let passed = asm::passed_on(&words, r.address, needs, argument_registers as u32) as usize;
+            if passed > taken[&r.address] {
+                taken.insert(r.address, passed);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let ty = if n64 { "long" } else { "int" };
+    let mut out = Vec::new();
+    for (address, (base, declared, _)) in shown {
+        let needed = taken[&address];
+        if needed <= declared {
+            continue;
+        }
+        let open = base.find('(').unwrap_or(base.len());
+        let mut params: Vec<String> =
+            if declared == 0 { Vec::new() } else { vec![base[open + 1..base.rfind(')').unwrap_or(base.len())].trim().to_string()] };
+        params.extend((declared..needed).map(|i| format!("{ty} a{i}")));
+        out.push((address, format!("{}({})", &base[..open], params.join(", "))));
     }
     out
 }
@@ -421,6 +497,50 @@ mod tests {
         ]}))
         .unwrap();
         assert_eq!(lost_results(&export), ["read"]);
+    }
+
+    fn image(at: u64, words: &[u32]) -> asm::Image {
+        asm::Image { spans: vec![(at, words.iter().flat_map(|w| w.to_be_bytes()).collect())] }
+    }
+
+    #[test]
+    fn argument_registers_a_routine_reads_become_parameters() {
+        let export: Export = serde_json::from_value(json!({"functions": [
+            {"address": "0x10", "c": "LONG load_abs(CHAR *a0,ULONG *a1)\n{\n}\n"},
+            {"address": "0x20", "c": "void show(void)\n{\n}\n"},
+            {"address": "0x30", "c": "void more(long a0,...)\n{\n}\n"},
+            {"address": "0x40", "c": "void take(long a0,long a1)\n{\n}\n"},
+        ]}))
+        .unwrap();
+        let known = BTreeMap::from([(0x10, "LONG load_abs(CHAR * a0, ULONG * a1)".to_string())]);
+        // each returns a register: jr ra; move v0,a3 | t0 | a1 | a1
+        let words = [0x03e0_0008, 0x00e0_1025, 0, 0, 0x03e0_0008, 0x0100_1025, 0, 0, 0x03e0_0008, 0x00a0_1025, 0, 0, 0x03e0_0008, 0x00a0_1025];
+        let code = image(0x10, &words);
+        let routines = [routine(0x10, "load_abs", None), routine(0x20, "show", None), routine(0x30, "more", None), Routine { size: 8, ..routine(0x40, "take", None) }];
+        assert_eq!(
+            passed_through(&export, &known, 8, true, &code, &routines),
+            [(0x10, "LONG load_abs(CHAR * a0, ULONG * a1, long a2, long a3)".to_string()),
+             (0x20, "void show(long a0, long a1, long a2, long a3, long a4)".to_string())]
+        );
+        // o32 passes four in registers, so t0 is no argument there.
+        assert_eq!(passed_through(&export, &known, 4, false, &code, &routines), [(0x10, "LONG load_abs(CHAR * a0, ULONG * a1, int a2, int a3)".to_string())]);
+    }
+
+    #[test]
+    fn a_caller_that_leaves_a_widened_callee_its_registers_takes_them_too() {
+        let export: Export = serde_json::from_value(json!({"functions": [
+            {"address": "0x10", "c": "long load_abs(long a0,long a1)\n{\n}\n"},
+            {"address": "0x20", "c": "void caller(long a0)\n{\n}\n"},
+        ]}))
+        .unwrap();
+        // load_abs: jr ra; move v0,a3. caller: li a1,0; jal 0x10; nop; jr ra; nop
+        let words = [0x03e0_0008, 0x00e0_1025, 0, 0, 0x2405_0000, 0x0c00_0004, 0, 0x03e0_0008, 0];
+        let routines = [routine(0x10, "load_abs", None), Routine { size: 20, ..routine(0x20, "caller", None) }];
+        assert_eq!(
+            passed_through(&export, &BTreeMap::new(), 8, true, &image(0x10, &words), &routines),
+            [(0x10, "long load_abs(long a0,long a1, long a2, long a3)".to_string()),
+             (0x20, "void caller(long a0, long a1, long a2, long a3)".to_string())]
+        );
     }
 
     fn routine(address: u64, name: &str, prototype: Option<&str>) -> Routine {
