@@ -80,7 +80,8 @@ class Rows(unittest.TestCase):
 
     def test_zeros_nothing_points_at_get_a_byte_row_of_their_own(self):
         pad = BASE + self.at['ptrs'] - 32
-        self.assertEqual((self.rows[pad]['type'], self.rows[pad]['size']), ('unsigned char[32]', '0x20'))
+        r = self.rows[pad]
+        self.assertEqual((r['type'], r['size'], r['padding']), ('char[32]', '0x20', True))
 
     def test_a_string_in_a_gap_gets_a_row(self):
         r = self.rows[BASE + self.at['pool']]
@@ -175,8 +176,12 @@ class WordTables(unittest.TestCase):
 
     def test_every_byte_of_a_table_the_code_loads_as_words_is_in_a_word_row_and_so_is_an_untouched_one_that_abuts_it(self):
         for label, end in (('one', 'two'), ('two', 'quiet'), ('quiet', 'mixed')):
-            r = self.rows[BASE + self.at[label]]
-            self.assertEqual((r['type'], int(r['size'], 16)), ('unsigned int[%d]' % ((self.at[end] - self.at[label]) // 4), self.at[end] - self.at[label]), label)
+            at, stop = BASE + self.at[label], BASE + self.at[end]
+            while at < stop:        # a table may be several rows, cut where the code loads it
+                r = self.rows[at]
+                self.assertTrue(r['type'].startswith('unsigned int'), (label, r['type']))
+                at += int(r['size'], 16)
+            self.assertEqual(at, stop, label)
 
     def test_a_table_loaded_at_two_widths_or_holding_text_is_not_made_words(self):
         self.assertNotEqual(self.rows[BASE + self.at['mixed']]['type'], 'unsigned int[3]')
