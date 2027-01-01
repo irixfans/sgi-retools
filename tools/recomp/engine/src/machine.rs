@@ -335,6 +335,12 @@ impl Machine<'_> {
         let register = self.rules.cp0.registers.get(name)?;
         let declared = self.statics.get(name)?;
         let wide = self.rules.pointer_bits == 64 && self.bits(declared) == Some(64);
+        // mtc0 sign-extends its word, which Ghidra shows as a signed 32-bit value widened to the static
+        if let Some(word) = write.as_ref().filter(|_| wide).and_then(|v| self.signed_word(v)) {
+            let word = self.value_as(word, &Ty::Int { signed: true, bits: 32 }, &Ty::Int { signed: false, bits: 32 });
+            let call = self.rules.cp0.calls.get("write32")?.replace("{0}", &register.to_string());
+            return syn::parse_str(&call.replace("{a1}", &quote::quote!(#word).to_string())).ok();
+        }
         let key = match (&write, wide) {
             (None, false) => "read32",
             (None, true) => "read64",
@@ -360,6 +366,20 @@ impl Machine<'_> {
         }
         let call: Expr = syn::parse_str(&call).ok()?;
         Some(self.value_as(call, &Ty::Int { signed: false, bits: if wide { 64 } else { 32 } }, declared))
+    }
+
+    /// The signed 32-bit value under the casts that widen `value` to 64 bits, if it is one.
+    fn signed_word(&self, value: &Expr) -> Option<Expr> {
+        let mut e = unparen(value);
+        while let Expr::Cast(c) = e {
+            let inner = unparen(&c.expr);
+            match self.env.type_of(inner) {
+                Some(Ty::Int { signed: true, bits: 32 }) => return Some(inner.clone()),
+                Some(t) if self.bits(&t) == Some(64) => e = inner,
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Where the template takes an argument as a const, a CP0 static there names the register.

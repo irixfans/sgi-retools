@@ -256,6 +256,18 @@ fn volatile_accesses_to_a_cp0_static_go_to_the_runtime_too() {
 }
 
 #[test]
+fn a_signed_word_written_to_a_64_bit_cp0_static_is_mtc0() {
+    let body = "Status = a0 as ::core::ffi::c_long as ::core::ffi::c_ulonglong; Status = a1 as ::core::ffi::c_ulonglong; 0";
+    let unit = format!("{HEAD}extern \"C\" {{ static mut Status: ::core::ffi::c_ulonglong; }}\n#[no_mangle]\npub unsafe extern \"C\" fn f(a0: ::core::ffi::c_int, a1: uint) -> ::core::ffi::c_int {{ {body} }}\n");
+    let rules = Rules::parse(&RULES.replace("pointer_bits = 32", "pointer_bits = 64")).unwrap();
+    let t = rewrite(&unit, &rules, 0x8100_0000).unwrap().text;
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    // mtc0 sign-extends its word, as Ghidra shows it; a zero-extended one takes dmtc0
+    has(&t, "recomp_rt::mtc0::<12>(arg0 as u32);");
+    has(&t, "recomp_rt::dmtc0::<12>(arg1 as u64);");
+}
+
+#[test]
 fn pointer_accesses_are_volatile_so_rustc_keeps_their_widths() {
     let (t, _) = run("", "let p = a0 as usize as *mut u8; let q = p as *mut u32; *p = *p.offset(1); *q |= 4; let r = &raw mut *p; (*(p as *mut [u8; 2]))[1] = 0; 0");
     has(&t, "::core::ptr::write_volatile(p, ::core::ptr::read_volatile(p.offset(1)));");
