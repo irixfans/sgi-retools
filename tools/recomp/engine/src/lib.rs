@@ -123,7 +123,8 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
             }
         }
     }
-    let at = file.items.iter().position(|i| matches!(i, Item::Fn(_))).context("unit defines no routine")?;
+    // c2rust makes only the routine `pub`; a static helper may come before it
+    let at = file.items.iter().position(|i| matches!(i, Item::Fn(f) if matches!(f.vis, syn::Visibility::Public(_)))).context("unit defines no routine")?;
     let Item::Fn(mut function) = file.items[at].clone() else { unreachable!() };
     let env = environment(&file, &function, rules.pointer_bits);
     let mut machine = machine::Machine { rules, env: &env, constants: HashMap::new(), statics: statics.clone(), left: BTreeSet::new() };

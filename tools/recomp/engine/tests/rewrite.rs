@@ -507,6 +507,14 @@ fn a_load_through_an_unaligned_pointer_keeps_its_type() {
 }
 
 #[test]
+fn a_helper_ahead_of_the_routine_is_not_taken_for_it() {
+    let helper = "unsafe extern \"C\" fn helper(mut to: *mut i8) { *to = 0 as i8; }";
+    let routine = "#[no_mangle]\npub unsafe extern \"C\" fn f(a0: *mut uint) { helper(a0 as *mut i8); *a0 = *(0xb4000008 as *mut uint); }";
+    let text = rewrite(&format!("{HEAD}{helper}\n{routine}\n"), &Rules::parse(RULES).unwrap(), 0x8100_0000).unwrap().text;
+    has(&text, "CRIME.read32(crate::registers::crime::INTMASK)");
+}
+
+#[test]
 fn a_read_at_an_odd_offset_is_unaligned() {
     let body = "let mut x: u16 = *((a0 as i64 + 1) as *mut u16); x = *((a0 as i64 + 0x4d0) as *mut u16); return x as ::core::ffi::c_int;";
     let unit = format!("{HEAD}#[no_mangle]\npub unsafe extern \"C\" fn f(a0: ::core::ffi::c_int, a1: uint) -> ::core::ffi::c_int {{ {body} }}\n");

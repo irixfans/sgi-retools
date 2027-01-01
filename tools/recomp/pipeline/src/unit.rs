@@ -131,7 +131,8 @@ const PSEUDO_OPS: &[(&str, &str)] = &[
     ("TLB_probe_for_matching_entry", "void TLB_probe_for_matching_entry(int, ...);"),
 ];
 
-const STRNCPY: &str = "static void builtin_strncpy(char *to, const char *from, unsigned int n) {
+/// Volatile, as the engine leaves it alone and rustc would call memset for the second loop.
+const STRNCPY: &str = "static void builtin_strncpy(volatile char *to, const char *from, unsigned int n) {
     unsigned int i;
     for (i = 0; i < n && from[i]; i++) to[i] = from[i];
     for (; i < n; i++) to[i] = 0;
@@ -1578,7 +1579,7 @@ mod tests {
         let signatures = BTreeMap::new();
         let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 4 };
         let unit = build(&ctx, "me", "void me(char *d) { builtin_strncpy(d,\"ab\",3); }", &[], &[]);
-        assert!(unit.contains("static void builtin_strncpy(char *to, const char *from, unsigned int n)"));
+        assert!(unit.contains("static void builtin_strncpy(volatile char *to, const char *from, unsigned int n)"));
     }
 
     #[test]
