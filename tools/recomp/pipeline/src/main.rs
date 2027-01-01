@@ -3,6 +3,7 @@
 mod accessors;
 mod config;
 mod asm;
+mod bootstrap;
 mod counts;
 mod facts;
 mod ghidra;
@@ -71,6 +72,10 @@ fn main() -> Result<()> {
             let contexts = accessors::write_context_accessors(&code, &facts.routines, &work.join("rust"), &out)?;
             if contexts != 0 {
                 println!("{contexts} context routines translated from their instructions");
+            }
+            let entries = bootstrap::write(&code, &facts, &work.join("ghidra/c"), &out)?;
+            if entries != 0 {
+                println!("{entries} stack-switching entries translated from their instructions");
             }
         }
         return Ok(());

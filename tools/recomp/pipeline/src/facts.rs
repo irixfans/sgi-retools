@@ -1,6 +1,6 @@
 //! Stage 1 facts, read from chips at the pinned commit.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Command;
 
@@ -35,6 +35,7 @@ pub struct Datum {
 pub struct Facts {
     pub routines: Vec<Routine>,
     pub delay_entries: Vec<Routine>,
+    pub tails: BTreeMap<u64, u64>,
     pub data: Vec<Datum>,
     /// The image's C type header, when chips has one.
     pub types: Option<String>,
@@ -132,11 +133,15 @@ pub fn parse_code_map(text: &str) -> Result<Facts> {
         *uses.entry(name).or_default() += 1;
     }
     let mut routines = Vec::new();
+    let mut tails = BTreeMap::new();
     for f in &map.functions {
         let address = parse_hex(f.link_address.as_ref().unwrap_or(&f.address.address))?;
         let size = parse_hex(&f.size)?;
-        // A tail is code other routines jump into, not a routine of its own.
-        if size == 0 || f.kind.as_deref() == Some("tail") {
+        if size == 0 {
+            continue;
+        }
+        if f.kind.as_deref() == Some("tail") {
+            tails.insert(address, size);
             continue;
         }
         // an image holding two programs has two of each library routine
@@ -169,7 +174,7 @@ pub fn parse_code_map(text: &str) -> Result<Facts> {
             bail!("chips routines overlap: {} at {:#x} and {} at {:#x}", pair[0].name, pair[0].address, pair[1].name, pair[1].address);
         }
     }
-    Ok(Facts { routines, delay_entries, data: map.data, ..Facts::default() })
+    Ok(Facts { routines, delay_entries, tails, data: map.data, ..Facts::default() })
 }
 
 fn is_identifier(name: &str) -> bool {

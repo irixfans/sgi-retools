@@ -92,7 +92,7 @@ pub fn unaligned_rules(image: &Image, routines: &[(u64, u64)]) -> String {
 }
 
 /// The general register an integer instruction writes.
-fn written(w: u32) -> Option<u32> {
+pub(crate) fn written(w: u32) -> Option<u32> {
     let (op, _, rt) = fields(w);
     let (rd, funct) = ((w >> 11) & 31, w & 63);
     match op {
@@ -203,7 +203,7 @@ pub fn indirect_arguments(code: &[u32], base: u64, params: u32, argument_registe
 }
 
 /// The general registers an integer instruction reads, as a mask by register number.
-fn read(w: u32) -> u32 {
+pub(crate) fn read(w: u32) -> u32 {
     let (op, rs, rt) = fields(w);
     let funct = w & 63;
     let registers: &[u32] = match op {
@@ -417,17 +417,17 @@ fn signed(w: u32) -> i64 {
 }
 
 /// (target, unconditional) of a branch that does not link.
-fn branch(w: u32, pc: u64) -> Option<(u64, bool)> {
+pub(crate) fn branch(w: u32, pc: u64) -> Option<(u64, bool)> {
     let (op, rs, rt) = fields(w);
     let is = matches!(op, 4..=7 | 20..=23) || (op == 1 && rt < 4) || (op == 17 && rs == 8);
     is.then(|| (pc.wrapping_add_signed(4 + signed(w) * 4), op == 4 && rs == rt))
 }
 
-fn has_delay_slot(w: u32) -> bool {
+pub(crate) fn has_delay_slot(w: u32) -> bool {
     matches!(w >> 26, 2 | 3) || (w >> 26 == 0 && matches!(w & 63, 8 | 9)) || (w >> 26 == 1 && w >> 19 & 1 == 0) || branch(w, 0).is_some()
 }
 
-fn jump_target(w: u32, pc: u64) -> u64 {
+pub(crate) fn jump_target(w: u32, pc: u64) -> u64 {
     ((pc + 4) & !0x0fff_ffff) | u64::from((w & 0x03ff_ffff) << 2)
 }
 

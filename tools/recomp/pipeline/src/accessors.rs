@@ -311,7 +311,7 @@ fn frame_restore(words: &[u32]) -> Option<(Vec<String>, bool)> {
     Some((body, true))
 }
 
-fn naked_accessor(unit: &str, body: &[String], returns_value: bool) -> Option<String> {
+pub(crate) fn naked_accessor(unit: &str, body: &[String], returns_value: bool) -> Option<String> {
     let start = unit.find("#[no_mangle]").or_else(|| unit.find("#[export_name"))?;
     let open = start + unit[start..].find('{')?;
     let head = &unit[..open];
