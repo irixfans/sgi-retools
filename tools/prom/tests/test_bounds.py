@@ -15,6 +15,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import analyze, cli  # noqa: E402
+from prom import symbols  # noqa: E402
 from prom.schema import validate  # noqa: E402
 from prom.symbols import binary, bounds, corrections  # noqa: E402
 from test_symbols import Tree  # noqa: E402
@@ -152,6 +153,15 @@ class Calls(unittest.TestCase):
                  JR_RA, NOP]
         starts, at, _ = self.starts(items)
         self.assertNotIn(at['slot'], starts)
+
+    def test_a_block_that_branches_back_into_the_routine_before_it_in_its_frame_is_part_of_it(self):
+        items = [*main_calling('a', 'b'), ('label', 'a'), *push(), ('label', 'back'), *pop(),
+                 ('label', 'cont'), addiu(T0, T0, 1), ('b', 'back'), NOP, ('label', 'b'), *push(), *pop(), *self.pad]
+        starts, at, img = self.starts(items)
+        self.assertIn(at['cont'], starts)
+        out = [f.start for f in symbols.fold_cases(img, binary.analyse(img, starts))]
+        self.assertNotIn(at['cont'], out)
+        self.assertIn(at['b'], out)
 
     def test_a_call_that_only_reads_the_pc_starts_no_routine(self):
         n = len(self.pad)

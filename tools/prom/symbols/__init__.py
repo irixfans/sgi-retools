@@ -245,29 +245,31 @@ def analyse_unit(img, idx, symtab, segment='', fixes=()):
 
 
 def fold_cases(img, funcs):
-    """funcs with a switch's case blocks back in the routine that jumps to them, since they run in its frame: the
-    blocks right after it that the switch targets and that branch back into it, or fall into one that does."""
+    """funcs with the blocks a routine runs in its own frame back in it: those right after it that have no frame of
+    their own, that nothing calls, and that branch back into it or fall into one that does, whether a switch targets
+    them, its own branch does or a dispatch nothing here resolves."""
     fresh = binary.Image(img.unit, img.alone)
     fresh.siblings, fresh.links = img.siblings, img.links
     out = {f.start: f for f in funcs}
     spans = [(f.start // 4, (f.start + f.size) // 4, f.tail) for f in funcs if f.size]
     fresh.flow.learn([(a, b) for a, b, _ in spans], {a for a, _, _ in spans}, jumptables.blocks(spans))
-    kept = {t for f in funcs for t in f.calls} | {t for _, t in img.vector_slots}
     words = img.words
-    for lo, t in fresh.flow.switches:
-        home = max(s for s in out if s <= 4 * lo)
-        end, targets = home + out[home].size, {fresh.locate(v) for v in t['targets']}
-        run, at = [], end
-        while at in out and at in targets and at not in kept and out[at].size and not (words[at // 4] >> 16 in (0x27bd, 0x67bd) and words[at // 4] & 0x8000):
+    kept = {t for f in funcs for t in f.calls} | {t for _, t in img.vector_slots} | img.vector_starts
+    for home in sorted(out):
+        if home not in out or not out[home].size:
+            continue
+        end = home + out[home].size
+        run, at, last = [], end, None
+        while at in out and at not in kept and out[at].size and not any(binary.is_prologue(words[i]) for i in range(at // 4, (at + out[at].size) // 4)):
             run.append(at)
             at += out[at].size
-        last = None
         joins = False
         for s in reversed(run):
             body = range(s // 4, (s + out[s].size) // 4)
             exit_ = words[body[-2]] if len(body) > 1 else 0
             falls = not (exit_ >> 16 == 0x1000 or exit_ >> 26 == 2 or exit_ >> 26 == 0 and exit_ & 63 == 8)
-            joins = any(words[i] >> 26 in (1, 4, 5, 6, 7, 0x14, 0x15, 0x16, 0x17) and home <= 4 * (i + 1 + _simm(words[i])) < end
+            # back into the middle of the routine or an earlier block of the run: a branch to its start is a call
+            joins = any(words[i] >> 26 in (1, 4, 5, 6, 7, 0x14, 0x15, 0x16, 0x17) and home < 4 * (i + 1 + _simm(words[i])) < s
                         for i in body) or falls and joins
             if joins and last is None:
                 last = s + out[s].size
