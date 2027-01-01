@@ -307,6 +307,29 @@ def retarget(doc, rows):
                 r['target_row'] = '0x%x' % mine[k - 1]
 
 
+def cover(an, doc, ready, refs, pointers_):
+    """A row for each run of sure pointers past the code that no row covers: a target entered late can make a table sure
+    only after the rows are laid."""
+    for unit, img in ready:
+        seg = unit.segment
+        ends = [int(f['address']['address'], 16) + int(f['size'], 16) for f in doc['functions']
+                if f['address']['segment'] == seg and f.get('size')]
+        if img is None or not ends:
+            continue
+        lo, hi = data_span(an, img, seg, max(ends))
+        width = 8 if img.base >> 32 else 4
+        rowed = [(int(r['address']['address'], 16), int(r['address']['address'], 16) + int(r['size'], 16))
+                 for r in doc['data'] if r['address']['segment'] == seg]
+        slots = sorted({int(p['address'], 16) for p in pointers_ if p['sure'] and p['segment'] == seg and p['width'] == width
+                        and lo <= int(p['address'], 16) < min(hi, img.base + img.size)})
+        for a, n in _runs([a for a in slots if not any(x < a + width and a < y for x, y in rowed)], width):
+            row = {'address': {'segment': seg, 'address': '0x%x' % a}, 'size': '0x%x' % (n * width),
+                   'type': 'void *' if n == 1 else 'void *[%d]' % n, 'name': 'data_%08x' % a, 'name_kind': 'placeholder'}
+            flag = refs[seg].writable(a, n * width, False) if seg in refs else None
+            doc['data'].append(row if flag is None else dict(row, writable=flag))
+    doc['data'].sort(key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
+
+
 def state(doc, fixes, refs):
     """Put the corrections' data rows in place of the placeholders they overlap."""
     for r in (r for k, r in fixes if k == 'data'):
@@ -480,6 +503,7 @@ def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
             if not r['sure'] and (r['segment'], int(r['address'], 16)) in fields:
                 r.update(sure=True, why='a pointer field of a table printf decodes')
         carve(doc, rows)
+    cover(an, doc, ready, refs, rows)
     retarget(doc, rows)
     access.pad(doc, ready, refs, {(r['segment'], int(r[k], 16)) for r in rows for k in ('address', 'target')
                                   if k == 'address' or r['target_kind'] != 'bss'})

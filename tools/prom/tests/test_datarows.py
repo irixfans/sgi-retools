@@ -95,6 +95,17 @@ class ControlCodes(unittest.TestCase):
         self.assertEqual(datarows._strings(img, BASE, BASE + 32, ()), [(BASE, 20)])
 
 
+class Uncovered(unittest.TestCase):
+    def test_sure_pointers_no_row_covers_get_a_pointer_array_row(self):
+        base = 0x80100000
+        an = mock.Mock(segments=[])
+        img = binary.Image(binary.Unit('seg', base, b'\0' * 64, None))
+        doc = {'functions': [{'address': {'segment': 'seg', 'address': hex(base)}, 'size': '0x10'}], 'data': []}
+        found = [{'segment': 'seg', 'address': hex(base + k), 'width': 4, 'sure': True} for k in (16, 20)]
+        datarows.cover(an, doc, [(mock.Mock(segment='seg'), img)], {}, found)
+        self.assertEqual([(r['address']['address'], r['type']) for r in doc['data']], [(hex(base + 16), 'void *[2]')])
+
+
 class LateRows(unittest.TestCase):
     def test_a_pointer_whose_target_a_later_pass_rows_is_listed(self):
         at = image()[1]
