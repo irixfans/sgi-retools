@@ -990,7 +990,9 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
         }
     }
     for id in used.iter().filter(|id| !declared.contains(*id)) {
-        let Some((address, signed)) = made_up(id) else { continue };
+        // `_name` is an access wider than the symbol `name`
+        let wider = || globals.iter().find(|g| id.strip_prefix('_') == Some(&printed(&g.name))).map(|g| (hex(&g.address), false));
+        let Some((address, signed)) = made_up(id).or_else(wider) else { continue };
         let Some(access) = accesses.iter().find(|a| hex(&a.address) == address) else {
             if only_addressed(c, id) {
                 define(id, "undefined", address);
@@ -1221,6 +1223,15 @@ mod tests {
         let access = Access { address: "0x81000000".into(), size: 4, ty: Some("code *".into()), signed: false };
         let unit = build(&ctx, "me", "void me(void) { (*_DAT_81000000)(); }", &[], &[access]);
         assert!(unit.contains("#define _DAT_81000000 (*(__typeof__(code *) *)0x81000000U)"));
+    }
+
+    #[test]
+    fn an_access_wider_than_a_named_symbol_is_declared_at_its_width() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 8 };
+        let access = Access { address: "0x81000000".into(), size: 8, ty: None, signed: true };
+        let unit = build(&ctx, "me", "void me(void) { __gp_1 = 0; }", &[global("_gp_1", "0x81000000", "undefined", 1)], &[access]);
+        assert!(unit.contains("#define __gp_1 (*(__typeof__(longlong) *)0x81000000UL)"), "{unit}");
     }
 
     #[test]
