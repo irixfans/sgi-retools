@@ -422,7 +422,8 @@ retools/tools/re-run --ghidra-export IMAGE --sgi-prom MANIFEST [--program NAME] 
   as bytes that hold no code.
   A run of four or more 8-byte slots (a j or jal and its nop) at the head of a unit is its vector table: the code
   file lists each slot under `vectors` (`address`, `size` 0x8, `target` when the jump lands in the unit) and no routine
-  holds the table, while each target is a routine. The manifest splits a segment the analysis found code in into
+  holds the table, while each target is a routine. A later run of `j` slots past the reset code, with no `jr` just
+  before it, is listed the same way. The manifest splits a segment the analysis found code in into
   `code` (the routines, and zero padding of up to 0x20 bytes between them), `vectors` (the slots) and `data` (the
   rest) regions, grade `inferred`, unless the container gave the segment regions of its own.
   The code file's `memory` lists what the instructions use beyond the unit's own bytes, each range with the window

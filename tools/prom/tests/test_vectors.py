@@ -55,6 +55,11 @@ class Vectors(unittest.TestCase):
         starts = [int(f['address']['address'], 16) - BASE for f in doc['functions']]
         self.assertEqual(starts[:3], [at['reset'], at['one'], at['two']])
 
+    def test_a_later_table_of_j_slots_past_a_header_is_a_vector_table_too(self):
+        later = [('j', 'one'), NOP, ('j', 'two'), NOP] * 2
+        _, doc, _, at = doc_of(table((0xffffffff, ('label', 'later'), *later)))
+        self.assertEqual([int(v['address']['address'], 16) - BASE for v in doc['vectors']][SLOTS:], [at['later'] + 8 * k for k in range(4)])
+
     def test_a_unit_with_no_table_has_no_vectors_list(self):
         _, doc, _, _ = doc_of([*push(), *pop(), *push(), *pop(), *push(), *pop(), *[NOP] * 4])
         self.assertNotIn('vectors', doc)

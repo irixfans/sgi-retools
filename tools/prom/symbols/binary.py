@@ -238,7 +238,12 @@ def find_functions(img, extra_starts=()):
             stubs = {img.offset28((words[t // 4] & 0x3ffffff) << 2) for t in hit if t // 4 + 1 < len(words) and words[t // 4] >> 26 == 2 and words[t // 4 + 1] == 0}
             stubs = {x for x in stubs if x is not None and in_code(x)}      # a stub's jump goes on to the handler
             img.vector_starts = hit | stubs | {0, head}
-            img.vector_slots = slot_runs(img, head)
+            # a later table sits past its own header: j slots only, and no jr before them, which would index a switch
+            later = [(o, t) for o, t in slot_runs(img, 4 * len(words), (2,))
+                     if o >= head and t is not None and in_code(t)
+                     and not any(w >> 26 == 0 and w & 63 == 8 and w >> 21 & 31 != 31 for w in words[max(0, o // 4 - 4):o // 4])]
+            img.vector_slots = slot_runs(img, head) + later
+            hit |= {t for _, t in later}
             starts |= hit | {0, head} if img.alone else img.vector_starts      # a map made alone gets the handlers from the checker
     if img.alone:
         starts = {x for x in starts if any(words[x // 4:x // 4 + MAX_NOPS])}         # a call into padding names nothing
@@ -268,12 +273,12 @@ def find_functions(img, extra_starts=()):
 MIN_SLOTS = 4           # a run of this many j or jal and nop slots in a row is a vector table; fewer is a header word that decodes so
 
 
-def slot_runs(img, end):
+def slot_runs(img, end, ops=(2, 3)):
     """[(byte offset, target offset or None)] of the slots of every run of MIN_SLOTS or more 8-byte j or jal and nop slots
     in [0, end)."""
     words, out, run = img.words, [], []
     for i in range(0, end // 4 - 1, 2):
-        if words[i] >> 26 in (2, 3) and words[i + 1] == 0:
+        if words[i] >> 26 in ops and words[i + 1] == 0:
             run.append((4 * i, img.offset28((words[i] & 0x3ffffff) << 2, 4 * i)))
             continue
         out += run if len(run) >= MIN_SLOTS else []
