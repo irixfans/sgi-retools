@@ -215,6 +215,7 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
         let addresses = asm::built_addresses(&loaded, words.get(&f.address).map_or(&[][..], |w| w), gp);
         let holds = |at: u64, bytes: &[u8]| loaded.read(at, bytes.len() as u64) == Some(bytes);
         let mut c = unit::image_strings(c, &addresses, holds, context.pointer_bytes);
+        c = unit::split_halfwords(&c, words.get(&f.address).map_or(&[][..], |w| w));
         if image.abi == "n64" {
             c = unit::extended_arguments(&c);
         }

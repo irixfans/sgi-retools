@@ -143,6 +143,8 @@ const THREE_BYTES: &str = "#define GET3(p) (((unsigned int)((unsigned char *)(p)
 #define PUT3(p, v) do { unsigned int t = (v); unsigned char *b = (unsigned char *)(p); b[0] = t >> 16; b[1] = t >> 8; b[2] = t; } while (0)
 ";
 
+const TWO_BYTES: &str = "#define GET2(p) ((unsigned short)((((unsigned char *)(p))[0] << 8) | ((unsigned char *)(p))[1]))\n";
+
 /// Identifiers in C text, skipping comments and string and character literals.
 pub fn identifiers(c: &str) -> BTreeSet<&str> {
     let b = c.as_bytes();
@@ -884,6 +886,41 @@ pub fn unsigned_halves(c: &str, code: &[u32]) -> String {
     out
 }
 
+/// Ghidra joins two byte loads into a halfword, which need not be aligned. Where the routine loads the bytes at an
+/// offset and no halfword there, they are read one at a time.
+pub fn split_halfwords(c: &str, code: &[u32]) -> String {
+    let loads = |ops: [u32; 2]| code.iter().filter(move |w| ops.contains(&(**w >> 26))).map(|w| (w >> 21 & 31, *w as i16)).collect::<BTreeSet<_>>();
+    // lb and lbu, then lh and lhu
+    let (bytes, halves) = (loads([0x20, 0x24]), loads([0x21, 0x25]));
+    let split = |offset: i16| {
+        !halves.iter().any(|h| h.1 == offset) && bytes.iter().any(|&(base, at)| at == offset && bytes.contains(&(base, at.wrapping_add(1))))
+    };
+    let mut out = c.to_owned();
+    for (ty, cast) in [("ushort", "GET2("), ("undefined2", "GET2("), ("short", "(short)GET2(")] {
+        let read = format!("*({ty} *)");
+        for (at, _) in out.clone().rmatch_indices(&read) {
+            let from = at + read.len();
+            let end = if out[from..].starts_with('(') {
+                arguments(&out, from).last().map_or(from, |a| a.end + 1)
+            } else {
+                from + out[from..].find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').unwrap_or(0)
+            };
+            let pointer = &out[from..end];
+            let last = pointer.trim_end_matches(')').rsplit_once(" + ").map_or("0", |(_, n)| n);
+            let offset = match last.strip_prefix("0x") {
+                Some(digits) => i16::from_str_radix(digits, 16).ok(),
+                None => last.parse().ok(),
+            };
+            let after = out[end..].trim_start();
+            let stored = after.starts_with(['=', '[']) && !after.starts_with("==") || after.split_once("= ").is_some_and(|(op, _)| ["|", "&", "^", "+", "-"].contains(&op));
+            if !pointer.is_empty() && !stored && offset.is_some_and(split) {
+                out.replace_range(at..end, &format!("{cast}{pointer})"));
+            }
+        }
+    }
+    out
+}
+
 /// Ghidra leaves the `f` off a constant, which makes C compute in double. A routine without double arithmetic
 /// has only single constants.
 pub fn single_constants(c: &str, code: &[u32]) -> String {
@@ -1158,6 +1195,9 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     if body.contains("GET3((") || body.contains("PUT3((") {
         out.push_str(THREE_BYTES);
     }
+    if body.contains("GET2(") {
+        out.push_str(TWO_BYTES);
+    }
     out.push_str(&body);
     out
 }
@@ -1206,6 +1246,18 @@ mod tests {
         assert_eq!(strings("while (p < \"0123\" && c == '\"') {"), "while (p < ((char *)0x20U) && c == '\"') {");
         // two places hold an empty string, so it cannot be told which is meant
         assert_eq!(strings("x = \"\"[i];"), "x = \"\"[i];");
+    }
+
+    #[test]
+    fn a_halfword_the_routine_loads_as_two_bytes_is_read_as_them() {
+        // lbu t0,12(v0); lbu t9,13(v0); lhu t1,2(s0); lbu t2,2(a0); lbu t3,3(a0)
+        let code = [0x9048_000c, 0x9059_000d, 0x9609_0002, 0x908a_0002, 0x908b_0003];
+        let c = "  x = (uint)*(ushort *)(p + 0xc) + (int)*(short *)((int)p + 0xc) + *(ushort *)(p + 2);\n  *(ushort *)(p + 0xc) = 1;\n  *(ushort *)(p + 0xc) |= 1;\n";
+        let want = "  x = (uint)GET2((p + 0xc)) + (int)(short)GET2(((int)p + 0xc)) + *(ushort *)(p + 2);\n  *(ushort *)(p + 0xc) = 1;\n  *(ushort *)(p + 0xc) |= 1;\n";
+        assert_eq!(split_halfwords(c, &code), want);
+        assert_eq!(split_halfwords("x = *(ushort *)p;", &[0x9048_0000, 0x9059_0001]), "x = GET2(p);");
+        // a halfword is loaded there too
+        assert_eq!(split_halfwords("x = *(ushort *)p;", &[0x9048_0000, 0x9059_0001, 0x9609_0000]), "x = *(ushort *)p;");
     }
 
     #[test]
