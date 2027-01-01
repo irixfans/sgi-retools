@@ -1,4 +1,5 @@
-"""Indirect calls that pass a stack buffer or a sign-extended halfword.
+"""Indirect calls that pass a stack buffer or a sign-extended halfword, and a format call to a routine Ghidra gives
+fewer parameters than its fixed ones.
 
     python3 synthetic.py DIR      writes calls.bin, calls.tsv and variadics.tsv there
 """
@@ -45,3 +46,15 @@ words += [0x00022c3c, jalr(S0), 0x0005243f, ld(SP, S0, 16), ld(SP, RA, 24), RA <
 (signed / "calls.bin").write_bytes(struct.pack(f">{len(words)}I", *words))
 (signed / "calls.tsv").write_text("88000010\t0\n8800001c\t1\n")
 (signed / "variadics.tsv").write_text("")
+
+# print(a0, "%d", 5) where print, at 0x88000040, has no parameters in the program; its fixed ones are a0 and the format
+variadic = out / "variadic"
+variadic.mkdir(exist_ok=True)
+ori = itype(13)
+dsll16 = A1 << 16 | A1 << 11 | 16 << 6 | 56
+words = [daddiu(SP, SP, -16), sd(SP, RA, 8), ori(ZERO, A1, 0x8800), dsll16, ori(A1, A1, 0x50), 0x0E000010, addiu(ZERO, A2, 5)]
+words += [ld(SP, RA, 8), RA << 21 | 8, daddiu(SP, SP, 16)]
+words += [0] * (16 - len(words)) + [RA << 21 | 8, 0, 0, 0, 0x25640000]
+(variadic / "calls.bin").write_bytes(struct.pack(f">{len(words)}I", *words))
+(variadic / "calls.tsv").write_text("")
+(variadic / "variadics.tsv").write_text("88000040\t2\n")

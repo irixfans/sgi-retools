@@ -150,7 +150,8 @@ public class CallArguments extends GhidraScript {
                     }
                     ParameterDefinition[] parameters = new ParameterDefinition[count];
                     for (int i = 0; i < count; i++) {
-                        DataType type = i < Math.min(fixed, callee.getParameterCount()) ? callee.getParameter(i).getDataType()
+                        // a fixed parameter the program lacks is a word
+                        DataType type = i < fixed ? (i < callee.getParameterCount() ? callee.getParameter(i).getDataType() : word())
                             : i - fixed < converted.size() ? converted.get(i - fixed) : word();
                         parameters[i] = new ParameterDefinitionImpl("a" + i, type, null);
                     }
