@@ -22,12 +22,15 @@ import ghidra.program.model.listing.FlowOverride;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.symbol.FlowType;
+import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.SourceType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public class ReHandFunctions extends GhidraScript {
     @Override
@@ -35,12 +38,14 @@ public class ReHandFunctions extends GhidraScript {
         String[] a = getScriptArgs();
         boolean restore = a.length > 1 && a[1].equals("restore");
         JsonArray list = JsonParser.parseString(Files.readString(Paths.get(a[0]), StandardCharsets.UTF_8)).getAsJsonArray();
+        Set<Address> curated = new HashSet<>();
         int restored = 0, dropped = 0, failed = 0;
         for (JsonElement element : list) {
             JsonObject item = element.getAsJsonObject();
             Address entry = toAddr(Long.parseUnsignedLong(item.get("entry").getAsString().substring(2), 16));
             Address last = toAddr(Long.parseUnsignedLong(item.get("end").getAsString().substring(2), 16) - 1);
             String name = item.get("name").getAsString();
+            curated.add(entry);
             AddressSet body = new AddressSet(entry, last);
             Function now = getFunctionAt(entry);
             if (restore && now != null && now.getBody().equals(body)) {
@@ -77,25 +82,37 @@ public class ReHandFunctions extends GhidraScript {
                 restored++;
             }
         }
-        if (restore) jumpsStayJumps();
+        if (restore) jumpsStayJumps(curated);
         println("ReHandFunctions: " + list.size() + " functions, " + restored + " restored, " + dropped + " dropped"
             + (failed > 0 ? ", " + failed + " failed" : ""));
     }
 
-    // A tail-call override outlives an automatic function that goes, so follow a jump that lands on none. A jump
-    // to another function's entry is a tail call, or the decompiler copies that function's body into the jumper.
-    private void jumpsStayJumps() {
+    // Analysis makes a function at the target of a jump and overrides the jump as a tail call. Only a routine,
+    // curated or called by something, is a tail call; follow a jump to anything else.
+    private void jumpsStayJumps(Set<Address> curated) {
         for (Instruction i : currentProgram.getListing().getInstructions(true)) {
             Address[] flows = i.getFlows();
+            if (flows.length != 1) continue;
+            Function target = getFunctionAt(flows[0]);
+            boolean routine = target != null && (curated.contains(flows[0]) || called(flows[0]));
             if (i.getFlowOverride() == FlowOverride.CALL_RETURN) {
-                if (flows.length == 1 && getFunctionAt(flows[0]) == null) i.setFlowOverride(FlowOverride.NONE);
+                if (!routine) i.setFlowOverride(FlowOverride.NONE);
                 continue;
             }
             FlowType flow = i.getFlowType();
-            if (i.getFlowOverride() != FlowOverride.NONE || flows.length != 1 || !flow.isJump() || flow.isConditional() || flow.isComputed()) continue;
-            Function target = getFunctionAt(flows[0]);
+            if (i.getFlowOverride() != FlowOverride.NONE || !flow.isJump() || flow.isConditional() || flow.isComputed()) continue;
             Function from = getFunctionContaining(i.getAddress());
-            if (target != null && from != null && !target.equals(from)) i.setFlowOverride(FlowOverride.CALL_RETURN);
+            if (routine && from != null && !target.equals(from)) i.setFlowOverride(FlowOverride.CALL_RETURN);
         }
+    }
+
+    private boolean called(Address entry) {
+        if (getFunctionAt(entry) == null) return false;
+        for (Reference r : getReferencesTo(entry)) {
+            Instruction from = getInstructionAt(r.getFromAddress());
+            // the instruction's own flow, since an overridden jump counts as a call too
+            if (from != null && from.getPrototype().getFlowType(from.getInstructionContext()).isCall()) return true;
+        }
+        return false;
     }
 }
