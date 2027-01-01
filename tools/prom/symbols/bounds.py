@@ -13,6 +13,7 @@ from collections import Counter, defaultdict, namedtuple
 SP, RA = 29, 31
 CALLEE_SAVED = frozenset(range(16, 24)) | {28, 30, 31}
 MAX_TABLE = 1024
+RESET_SLOTS = 0x40      # bytes of the boot ROM's reset slots: code that calls one never comes back
 M64 = (1 << 64) - 1
 CALL_CLOBBERS = tuple(range(1, 16)) + (24, 25, 31)
 WINDOW = 64                                                 # words before a `jr` read to find its table
@@ -27,6 +28,20 @@ def _simm(w):
 SPECIAL_SA0 = frozenset((4, 6, 7, 0x14, 0x16, 0x17) + tuple(range(0x20, 0x28)) + (0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f))
 REGIMM = frozenset((0, 1, 2, 3, 8, 9, 0xa, 0xb, 0xc, 0xe, 0x10, 0x11, 0x12, 0x13))
 COP1X = frozenset((0, 1, 5, 8, 9, 0xd, 0xf, 0x1e, 0x20, 0x21, 0x26, 0x28, 0x29, 0x2e, 0x30, 0x31, 0x36, 0x38, 0x39, 0x3e))
+
+
+def never_returns(words, i):
+    """True when word i is a jalr to a register just built as a reset slot of the boot ROM (lui 0xbfc0, ori or addiu)."""
+    w = words[i]
+    if not (w >> 26 == 0 and w & 63 == 9):
+        return False
+    rs, low = (w >> 21) & 31, 0
+    for p in reversed(words[max(0, i - 4):i]):
+        if p >> 26 in (9, 0xd, 0x19) and (p >> 21) & 31 == rs == (p >> 16) & 31:
+            low += p & 0xffff
+        else:
+            return p >> 26 == 0xf and (p >> 16) & 31 == rs and p & 0xffff == 0xbfc0 and low < RESET_SLOTS
+    return False
 
 
 def is_insn(w):
@@ -126,7 +141,7 @@ class Flow:
             if f == 8:
                 return ('ret' if rs == RA else 'jr'), None
             if f == 9:
-                return 'icall', None
+                return ('ret' if never_returns(self.words, i) else 'icall'), None
             if f == 0xd:
                 return 'stop', None
         if op == 0x10 and w & 0x02000000 and w & 0x3f in (0x18, 0x1f):

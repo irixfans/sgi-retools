@@ -4,7 +4,7 @@ import struct
 from collections import Counter, namedtuple
 
 from . import linked
-from .bounds import _text, is_insn
+from .bounds import _text, is_insn, never_returns
 
 MASK32 = 0xffffffff
 BAL_REACH = 1024        # words of a bal's target that may precede its return
@@ -137,6 +137,14 @@ def detect_base(words):
     return votes.most_common(1)[0][0] if votes else None
 
 
+def _saved_ra(words, start):
+    """The register the routine at word start copies ra into among its first words, else None."""
+    for w in words[start:start + 4]:
+        if w >> 26 == 0 and w & 63 in (0x21, 0x25, 0x2d) and (w >> 21) & 31 == 31 and (w >> 16) & 31 == 0:
+            return (w >> 11) & 31
+    return None
+
+
 def _end_of(img, start, limit, starts):
     """Index one past the last word of the function that starts at word index start: its first return (or
     tail jump) that no forward branch or jump inside the function passes."""
@@ -144,6 +152,7 @@ def _end_of(img, start, limit, starts):
     reach = start
     i = start
     n = min(len(words), limit)
+    ra_copy = _saved_ra(words, start)
     if start == 0 and img.vectors:
         return img.vectors // 4
     while i < n:
@@ -168,7 +177,8 @@ def _end_of(img, start, limit, starts):
                 reach = max(reach, max(found))
             elif (found or img.flow.vector(i, start)) and i + 2 > reach:
                 return i + 2
-        if (w == 0x03e00008 or op == 2 or back) and i + 2 > reach:
+        ret = w == 0x03e00008 or ra_copy and w == ra_copy << 21 | 8      # a leaf may keep ra in a register and return with it
+        if (ret or op == 2 or back or never_returns(words, i)) and i + 2 > reach:
             return i + 2
         i += 1
         if i in starts and i > start:

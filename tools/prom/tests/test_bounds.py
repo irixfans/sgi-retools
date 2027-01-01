@@ -129,6 +129,17 @@ class Calls(unittest.TestCase):
         self.assertIn(at['sub'], starts)
         self.assertEqual(binary._end_of(img, 0, len(img.words), {s // 4 for s in starts}), at['sub'] // 4)
 
+    def test_a_leaf_that_keeps_ra_in_a_register_returns_through_it_and_the_next_routine_starts_there(self):
+        items = [('label', 'a'), *daddu(S0, RA, 0), addiu(T0, T0, 1), jr(S0), NOP, ('label', 'b'), addiu(T0, T0, 2), JR_RA, NOP]
+        _, at, img = self.starts(items)
+        self.assertEqual(4 * binary._end_of(img, 0, len(img.words), {0}), at['b'])
+
+    def test_a_call_of_a_boot_rom_reset_slot_never_returns(self):
+        stub = [lui(S0, 0xbfc0), i_type(0xd, S0, S0, 0x10), S0 << 21 | RA << 11 | 9, NOP]
+        _, at, img = self.starts([('label', 'a'), *stub, ('label', 'b'), addiu(T0, T0, 2), JR_RA, NOP])
+        self.assertEqual(4 * binary._end_of(img, 0, len(img.words), {0}), at['b'])
+        self.assertIn('ret', [bounds.Flow(img).op(i)[0] for i in range(at['b'] // 4)])
+
     def test_a_jal_outside_the_code_calls_nothing(self):
         items = [('label', 'a'), addiu(T0, T0, 1), addiu(T0, T0, 1), ('label', 'mid'), addiu(T0, T0, 1), JR_RA, NOP,
                  ('label', 'data'), ('jal', 'mid'), 0]
