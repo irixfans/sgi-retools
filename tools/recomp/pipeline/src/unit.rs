@@ -343,6 +343,10 @@ fn array_words(c: &str, globals: &[Global]) -> String {
         let local = format!(" [{size}];");
         let mut names: Vec<String> =
             c.lines().filter_map(|l| l.trim().strip_prefix("char ")?.strip_suffix(&local)).map(str::to_owned).collect();
+        names.extend(c.lines().filter_map(|line| {
+            let name = line.trim().strip_prefix("char (*")?.strip_suffix(&local)?.strip_suffix(')')?;
+            Some(format!("*{name}"))
+        }));
         names.extend(globals.iter().filter(|g| g.ty == format!("char[{size}]")).map(|g| printed(&g.name)));
         for name in &names {
             for op in ["==", "!="] {
@@ -1611,6 +1615,13 @@ mod tests {
         let c = "  char acVar5 [4];\n  acVar5 = pad_1;\n  if (acVar5 == (uint)0x0) {\n";
         let out = array_words(c, &[global("pad_1", "0x81000000", "char[4]", 4)]);
         assert!(out.contains("  *(uint *)acVar5 = *(uint *)pad_1;\n  if (*(uint *)acVar5 == (uint)0x0) {"), "{out}");
+    }
+
+    #[test]
+    fn an_array_pointer_copy_moves_the_word_at_its_destination() {
+        let c = "  char (*p) [8];\n  char (*q) [4];\n  *p = value;\n  *q = value;\n  use(*p + 8);\n";
+        let want = "  char (*p) [8];\n  char (*q) [4];\n  *(ulonglong *)*p = *(ulonglong *)value;\n  *q = value;\n  use(*p + 8);\n";
+        assert_eq!(array_words(c, &[global("value", "0x1000", "char[8]", 8)]), want);
     }
 
     #[test]
