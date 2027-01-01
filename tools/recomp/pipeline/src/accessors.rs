@@ -373,6 +373,17 @@ fn clear_fprs(words: &[u32]) -> Option<(Vec<String>, bool)> {
     Some((body, false))
 }
 
+fn switch_stack_for_call(words: &[u32], name: &str) -> Option<String> {
+    let [0x0080_6025, 0xfcdf_0000, 0x64c6_fff8, 0x00a0_2025, 0xfcdd_0000, 0x0180_f809,
+        0x00c0_e825, 0xdfbf_0008, 0xdfbd_0000, 0x03e0_0008, 0] = words else { return None };
+    let body = [
+        "or $12,$4,$0", "sd $31,0($6)", "daddiu $6,$6,-8", "or $4,$5,$0", "sd $29,0($6)",
+        "jalr $12", "or $29,$6,$0", "ld $31,8($29)", "ld $29,0($29)", "jr $31", "nop",
+    ].map(str::to_owned);
+    let unit = format!("#[no_mangle]\npub unsafe extern \"C\" fn {name}(target: *mut u8, argument: u64, stack: *mut u64) {{}}");
+    naked_accessor(&unit, &body, false)
+}
+
 fn keep_sync_restore(unit: &str, register: u32) -> Option<String> {
     let (_, signature) = unit.split_once("pub unsafe extern \"C\" fn ")?;
     let (_, formals) = signature.split_once('(')?;
@@ -404,19 +415,24 @@ pub fn write_context_accessors(image: &Image, routines: &[Routine], raw: &Path, 
             .or_else(|| tlb_sequence(words)).or_else(|| frame_restore(words))
             .or_else(|| save_incoming_gprs_to_fprs(words)).or_else(snapshot).or_else(|| clear_fprs(words));
         let restore = restore_after_sync(words);
-        if body.is_none() && restore.is_none() { continue; }
+        let stack_switch = switch_stack_for_call(words, &routine.name);
+        if body.is_none() && restore.is_none() && stack_switch.is_none() { continue; }
         let file = format!("r_{address:x}.rs");
         let path = out.join(&file);
-        let typed = path.is_file() && path.with_extension("rs.typed").is_file();
-        let source = if path.is_file() { path.clone() } else { raw.join(file) };
-        if !source.is_file() {
-            continue;
-        }
-        let unit = std::fs::read_to_string(source)?;
-        let replacement = match body {
-            Some((instructions, returns_value)) => naked_accessor(&unit, &instructions, returns_value),
-            None if typed => restore.and_then(|register| keep_sync_restore(&unit, register)),
-            None => None,
+        let replacement = if stack_switch.is_some() {
+            stack_switch
+        } else {
+            let typed = path.is_file() && path.with_extension("rs.typed").is_file();
+            let source = if path.is_file() { path.clone() } else { raw.join(file) };
+            if !source.is_file() {
+                continue;
+            }
+            let unit = std::fs::read_to_string(source)?;
+            match body {
+                Some((instructions, returns_value)) => naked_accessor(&unit, &instructions, returns_value),
+                None if typed => restore.and_then(|register| keep_sync_restore(&unit, register)),
+                None => None,
+            }
         };
         if let Some(unit) = replacement {
             std::fs::write(&path, unit)?;
@@ -430,6 +446,16 @@ pub fn write_context_accessors(image: &Image, routines: &[Routine], raw: &Path, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_on_another_stack_keeps_the_switch_in_the_delay_slot() {
+        let mut words = [0x0080_6025, 0xfcdf_0000, 0x64c6_fff8, 0x00a0_2025, 0xfcdd_0000, 0x0180_f809,
+            0x00c0_e825, 0xdfbf_0008, 0xdfbd_0000, 0x03e0_0008, 0];
+        let unit = switch_stack_for_call(&words, "on_stack").unwrap();
+        assert!(unit.contains("\"jalr $12\",\n        \"or $29,$6,$0\",\n        \"ld $31,8($29)\",\n        \"ld $29,0($29)\","));
+        words[6] = 0;
+        assert!(switch_stack_for_call(&words, "on_stack").is_none());
+    }
 
     #[test]
     fn an_fpr_clear_through_a_saved_return_has_no_c_result() {
