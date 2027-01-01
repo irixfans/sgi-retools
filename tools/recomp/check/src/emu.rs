@@ -682,6 +682,26 @@ fn index_result(uc: &Unicorn<()>, state: &State, abi: Abi, needle: u64) -> Optio
     None
 }
 
+fn substring_result(uc: &Unicorn<()>, state: &State, abi: Abi, needle: u64) -> Option<u64> {
+    let pointer = |address| if abi == Abi::O32 { extend(address as u32) } else { address };
+    let start = pointer(uc.reg_read(R::A0).ok()?);
+    let text = |address: u64| {
+        let mut bytes = Vec::new();
+        for i in 0..0x1000 {
+            let at = physical(address.wrapping_add(i));
+            if is_device(abi, at, &state.loaded) { return None; }
+            let mut byte = [0];
+            uc.mem_read(at, &mut byte).ok()?;
+            if byte[0] == 0 { return Some(bytes); }
+            bytes.push(byte[0]);
+        }
+        None
+    };
+    let needle = text(pointer(needle))?;
+    if needle.is_empty() { return Some(start); }
+    Some(text(start)?.windows(needle.len()).position(|bytes| bytes == needle).map_or(0, |at| start.wrapping_add(at as u64)))
+}
+
 /// What o32's 64-bit division helpers return. Their callers loop until a quotient is 0 and index with a remainder.
 fn division(uc: &Unicorn<()>, name: &str, swapped: bool) -> Option<u64> {
     let pair = |high: R, low: R| {
@@ -927,10 +947,15 @@ pub fn execute_with_prefix(side: &Side, case: &Case, prefix: Option<&Trace>) -> 
         // a compiler clears its own locals with memset, which the original need not
         let frame = name == "memset" && STACK.contains(&physical(uc.reg_read(R::A0).unwrap_or(0))) && builtin(uc, &mut s, &name);
         if !frame && (signatures.contains_key(&name) || !builtin(uc, &mut s, &name)) {
-            let index = symbol_basename(&name) == "index";
+            let callee = symbol_basename(&name);
+            let lookup = matches!(callee, "index" | "find_nonzero_byte" | "strstr");
             let length = strlen.iter().any(|&at| physical(at) == physical(pc));
             let result = match uc.reg_read(R::A1) {
-                Ok(needle) if index => index_result(uc, &s, abi, needle),
+                Ok(needle) if callee == "index" => index_result(uc, &s, abi, needle),
+                Ok(needle) if callee == "find_nonzero_byte" => {
+                    if (1..=255).contains(&needle) { index_result(uc, &s, abi, needle) } else { Some(0) }
+                }
+                Ok(needle) if callee == "strstr" => substring_result(uc, &s, abi, needle),
                 _ if length => index_result(uc, &s, abi, 0).zip(uc.reg_read(R::A0).ok()).map(|(end, start)| u64::from(end as u32 - start as u32)),
                 _ => None,
             };
@@ -972,7 +997,7 @@ pub fn execute_with_prefix(side: &Side, case: &Case, prefix: Option<&Trace>) -> 
             for (n, (arg, &mask)) in args.iter().zip(&sig.params).enumerate() {
                 let width = if abi == Abi::O32 && mask == u64::MAX { 2 } else { 1 };
                 slot += slot % width;
-                if !index && !length && *arg == Value::Stack && slot < if abi == Abi::O32 { 4 } else { 8 } {
+                if !lookup && !length && *arg == Value::Stack && slot < if abi == Abi::O32 { 4 } else { 8 } {
                     let at = uc.reg_read(ARGS[slot]).unwrap_or(0);
                     let at = if abi == Abi::O32 { extend(at as u32) } else { at };
                     let above = at.wrapping_sub(extend(STACK_TOP));
@@ -1652,18 +1677,22 @@ mod tests {
     }
 
     #[test]
-    fn index_returns_a_pointer_into_the_string_it_searches() {
-        // move s0,ra; jal index; nop; jr s0; nop
+    fn searches_return_pointers_into_the_strings_they_read() {
+        // move s0,ra; jal search; nop; jr s0; nop
         let words = [0x03e0_8025, 0x0c40_0400, NOP, 0x0200_0008, NOP];
         let entry = extend(AT);
         let text = entry + 0x2000;
-        let segments = [(entry, words.iter().flat_map(|w| w.to_be_bytes()).collect()), (text, b"tag/data\0".to_vec())];
-        let callees = HashMap::from([(entry + 0x1000, "index".to_string())]);
-        let signatures = HashMap::from([("index".to_string(), Signature { params: vec![u64::MAX; 2], result: u64::MAX, pointer: false })]);
+        let segments = [(entry, words.iter().flat_map(|w| w.to_be_bytes()).collect()), (text, b"tag/data\0foo\0".to_vec())];
         let body = entry..entry + 4 * words.len() as u64;
-        let side = Side { instructions: INSTRUCTIONS, abi: Abi::N64, segments: &segments, entry, body, tails: &[], callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None, strlen: &[] };
-        for (needle, expected) in [(b'/', text + 3), (b'x', 0), (0, text + 8)] {
-            let case = Case { args: vec![text, u64::from(needle)], seed: 7, pointers: false, recorded: None };
+        for (name, needle, expected) in [
+            ("index", b'/'.into(), text + 3), ("index", b'x'.into(), 0), ("index", 0, text + 8),
+            ("find_nonzero_byte", b'/'.into(), text + 3), ("find_nonzero_byte", 0, 0),
+            ("strstr", text + 4, text + 4), ("strstr", text + 9, 0), ("strstr", text + 8, text),
+        ] {
+            let callees = HashMap::from([(entry + 0x1000, name.to_owned())]);
+            let signatures = HashMap::from([(name.to_owned(), Signature { params: vec![u64::MAX; 2], result: u64::MAX, pointer: true })]);
+            let side = Side { instructions: INSTRUCTIONS, abi: Abi::N64, segments: &segments, entry, body: body.clone(), tails: &[], callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None, strlen: &[] };
+            let case = Case { args: vec![text, needle], seed: 7, pointers: false, recorded: None };
             let trace = execute(&side, &case).unwrap();
             assert!(matches!(trace.end, End::Returned(result, _) if result == expected));
             assert_eq!(trace.calls.len(), 1);
