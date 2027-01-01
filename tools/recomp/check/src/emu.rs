@@ -616,7 +616,7 @@ fn symbol_basename(name: &str) -> &str {
 }
 
 /// Where the format is among a printf-like callee's arguments, and the width of each argument it reads.
-fn format_reads(name: &str, args: &[Value]) -> Option<(usize, Vec<u64>)> {
+fn format_reads(name: &str, args: &[Value], abi: Abi) -> Option<(usize, Vec<u64>)> {
     if !symbol_basename(name).ends_with("printf") {
         return None;
     }
@@ -630,14 +630,14 @@ fn format_reads(name: &str, args: &[Value]) -> Option<(usize, Vec<u64>)> {
         match c {
             b'%' => (open, longs) = (!open, 0),
             b'*' if open => read.push(u32::MAX.into()),
-            b'l' if open => longs += 1,
+            b'l' | b'L' if open => longs += 1,
             // The PROM's %C prints the current CPU without reading a variadic slot.
             b'C' if open => open = false,
             _ if open && c.is_ascii_alphabetic() && !b"hqjzt".contains(&c) => {
                 read.push(match c {
                     b'c' => 0xff,
                     b'H' | b'M' | b'S' => u16::MAX.into(),
-                    _ if longs > 1 => u64::MAX,
+                    _ if longs > 1 || abi == Abi::N64 && (longs != 0 || c == b'y') => u64::MAX,
                     _ => u32::MAX.into(),
                 });
                 // and then the table that names the bits
@@ -653,8 +653,8 @@ fn format_reads(name: &str, args: &[Value]) -> Option<(usize, Vec<u64>)> {
 }
 
 /// What a printf-like callee is handed past what its format reads is whatever the registers held.
-fn drop_unread(name: &str, args: &mut Vec<Value>) {
-    if let Some((at, read)) = format_reads(name, args) {
+fn drop_unread(name: &str, args: &mut Vec<Value>, abi: Abi) {
+    if let Some((at, read)) = format_reads(name, args, abi) {
         args.truncate(at + 1 + read.len());
     }
 }
@@ -928,7 +928,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             let mut sig = signatures.get(&name).cloned().unwrap_or_default();
             let mut args = arguments(uc, &mut s, &argument_data, abi, &sig);
             // a variadic callee declares only what comes before what its format reads
-            if let Some((at, read)) = format_reads(&name, &args) {
+            if let Some((at, read)) = format_reads(&name, &args, abi) {
                 if signatures.contains_key(&name) && at + 1 + read.len() > sig.params.len() {
                     sig.params.extend_from_slice(&read[sig.params.len().saturating_sub(at + 1)..]);
                     args = arguments(uc, &mut s, &argument_data, abi, &sig);
@@ -958,7 +958,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
                     slot += width;
                 }
             }
-            drop_unread(&name, &mut args);
+            drop_unread(&name, &mut args, abi);
             let mut slot = 0;
             for (n, (arg, &mask)) in args.iter().zip(&sig.params).enumerate() {
                 let width = if abi == Abi::O32 && mask == u64::MAX { 2 } else { 1 };
@@ -1449,15 +1449,22 @@ mod tests {
     #[test]
     fn a_print_routine_named_with_its_address_still_reads_a_format() {
         let args = [Value::Text(b"%d".to_vec()), Value::Word(1)];
-        assert!(format_reads("sprintf_c00000001fc581b4", &args).is_some());
-        assert!(format_reads("printf_init", &args).is_none());
+        assert!(format_reads("sprintf_c00000001fc581b4", &args, Abi::O32).is_some());
+        assert!(format_reads("printf_init", &args, Abi::O32).is_none());
         let mixed = [Value::Text(b"%c %d %llx".to_vec())];
-        assert_eq!(format_reads("printf", &mixed).unwrap().1, [0xff, 0xffff_ffff, u64::MAX]);
+        assert_eq!(format_reads("printf", &mixed, Abi::O32).unwrap().1, [0xff, 0xffff_ffff, u64::MAX]);
         let cpu = [Value::Text(b"CPU %C: %d %H %M %S".to_vec())];
-        assert_eq!(format_reads("printf", &cpu).unwrap().1, [0xffff_ffff, 0xffff, 0xffff, 0xffff]);
+        assert_eq!(format_reads("printf", &cpu, Abi::N64).unwrap().1, [0xffff_ffff, 0xffff, 0xffff, 0xffff]);
         // the PROM's %r, %R and %b each take a value and the table that names its bits
         let bits = [Value::Text(b"%r %8R %b %d".to_vec())];
-        assert_eq!(format_reads("printf", &bits).unwrap().1.len(), 7);
+        assert_eq!(format_reads("printf", &bits, Abi::O32).unwrap().1.len(), 7);
+    }
+
+    #[test]
+    fn a_prom_hex_conversion_reads_the_whole_register() {
+        let args = [Value::Text(b"%y %lx %x".to_vec())];
+        assert_eq!(format_reads("printf", &args, Abi::N64).unwrap().1, [u64::MAX, u64::MAX, 0xffff_ffff]);
+        assert_eq!(format_reads("printf", &args, Abi::O32).unwrap().1, [0xffff_ffff; 3]);
     }
 
     #[test]
@@ -1689,7 +1696,7 @@ mod tests {
     fn a_format_says_how_many_of_a_printf_calls_arguments_count() {
         let text = |t: &str| Value::Text(t.as_bytes().to_vec());
         let trimmed = |name, mut args: Vec<Value>| {
-            drop_unread(name, &mut args);
+            drop_unread(name, &mut args, Abi::O32);
             args.len()
         };
         let junk = Value::Word(7);
