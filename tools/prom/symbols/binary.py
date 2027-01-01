@@ -256,6 +256,7 @@ def find_functions(img, extra_starts=()):
             hit |= {t for _, t in later}
             starts |= hit | {0, head} if img.alone else img.vector_starts      # a map made alone gets the handlers from the checker
     starts = {x for x in starts if not _in_slot(words, x // 4)}
+    starts |= {x for x in _slot_table_starts(words) if in_code(x)}
     if img.alone:
         starts = {x for x in starts if any(words[x // 4:x // 4 + MAX_NOPS])}         # a call into padding names nothing
     # flow sweep: the word after a function's end starts the next one, up to the last function something calls
@@ -279,6 +280,19 @@ def find_functions(img, extra_starts=()):
         starts -= {x for x in swept if not all(is_insn(w) for w in words[x // 4:_end_of(img, x // 4, len(words), index)])}
         starts |= _unreached(img, starts, in_code)
     return sorted(starts)
+
+
+def _slot_table_starts(words):
+    """Byte offsets of the entries of a computed jump's table of `jr $ra` slots that directly follows it."""
+    out = set()
+    for i, w in enumerate(words[:-2]):
+        if w >> 26 == 0 and w & 63 == 8 and (w >> 21) & 31 != 31:
+            j = i + 2
+            while j + 1 < len(words) and words[j] == 0x03e00008:
+                j += 2
+            if j - i - 2 >= 8:      # four slots at least: fewer could be ordinary returns
+                out.update(range(4 * (i + 2), 4 * j, 8))
+    return out
 
 
 def _in_slot(words, i):

@@ -176,6 +176,13 @@ class Calls(unittest.TestCase):
         self.assertNotIn(at['sub'], starts)
 
 
+    def test_every_slot_of_a_computed_jumps_table_is_a_start(self):
+        jr_k0 = 26 << 21 | 8
+        items = [('label', 'd'), addiu(26, 26, 8), jr_k0, NOP, ('label', 's'), *[JR_RA, addiu(2, 0, 1)] * 4]
+        found, at, _ = self.starts(items)
+        self.assertEqual([x for x in found if x >= at['s']], [at['s'] + 8 * n for n in range(4)])
+
+
 class Findings(unittest.TestCase):
     def test_a_map_the_instructions_agree_with_is_clean(self):
         img, ents, _ = unit(main_calling('a', 'b') + [('label', 'a'), *push(), *pop(), ('label', 'b'), JR_RA, NOP],
