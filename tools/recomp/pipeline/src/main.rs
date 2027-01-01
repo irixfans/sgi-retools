@@ -68,9 +68,9 @@ fn main() -> Result<()> {
             println!("{slots} callable delay slots translated from their instructions");
         }
         if image.abi == "n64" {
-            let frames = accessors::write_frame_saves(&code, &routines, &work.join("rust"), &out)?;
-            if frames != 0 {
-                println!("{frames} register frame saves translated from their instructions");
+            let contexts = accessors::write_context_accessors(&code, &routines, &work.join("rust"), &out)?;
+            if contexts != 0 {
+                println!("{contexts} context routines translated from their instructions");
             }
         }
         return Ok(());

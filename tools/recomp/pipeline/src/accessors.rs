@@ -210,13 +210,31 @@ fn frame_stores(words: &[u32]) -> Option<(Vec<String>, bool)> {
     saved_live_register.then_some((body, words.contains(&0x0000_1025)))
 }
 
-fn frame_save(unit: &str, body: &[String], zero_result: bool) -> Option<String> {
+fn read_entry_register(words: &[u32]) -> Option<(Vec<String>, bool)> {
+    let [.., 0x03e0_0008, _] = words else { return None };
+    let mut reads = 0;
+    let instructions = words.iter().enumerate().map(|(index, word)| {
+        let op = match word {
+            0 => return Some("nop".to_owned()),
+            0x03e0_0008 if index == words.len() - 2 => return Some("jr $31".to_owned()),
+            0x03a0_1025 => "or $2,$29,$0",
+            0x03e0_1025 => "or $2,$31,$0",
+            0x4442_0000 => "cfc1 $2,$0",
+            _ => return None,
+        };
+        reads += 1;
+        Some(op.to_owned())
+    }).collect::<Option<Vec<_>>>()?;
+    (reads == 1).then_some((instructions, true))
+}
+
+fn naked_accessor(unit: &str, body: &[String], returns_value: bool) -> Option<String> {
     let start = unit.find("#[no_mangle]").or_else(|| unit.find("#[export_name"))?;
     let open = start + unit[start..].find('{')?;
     let head = &unit[..open];
     let (signature, parameters) = unit[start..open].split_once('(')?;
     let (parameters, result) = parameters.rsplit_once(')')?;
-    if parameters.contains('(') || (!result.trim().is_empty() && !zero_result) {
+    if parameters.contains('(') || (!result.trim().is_empty() && !returns_value) {
         return None;
     }
     let parameters = parameters.split(',').map(|p| p.trim().trim_start_matches("mut ")).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
@@ -227,12 +245,12 @@ fn frame_save(unit: &str, body: &[String], zero_result: bool) -> Option<String> 
         &head[..start]))
 }
 
-/// A frame save has to see the incoming registers before a compiler prologue changes them.
-pub fn write_frame_saves(image: &Image, routines: &[(u64, u64)], raw: &Path, out: &Path) -> Result<usize> {
+/// These routines need the register values at entry, before a compiler prologue can change them.
+pub fn write_context_accessors(image: &Image, routines: &[(u64, u64)], raw: &Path, out: &Path) -> Result<usize> {
     let mut written = 0;
     for &(address, size) in routines {
         let words = (0..size / 4).map(|i| image.word(address + 4 * i)).collect::<Option<Vec<_>>>();
-        let Some((body, zero_result)) = words.as_deref().and_then(frame_stores) else { continue };
+        let Some((body, returns_value)) = words.as_deref().and_then(|w| frame_stores(w).or_else(|| read_entry_register(w))) else { continue };
         let file = format!("r_{address:x}.rs");
         let path = out.join(&file);
         let source = if path.is_file() { path.clone() } else { raw.join(file) };
@@ -240,7 +258,7 @@ pub fn write_frame_saves(image: &Image, routines: &[(u64, u64)], raw: &Path, out
             continue;
         }
         let unit = std::fs::read_to_string(source)?;
-        if let Some(unit) = frame_save(&unit, &body, zero_result) {
+        if let Some(unit) = naked_accessor(&unit, &body, returns_value) {
             std::fs::write(&path, unit)?;
             std::fs::write(path.with_extension("rs.typed"), "")?;
             written += 1;
@@ -254,12 +272,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_register_read_keeps_its_position_relative_to_the_return() {
+        let (sp, returns) = read_entry_register(&[0x03e0_0008, 0x03a0_1025]).unwrap();
+        assert!(returns);
+        assert_eq!(sp, ["jr $31", "or $2,$29,$0"]);
+        let (fir, _) = read_entry_register(&[0x4442_0000, 0, 0x03e0_0008, 0]).unwrap();
+        assert_eq!(fir, ["cfc1 $2,$0", "nop", "jr $31", "nop"]);
+        assert!(read_entry_register(&[0x03a0_1025, 0x4442_0000, 0x03e0_0008, 0]).is_none());
+        assert!(read_entry_register(&[0x03e0_0008, 0x03e0_0008, 0x03a0_1025]).is_none());
+    }
+
+    #[test]
     fn a_frame_save_uses_the_incoming_registers_and_keeps_its_delay_slot() {
         // sd sp,0(a0); mfc0 at,Status; sd at,8(a0); jr ra; sdc1 f7,16(a0)
         let code = [0xfc9d_0000, 0x4001_6000, 0xfc81_0008, 0x03e0_0008, 0xf487_0010];
         let (body, zero_result) = frame_stores(&code).unwrap();
         assert_eq!(body, ["sd $29,0($4)", "mfc0 $1,$12", "sd $1,8($4)", "jr $31", "sdc1 $f7,16($4)"]);
-        let unit = frame_save("#[no_mangle]\npub unsafe extern \"C\" fn save(mut p: *mut u64) {}", &body, zero_result).unwrap();
+        let unit = naked_accessor("#[no_mangle]\npub unsafe extern \"C\" fn save(mut p: *mut u64) {}", &body, zero_result).unwrap();
         assert!(unit.contains("#[unsafe(naked)]\n#[no_mangle]"));
         assert!(unit.contains("fn save(p: *mut u64)"));
         assert!(frame_stores(&[0xfc9d_0000, 0x1000_0000, 0x03e0_0008, 0]).is_none());
@@ -270,10 +299,10 @@ mod tests {
         // sd sp,0(a0); move v0,zero; jr ra; nop
         let (body, zero_result) = frame_stores(&[0xfc9d_0000, 0x0000_1025, 0x03e0_0008, 0]).unwrap();
         let signature = "#[no_mangle]\npub unsafe extern \"C\" fn save(p: *mut u64) -> i64 { 0 }";
-        let unit = frame_save(signature, &body, zero_result).unwrap();
+        let unit = naked_accessor(signature, &body, zero_result).unwrap();
         assert!(unit.contains("fn save(p: *mut u64) -> i64"));
         assert!(unit.contains("or $2,$0,$0"));
-        assert!(frame_save(signature, &body, false).is_none());
+        assert!(naked_accessor(signature, &body, false).is_none());
     }
 
     #[test]
