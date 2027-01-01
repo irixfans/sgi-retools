@@ -406,6 +406,30 @@ fn read_performance_counter(words: &[u32], name: &str) -> Option<String> {
     naked_accessor(&unit, &body, true)
 }
 
+fn set_fault<'a>(words: &[u32], address: u64, name: &str, save_name: impl FnOnce(u64) -> Option<&'a str>) -> Option<String> {
+    let [0x3c0c_c000, 0x658c_0000, 0x000c_6438, high, 0x000c_6438, low, 0x8d8c_0000, 0x1580_0008,
+        0x2402_0000, 0x10a0_0003, 0, 0x442c_0800, 0xfcac_0000, 0x44a4_0800, branch, 0, 0x03e0_0008, 0] = words else { return None };
+    if high >> 16 != 0x658c || low >> 16 != 0x658c || branch >> 16 != 0x1480 {
+        return None;
+    }
+    let target = (address + 0x3c).wrapping_add_signed(4 * i64::from(*branch as i16));
+    let save = save_name(target)?;
+    let mut body = ["lui $12,0xc000", "daddiu $12,$12,0", "dsll $12,$12,16"].map(str::to_owned).to_vec();
+    body.extend([
+        format!("daddiu $12,$12,{}", *high as i16),
+        "dsll $12,$12,16".to_owned(),
+        format!("daddiu $12,$12,{}", *low as i16),
+    ]);
+    body.extend([
+        "lw $12,0($12)", "bne $12,$0,3f", "addiu $2,$0,0",
+        "beq $5,$0,2f", "nop", "dmfc1 $12,$f1", "sd $12,0($5)",
+        "2:", "dmtc1 $4,$f1", "beq $4,$0,3f", "nop",
+    ].map(str::to_owned));
+    body.extend([format!("j {save}"), "nop".to_owned(), "3:".to_owned(), "jr $31".to_owned(), "nop".to_owned()]);
+    let unit = format!("#[no_mangle]\npub unsafe extern \"C\" fn {name}(new: i64, previous: *mut core::ffi::c_void) -> i64 {{}}");
+    naked_accessor(&unit, &body, true)
+}
+
 fn keep_sync_restore(unit: &str, register: u32) -> Option<String> {
     let (_, signature) = unit.split_once("pub unsafe extern \"C\" fn ")?;
     let (_, formals) = signature.split_once('(')?;
@@ -437,7 +461,12 @@ pub fn write_context_accessors(image: &Image, routines: &[Routine], raw: &Path, 
             .or_else(|| tlb_sequence(words)).or_else(|| frame_restore(words))
             .or_else(|| save_incoming_gprs_to_fprs(words)).or_else(snapshot).or_else(|| clear_fprs(words));
         let restore = restore_after_sync(words);
-        let native = switch_stack_for_call(words, &routine.name).or_else(|| read_performance_counter(words, &routine.name));
+        let save_name = |target: u64| {
+            let index = routines.binary_search_by_key(&target, |r| r.address).ok()?;
+            out.join(format!("r_{target:x}.rs.typed")).is_file().then_some(routines[index].name.as_str())
+        };
+        let native = switch_stack_for_call(words, &routine.name).or_else(|| read_performance_counter(words, &routine.name))
+            .or_else(|| set_fault(words, address, &routine.name, save_name));
         if body.is_none() && restore.is_none() && native.is_none() { continue; }
         let file = format!("r_{address:x}.rs");
         let path = out.join(&file);
@@ -468,6 +497,16 @@ pub fn write_context_accessors(image: &Image, routines: &[Routine], raw: &Path, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_fault_keeps_the_previous_context_and_tail_calls_the_save() {
+        let words = [0x3c0c_c000, 0x658c_0000, 0x000c_6438, 0x658c_1300, 0x000c_6438, 0x658c_1000, 0x8d8c_0000, 0x1580_0008,
+            0x2402_0000, 0x10a0_0003, 0, 0x442c_0800, 0xfcac_0000, 0x44a4_0800, 0x1480_ffd4, 0, 0x03e0_0008, 0];
+        let unit = set_fault(&words, 0x2000, "fault", |target| (target == 0x1f8c).then_some("save")).unwrap();
+        assert!(unit.contains("\"dmfc1 $12,$f1\",\n        \"sd $12,0($5)\","));
+        assert!(unit.contains("\"dmtc1 $4,$f1\",\n        \"beq $4,$0,3f\",\n        \"nop\",\n        \"j save\","));
+        assert!(set_fault(&words, 0x2000, "fault", |_| None).is_none());
+    }
 
     #[test]
     fn the_performance_counter_reader_keeps_each_selector() {
