@@ -46,6 +46,12 @@ pub fn word_registers(unit: &str, code: &[u32]) -> String {
     })
 }
 
+/// Reads the `n` big-endian bytes at `offset` from `base`, for the sizes no C type has.
+fn from_bytes(base: &str, offset: i64, n: i64) -> String {
+    let bytes = (0..n).map(|i| format!("((unsigned long long)((unsigned char *){base})[{}] << {})", offset + i, 8 * (n - 1 - i)));
+    format!("({})", bytes.collect::<Vec<_>>().join(" | "))
+}
+
 /// Rewrites Ghidra's `name._offset_size_` as a cast, which is not C otherwise.
 fn subfields(c: &str, volatile: &BTreeSet<&str>) -> String {
     let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
@@ -75,6 +81,13 @@ fn subfields(c: &str, volatile: &BTreeSet<&str>) -> String {
                     rest = tail;
                 }
             }
+            continue;
+        }
+        // nor do five to seven; a wider read at the same offset takes the wrong bytes
+        if let (Some(Ok(o)), Some(Ok(n @ 5..=7)), Some(tail), false) = (offset.map(str::parse), size.map(str::parse), tail, name.is_empty()) {
+            out.push_str(&before[..start]);
+            out.push_str(&from_bytes(&format!("&{name}"), o, n));
+            rest = tail;
             continue;
         }
         let field = match (offset, size, tail) {
@@ -434,10 +447,7 @@ fn one_frame(c: &str) -> String {
         // no C type is 5, 6 or 7 bytes wide, so such a local is put together from its bytes
         let odd = ty.strip_prefix("undefined").or_else(|| ty.strip_prefix("uint")).and_then(|n| n.parse::<i64>().ok()).filter(|n| (5..8).contains(n));
         let value = match odd {
-            Some(n) if !array => {
-                let bytes = (0..n).map(|i| format!("((unsigned long long)((unsigned char *)stack_block)[{}] << {})", offset - low + i, 8 * (n - 1 - i)));
-                format!("({})", bytes.collect::<Vec<_>>().join(" | "))
-            }
+            Some(n) if !array => from_bytes("stack_block", offset - low, n),
             _ if array => format!("({at})"),
             _ => format!("(*{at})"),
         };
@@ -1145,6 +1155,14 @@ mod tests {
         assert_eq!(subfields("x = a[i + 1]._0_1_;", &none), "x = (*(uchar *)((char *)&a[i + 1] + 0));");
         assert_eq!(subfields("  s._1_3_ = (uint3)b << 0x10;\n", &none), "  PUT3((char *)&s + 1, (uint3)b << 0x10);\n");
         assert_eq!(subfields("y = CONCAT13(1,s._1_3_);", &none), "y = CONCAT13(1,GET3((char *)&s + 1));");
+    }
+
+    #[test]
+    fn a_six_byte_piece_is_read_byte_by_byte() {
+        // an eight-byte read at offset 2 is misaligned, and its low six bytes are the wrong ones
+        let byte = |at: u32, shift: u32| format!("((unsigned long long)((unsigned char *)&s)[{at}] << {shift})");
+        let want = format!("y = CONCAT26(h,({} | {} | {} | {} | {} | {}));", byte(2, 40), byte(3, 32), byte(4, 24), byte(5, 16), byte(6, 8), byte(7, 0));
+        assert_eq!(subfields("y = CONCAT26(h,s._2_6_);", &BTreeSet::new()), want);
     }
 
     #[test]
