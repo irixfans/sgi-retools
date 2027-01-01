@@ -102,6 +102,49 @@ fn written(w: u32) -> Option<u32> {
     }
 }
 
+/// The addresses inside `image` that the instructions build from a `lui` or load from a slot at `gp`.
+pub fn built_addresses(image: &Image, code: &[u32], gp: Option<u64>) -> BTreeSet<u64> {
+    let mut known: HashMap<u32, u64> = gp.map(|gp| (28, gp)).into_iter().chain([(0, 0)]).collect();
+    // what each register last got from a `lui`, which another path may finish as well
+    let mut upper: HashMap<u32, u64> = HashMap::new();
+    let mut found = BTreeSet::new();
+    for &w in code {
+        let (op, rs, rt) = fields(w);
+        let sum = |from: &HashMap<u32, u64>| from.get(&rs).map(|base| base.wrapping_add_signed(signed(w)));
+        let sums = [sum(&known), sum(&upper)];
+        let value = match op {
+            0x0f => Some((signed(w) << 16) as u64),
+            0x09 | 0x19 => sums[0],
+            0x23 | 0x37 if rs == 28 => sums[0].and_then(|slot| image.read(slot, if op == 0x37 { 8 } else { 4 })).map(|b| b.iter().fold(0, |v, &b| v << 8 | u64::from(b))),
+            // dsll and dsll32
+            0 if matches!(w & 63, 0x38 | 0x3c) => known.get(&rt).map(|v| v << ((w >> 6 & 31) + if w & 4 == 0 { 0 } else { 32 })),
+            // add, addu, dadd, daddu: an index added to a base leaves the rest of the address to what follows
+            0 if matches!(w & 63, 0x20 | 0x21 | 0x2c | 0x2d) => match (known.get(&rs), known.get(&rt)) {
+                (Some(a), Some(b)) => Some(a.wrapping_add(*b)),
+                (Some(&a), None) | (None, Some(&a)) => Some(a).filter(|&a| a != 0),
+                _ => None,
+            },
+            _ => None,
+        };
+        // a 32-bit image sits where its addresses are not sign-extended
+        let inside = |a: u64| [a, a & 0xffff_ffff].into_iter().find(|&a| image.read(a, 1).is_some());
+        let named = sums.into_iter().flatten().filter(|_| op >= 0x20 || matches!(op, 0x09 | 0x19));
+        found.extend(value.into_iter().chain(named).filter_map(inside));
+        if let Some(register) = written(w).filter(|&r| r != 0) {
+            match value {
+                Some(value) => known.insert(register, value),
+                None => known.remove(&register),
+            };
+            match op {
+                0x0f => drop(upper.insert(register, (signed(w) << 16) as u64)),
+                0x09 | 0x19 if rs == rt => {}
+                _ => drop(upper.remove(&register)),
+            }
+        }
+    }
+    found
+}
+
 /// How many argument registers each indirect call in a routine is given: up to the highest one set since the
 /// previous call on any path there, or passed in by its own caller if there was none.
 pub fn indirect_arguments(code: &[u32], base: u64, params: u32, argument_registers: u32) -> Vec<(u64, u32)> {
@@ -857,6 +900,22 @@ mod tests {
         // the same jump from anywhere else goes somewhere, and stays
         let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
         assert!(fall_through_alias_jumps(&mut code, 0xc000_0000_1fc0_6000).is_empty());
+    }
+
+    #[test]
+    fn addresses_are_built_from_an_upper_half_or_loaded_from_a_slot() {
+        let image = Image { spans: vec![(0x8104_0000, vec![0; 0x8000]), (0x9000, vec![0, 0, 0, 0, 0x81, 0x04, 0, 0x10])] };
+        // lui v1; addiu v1,v1,0x365c | lui at; addu at,at,t6; lbu t9,0x10(at) | lui a0; addiu a0 (outside the image)
+        let code = [0x3c03_8104, 0x2463_365c, 0x3c01_8104, 0x002e_0821, 0x9039_0010, 0x3c04_8200, 0x2484_0000];
+        assert_eq!(built_addresses(&image, &code, None), BTreeSet::from([0x8104_0000, 0x8104_0010, 0x8104_365c]));
+        // lui a3; addiu a3,a3,8; addiu a3,a3,0x20, the second on another path
+        let code = [0x3c07_8104, 0x24e7_0008, 0x24e7_0020];
+        assert!(built_addresses(&image, &code, None).is_superset(&BTreeSet::from([0x8104_0008, 0x8104_0020])));
+        // nop; lui t1,0; lui t2; li t3,0x18a0; daddu t2,t2,t3; dsll32 t1,t1,0; dadd t1,t1,t2; daddu t3,t1,a0; li t4,0x780; daddu t3,t3,t4
+        let code = [0, 0x3c09_0000, 0x3c0a_8104, 0x240b_18a0, 0x014b_502d, 0x0009_483c, 0x012a_482c, 0x0124_582d, 0x240c_0780, 0x016c_582d];
+        assert!(built_addresses(&image, &code, None).contains(&0x8104_2020));
+        // ld a0,-0x7000(gp)
+        assert_eq!(built_addresses(&image, &[0xdf84_9000], Some(0x10000)), BTreeSet::from([0x9000, 0x8104_0010]));
     }
 
     #[test]

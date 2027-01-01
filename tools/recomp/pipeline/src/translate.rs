@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::asm;
 use crate::config::Image;
 use crate::facts::parse_hex;
 use crate::second::load_image;
@@ -206,10 +207,14 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
         "o32" => by_address.iter().map(|(at, f)| (*at as u32 | 0x2000_0000, f.name.as_str())).collect(),
         _ => BTreeMap::new(),
     };
+    let gp = if image.abi == "n64" { asm::find_gp(&loaded) } else { None };
     for row in &routines {
         let at = parse_hex(&row.address)?;
         let f = by_address[&at];
         let c = sources.get(&f.address).context("an ok routine has no C")?;
+        let addresses = asm::built_addresses(&loaded, words.get(&f.address).map_or(&[][..], |w| w), gp);
+        let holds = |at: u64, bytes: &[u8]| loaded.read(at, bytes.len() as u64) == Some(bytes);
+        let c = &unit::image_strings(c, &addresses, holds, context.pointer_bytes);
         let file = format!("r_{}.c", &row.address[2..]);
         let mut built = unit::build(&context, &f.name, &unit::name_code_addresses(c, &code), &f.globals, &f.accesses);
         // a 32-bit image's rules move every register as a word already

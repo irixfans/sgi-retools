@@ -661,6 +661,92 @@ pub fn name_code_addresses(c: &str, routines: &BTreeMap<u32, &str>) -> String {
     out
 }
 
+/// Where each string literal of C text is, quotes included.
+fn string_literals(c: &str) -> Vec<std::ops::Range<usize>> {
+    let b = c.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'*') => i = c[i + 2..].find("*/").map_or(b.len(), |n| i + n + 4),
+            q @ (b'"' | b'\'') => {
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                if q == b'"' && i <= b.len() {
+                    out.push(start..i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// The bytes a C string holds, without the NUL.
+fn string_bytes(literal: &str) -> Option<Vec<u8>> {
+    let mut rest = literal.strip_prefix('"')?.strip_suffix('"')?.as_bytes();
+    let mut out = Vec::new();
+    while let Some((&byte, after)) = rest.split_first() {
+        rest = after;
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        let (&escape, after) = rest.split_first()?;
+        rest = after;
+        out.push(match escape {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'a' => 7,
+            b'b' => 8,
+            b'v' => 11,
+            b'f' => 12,
+            b'0' => 0,
+            b'x' => {
+                let digits = std::str::from_utf8(rest.get(..2)?).ok()?;
+                rest = &rest[2..];
+                u8::from_str_radix(digits, 16).ok()?
+            }
+            other => other,
+        });
+    }
+    Some(out)
+}
+
+/// Ghidra prints a pointer to characters as the string there. A routine that steps through one, compares its
+/// address or stores into it means the image's bytes, so it gets the address: the one in `addresses` that holds it.
+pub fn image_strings(c: &str, addresses: &BTreeSet<u64>, holds: impl Fn(u64, &[u8]) -> bool, pointer_bytes: u32) -> String {
+    const OPERATORS: [&str; 8] = ["==", "!=", "<=", ">=", "+", "-", "<", ">"];
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let stored = |name: &str| {
+        c.lines().filter_map(|l| l.split_once(" = ")).map(|(to, _)| to.trim_start()).any(|to| {
+            to.strip_prefix('*').is_some_and(|p| p == name || p.ends_with(&format!(" *){name}")) || p.contains(&format!(")({name} + "))) || to.strip_prefix(name).is_some_and(|i| i.starts_with('['))
+        })
+    };
+    let literals = string_literals(c);
+    let image = |r: &std::ops::Range<usize>| {
+        let (before, after) = (c[..r.start].trim_end(), c[r.end..].trim_start());
+        let assigned = before.strip_suffix(" =").map(|b| &b[b.trim_end_matches(word).len()..]);
+        after.starts_with('[') || OPERATORS.iter().any(|op| before.ends_with(op) || after.starts_with(op)) || assigned.is_some_and(stored)
+    };
+    let wanted: BTreeSet<&str> = literals.iter().filter(|r| image(r)).map(|r| &c[(*r).clone()]).collect();
+    let suffix = if pointer_bytes == 8 { "UL" } else { "U" };
+    let mut out = c.to_owned();
+    for range in literals.into_iter().rev().filter(|r| wanted.contains(&c[r.clone()])) {
+        let Some(mut bytes) = string_bytes(&c[range.clone()]) else { continue };
+        bytes.push(0);
+        let mut at = addresses.iter().filter(|a| holds(**a, &bytes));
+        if let (Some(address), None) = (at.next(), at.next()) {
+            out.replace_range(range, &format!("((char *){address:#x}{suffix})"));
+        }
+    }
+    out
+}
+
 /// Ghidra's `char` does not say which way a byte widens. A routine with no `lb` and no shift that extends a byte
 /// never sign-extends one, so its `char` values are unsigned.
 pub fn unsigned_chars(c: &str, code: &[u32]) -> String {
@@ -1066,6 +1152,21 @@ mod tests {
         }
         let byte = "  byte *pbVar1;\n  if (*pbVar1 < 'a') {";
         assert_eq!(signed_tests(byte), byte);
+    }
+
+    #[test]
+    fn a_string_the_routine_indexes_or_stores_into_is_the_images() {
+        let image = |at: u64, bytes: &[u8]| matches!((at, bytes), (0x10, b"phy\n\x01\0") | (0x20, b"0123\0") | (0x30, b"kept\0") | (0x40 | 0x50, b"\0"));
+        let addresses = BTreeSet::from([0x10, 0x20, 0x30, 0x40, 0x50]);
+        let strings = |c: &str| image_strings(c, &addresses, image, 4);
+        let c = "  p = \"phy\\n\\x01\";\n  sprintf(\"phy\\n\\x01\",\"kept\");\n  q = \"kept\";\n  p[8] = \"0123\"[i];\n";
+        let want = "  p = ((char *)0x10U);\n  sprintf(((char *)0x10U),\"kept\");\n  q = \"kept\";\n  p[8] = ((char *)0x20U)[i];\n";
+        assert_eq!(strings(c), want);
+        assert_eq!(strings("*(char *)(p + 1) = 0;\n  p = \"0123\";\n"), "*(char *)(p + 1) = 0;\n  p = ((char *)0x20U);\n");
+        assert_eq!(strings("*(uint *)p = 0;\n  p = \"0123\";\n"), "*(uint *)p = 0;\n  p = ((char *)0x20U);\n");
+        assert_eq!(strings("while (p < \"0123\" && c == '\"') {"), "while (p < ((char *)0x20U) && c == '\"') {");
+        // two places hold an empty string, so it cannot be told which is meant
+        assert_eq!(strings("x = \"\"[i];"), "x = \"\"[i];");
     }
 
     #[test]
