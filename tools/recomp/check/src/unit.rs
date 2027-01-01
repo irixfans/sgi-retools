@@ -47,14 +47,14 @@ fn signature(sig: &syn::Signature, aliases: &HashMap<String, syn::Type>, abi: Ab
         syn::ReturnType::Default => 0,
         syn::ReturnType::Type(_, t) => mask(t, aliases, abi),
     };
-    let pointer = matches!(&sig.output, syn::ReturnType::Type(_, t) if spelled(t, aliases).starts_with('*'));
+    let pointer = matches!(&sig.output, syn::ReturnType::Type(_, t) if spelled(t, aliases, abi).starts_with('*'));
     Signature { params: params.collect(), result, pointer }
 }
 
 /// A type with the unit's aliases expanded and C's names for the integers replaced.
-fn spelled(ty: &syn::Type, aliases: &HashMap<String, syn::Type>) -> String {
+fn spelled(ty: &syn::Type, aliases: &HashMap<String, syn::Type>, abi: Abi) -> String {
     match ty {
-        syn::Type::Ptr(p) => format!("*{}{}", if p.mutability.is_some() { "mut " } else { "const " }, spelled(&p.elem, aliases)),
+        syn::Type::Ptr(p) => format!("*{}{}", if p.mutability.is_some() { "mut " } else { "const " }, spelled(&p.elem, aliases, abi)),
         syn::Type::Path(p) => {
             let Some(last) = p.path.segments.last() else { return String::new() };
             let name = last.ident.to_string();
@@ -65,10 +65,12 @@ fn spelled(ty: &syn::Type, aliases: &HashMap<String, syn::Type>) -> String {
                 "c_ushort" => "u16",
                 "c_int" => "i32",
                 "c_uint" => "u32",
+                "c_long" => if abi == Abi::N64 { "i64" } else { "i32" },
+                "c_ulong" => if abi == Abi::N64 { "u64" } else { "u32" },
                 "c_longlong" => "i64",
                 "c_ulonglong" => "u64",
                 _ => match aliases.get(&name) {
-                    Some(t) => return spelled(t, aliases),
+                    Some(t) => return spelled(t, aliases, abi),
                     None => return last.to_token_stream().to_string(),
                 },
             }
@@ -78,18 +80,18 @@ fn spelled(ty: &syn::Type, aliases: &HashMap<String, syn::Type>) -> String {
     }
 }
 
-fn types(sig: &syn::Signature, aliases: &HashMap<String, syn::Type>) -> String {
+fn types(sig: &syn::Signature, aliases: &HashMap<String, syn::Type>, abi: Abi) -> String {
     let params: Vec<String> = sig
         .inputs
         .iter()
         .filter_map(|a| match a {
-            syn::FnArg::Typed(t) => Some(spelled(&t.ty, aliases)),
+            syn::FnArg::Typed(t) => Some(spelled(&t.ty, aliases, abi)),
             syn::FnArg::Receiver(_) => None,
         })
         .collect();
     let result = match &sig.output {
         syn::ReturnType::Default => String::new(),
-        syn::ReturnType::Type(_, t) => spelled(t, aliases),
+        syn::ReturnType::Type(_, t) => spelled(t, aliases, abi),
     };
     format!("({}) {result}", params.join(", "))
 }
@@ -133,7 +135,7 @@ pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
                         && matches!(f.sig.output, syn::ReturnType::Default)
                         && text.matches(&format!("{}(", f.sig.ident)).count() == 1;
                     if f.sig.variadic.is_none() && !address_only {
-                        declared.insert(f.sig.ident.to_string(), types(&f.sig, &aliases));
+                        declared.insert(f.sig.ident.to_string(), types(&f.sig, &aliases, abi));
                     }
                 }
                 syn::ForeignItem::Static(s) => statics.push(s.ident.to_string()),
@@ -151,7 +153,7 @@ pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
         .context("unit defines no routine")?;
     let pointers = routine.sig.inputs.iter().map(|a| matches!(a, syn::FnArg::Typed(t) if matches!(*t.ty, syn::Type::Ptr(_)))).collect();
     let signed = routine.sig.inputs.iter().filter_map(|a| match a {
-        syn::FnArg::Typed(t) => Some(matches!(spelled(&t.ty, &aliases).as_str(), "i8" | "i16")),
+        syn::FnArg::Typed(t) => Some(matches!(spelled(&t.ty, &aliases, abi).as_str(), "i8" | "i16")),
         syn::FnArg::Receiver(_) => None,
     });
     let signed = signed.collect();
@@ -161,7 +163,7 @@ pub fn parse(text: &str, abi: Abi) -> Result<Unit> {
         pointers,
         signed,
         externs,
-        defined: types(&routine.sig, &aliases),
+        defined: types(&routine.sig, &aliases, abi),
         declared,
         statics,
     })
@@ -184,6 +186,19 @@ mod tests {
         assert_eq!(disagreements(&[&callee, &calling])[1], Some("f"));
         for (decl, wrong) in [("a: i8", Some("f")), ("a: uchar", None), ("a: u8", None), ("...", None)] {
             assert_eq!(disagreements(&[&callee, &caller(decl)])[1], wrong, "{decl}");
+        }
+    }
+
+    #[test]
+    fn c_long_has_the_selected_abis_width_in_declarations() {
+        let definition = "#[no_mangle]\npub unsafe extern \"C\" fn f(p: *mut core::ffi::c_ulong) -> core::ffi::c_long { 0 }";
+        for (abi, signed, unsigned, wrong) in [(Abi::N64, "i64", "u64", "i32"), (Abi::O32, "i32", "u32", "i64")] {
+            let callee = parse(definition, abi).unwrap();
+            let caller = |ret| parse(&format!(
+                "extern \"C\" {{ fn f(p: *mut {unsigned}) -> {ret}; }}\n#[no_mangle]\npub unsafe extern \"C\" fn g() {{ f(core::ptr::null_mut()); }}",
+            ), abi).unwrap();
+            assert_eq!(disagreements(&[&callee, &caller(signed)])[1], None);
+            assert_eq!(disagreements(&[&callee, &caller(wrong)])[1], Some("f"));
         }
     }
 
