@@ -23,7 +23,7 @@ pub struct Rules {
     pub cp0: Cp0,
     pub access64: Option<Access64>,
     pub device_memory: Option<DeviceMemory>,
-    /// Routine start to the access widths it has unaligned instructions for.
+    /// Routine start to the access widths it has unaligned instruction pairs for.
     pub unaligned: BTreeMap<u64, Vec<u32>>,
     pub attributes: Vec<Attributes>,
     /// `[[struct]]` rules are read but not applied yet.

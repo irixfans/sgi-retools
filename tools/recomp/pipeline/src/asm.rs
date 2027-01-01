@@ -65,13 +65,25 @@ pub fn fall_through_alias_jumps(code: &mut [u8], base: u64) -> Vec<u64> {
     patched
 }
 
-/// The `[unaligned]` rules: the routines with `lwl`, `ldl` and the like, whose pointers Ghidra shows as ordinary ones.
+/// The `[unaligned]` rules: the routines with `lwl`/`lwr` and the like in pairs, which Ghidra shows as one ordinary
+/// access. It shows one without its partner as an access of the aligned word, so that needs no rule.
 pub fn unaligned_rules(image: &Image, routines: &[(u64, u64)]) -> String {
     let mut out = "\n[unaligned]\n".to_owned();
     for &(address, size) in routines {
-        let has = |ops: &[u32]| (0..size / 4).filter_map(|i| image.word(address + 4 * i)).any(|w| ops.contains(&fields(w).0));
-        // lwl, lwr, swl, swr; then ldl, ldr, sdl, sdr
-        let widths: Vec<u32> = [(32, [0x22, 0x26, 0x2a, 0x2e]), (64, [0x1a, 0x1b, 0x2c, 0x2d])].iter().filter(|(_, ops)| has(ops)).map(|w| w.0).collect();
+        let words: Vec<u32> = (0..size / 4).filter_map(|i| image.word(address + 4 * i)).collect();
+        // the two halves name the first and last byte through the same registers
+        let paired = |left: u32, right: u32, last: u16| {
+            let half = |op: u32| words.iter().filter(move |&&w| fields(w).0 == op);
+            half(left).any(|&l| half(right).any(|&r| (l ^ r) & 0x03ff_0000 == 0 && (r as u16).wrapping_sub(l as u16) == last))
+        };
+        let mut widths = Vec::new();
+        // lwl, lwr or swl, swr; then ldl, ldr or sdl, sdr
+        if paired(0x22, 0x26, 3) || paired(0x2a, 0x2e, 3) {
+            widths.push(32);
+        }
+        if paired(0x1a, 0x1b, 7) || paired(0x2c, 0x2d, 7) {
+            widths.push(64);
+        }
         if !widths.is_empty() {
             out += &format!("\"{address:#x}\" = {widths:?}\n");
         }
@@ -534,12 +546,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn routines_with_unaligned_instructions_are_listed_with_their_widths() {
-        // ldl v0,0(a0); ldr v0,7(a0) | swr v0,3(a1) | ld v0,0(a0)
-        let words: [u32; 4] = [0x6882_0000, 0x6c82_0007, 0xb8a2_0003, 0xdc82_0000];
+    fn routines_with_left_and_right_pairs_are_listed_with_their_widths() {
+        // ldl v0,0(a0); ldr v0,7(a0) | swr v0,3(a1) | swl v0,-4(a1); ld v0,0(a0); swr v0,-1(a1) | lwl v0,0(a0); lwr v1,3(a0)
+        let words: [u32; 8] = [0x6882_0000, 0x6c82_0007, 0xb8a2_0003, 0xa8a2_fffc, 0xdc82_0000, 0xb8a2_ffff, 0x8882_0000, 0x9883_0003];
         let image = Image { spans: vec![(0x1000, words.iter().flat_map(|w| w.to_be_bytes()).collect())] };
-        let rules = unaligned_rules(&image, &[(0x1000, 8), (0x1008, 4), (0x100c, 4)]);
-        assert_eq!(rules, "\n[unaligned]\n\"0x1000\" = [64]\n\"0x1008\" = [32]\n");
+        let rules = unaligned_rules(&image, &[(0x1000, 8), (0x1008, 4), (0x100c, 12), (0x1018, 8)]);
+        assert_eq!(rules, "\n[unaligned]\n\"0x1000\" = [64]\n\"0x100c\" = [32]\n");
     }
 
     #[test]

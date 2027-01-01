@@ -75,7 +75,7 @@ write = "recomp_rt::store64"         # fn(*mut u64, u64)
 path = "prom_rt::bus"                # read8..read64(*const uN) -> uN, write8..write64(*mut uN, uN)
 types = ["ax_port"]                  # structure names as the types file declares them
 
-[unaligned]                          # routine start = access widths (bits) it has unaligned instructions for
+[unaligned]                          # routine start = access widths (bits) it has unaligned instruction pairs for
 "0xc0000000130e5e74" = [64]
 
 [[attributes]]                       # first entry whose range holds the routine's address wins; none means no attribute
