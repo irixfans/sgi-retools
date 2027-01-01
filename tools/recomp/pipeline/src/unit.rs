@@ -657,8 +657,9 @@ pub fn unsigned_chars(c: &str, code: &[u32]) -> String {
         let declares = matches!(before.chars().last(), None | Some(' ' | '(' | ',' | '\n'))
             && name > 0
             && matches!(after[5 + name..].chars().next(), Some(';' | ',' | ')'));
+        let dereferences = before.ends_with("*(") && after[5..].starts_with("*)");
         out.push_str(before);
-        out.push_str(if declares { "byte " } else { "char " });
+        out.push_str(if declares || dereferences { "byte " } else { "char " });
         rest = &after[5..];
     }
     out.push_str(rest);
@@ -1371,6 +1372,10 @@ mod tests {
         assert_eq!(unsigned_chars(c, &[0x0002_1603]), c);
         assert_eq!(unsigned_chars("x = (ulong)(char)a0;", &[0x9246_0000]), "x = (ulong)(byte)a0;");
         assert_eq!(unsigned_chars("x = (short)(char)a0;", &[0x9246_0000]), "x = (short)(byte)a0;");
+        let compare = "  char saved;\n  saved = *(char *)p;\n  return *(char *)q == saved;";
+        let unsigned_compare = "  byte saved;\n  saved = *(byte *)p;\n  return *(byte *)q == saved;";
+        assert_eq!(unsigned_chars(compare, &[0x9246_0000]), unsigned_compare);
+        assert_eq!(unsigned_chars(compare, &[0x8082_0000]), compare);
         // dsra32 by 24 extends the byte through all 64 bits
         assert_eq!(unsigned_chars(c, &[0x0006_363f]), c);
     }
