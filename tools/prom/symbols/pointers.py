@@ -1,18 +1,19 @@
 """Pointers an image stores in its own data: words that hold the address of a routine or of a data row, which a link
 step that moves code has to rewrite. A word is a candidate when it is not an instruction, is spelled as an address
 of the image's kind (kseg0 or kseg1 in a 32-bit unit; the unit's own, xkphys or sign-extended spelling in a 64-bit
-one) and lands on a routine start or inside a data row. It is sure only with evidence beyond the value: it sits in a
+one) and lands on a routine start, an instruction inside a routine or inside a data row. It is sure only with evidence beyond the value: it sits in a
 table (three or more candidates a constant stride apart, aiming at the same kind of thing), or code loads it from its
 address, or through a pointer that steps along its table, and calls, jumps or loads and stores through the result, or code loads
 it from its address and its value is exactly a routine start, or it is an 8-byte word that spells a routine start in the unit's own
 high word. Everything else is listed as doubtful, with what is
-missing. A value that lands on an instruction inside a routine is a candidate too, a label until the code map enters it.
+missing. A value that lands on an instruction inside a routine is a candidate too, a label until the code map enters it,
+whether or not the walk from the routine's entry reaches it: a relink moves it either way.
 A word inside a routine's range that no instruction reaches (a literal pool) is a candidate only when code
 loads it."""
 from bisect import bisect
 from collections import defaultdict
 
-from . import data_span, jumptables, prepare, settle, units, zerofill
+from . import binary, data_span, jumptables, prepare, settle, units, zerofill
 from .abi import effect
 from .binary import M64, MASK32, _ALU, _SHIFTS, _sx32
 from .bounds import _simm
@@ -227,7 +228,8 @@ def _records(order, cands, table):
     return out
 
 
-def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, entered=None, dispatched=None):
+def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, entered=None, dispatched=None,
+         unreached=True):
     """(rows, left) for an analysed image and its code document: the sorted pointer rows, and counts of the words left
     out because they aim inside a routine but at no instruction of it ({'inside a routine': n}). only is one settled
     Image to read instead of the image's units. With a list as fresh, a word that aims at the unit's data outside every data
@@ -236,7 +238,7 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
     each entry, aimed at a routine start or, as a label, inside the
     routine; with a list as tables, each one's (segment, address, size, width) is added to it. With a set as entered,
     each value that code calls or jumps through is added to it, and with a set as dispatched each slot's value of a
-    table that mostly holds routine starts."""
+    table that mostly holds routine starts. unreached false leaves out the labels no walk reaches, which prove no entry."""
     rows, left = [], defaultdict(int)
     if only:
         ready = [(only.unit, only)]
@@ -282,7 +284,7 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
                     entry.setdefault(t['address'] - img.base + k * t['width'] + low, (k, t, s, v & (1 << 8 * (t['width'] - low)) - 1, to))
                 if tables is not None:
                     tables.append((seg, t['address'], t['count'] * t['width'], t['width']))
-        cands, extra = {}, set()      # extra: the candidates that aim into the zero-filled region
+        cands, extra, wild = {}, set(), set()     # extra: aim into the zero-filled region; wild: at labels no walk reaches
         for i in range(0, len(img.words) - step + 1, step):
             if 4 * i in entry:
                 continue
@@ -296,26 +298,45 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
                 off = img.locate(v) if v > 0x10000 and _spelled(img, v, wide) else None
                 if off is None or not any(s < off < s + z for s, z in funcs):
                     continue
-                if off % 4 or off // 4 not in executed:
+                if off % 4 or off // 4 not in executed and not (unreached and binary.is_insn(img.words[off // 4])):
                     left['inside a routine'] += 1
                     continue
+                if off // 4 not in executed:
+                    wild.add(4 * i)
                 hit = 'routine', img.base + off, img.base + off, False
             if not pool[i] or img.base + 4 * i in loads:      # a word among the instructions counts only when code loads it
                 cands[4 * i] = (_value(img, i, wide), *hit[:3], hit[3])
-        order = sorted(cands)
-        # labels only add evidence: what the routine starts alone show still holds
-        plain = {o: c for o, c in cands.items() if o not in extra and (c[1] != 'routine' or c[2] - img.base in starts)}
-        first_table = _tables(sorted(plain), plain, width)
-        known = {o: c for o, c in cands.items() if o not in extra}         # and so do values into bss
-        table = {**_tables(order, cands, width), **first_table, **_tables(sorted(known), known, width)}
-        # a switch table's entries are not candidates, but pointers after one still share its table or record
-        joined = {**known, **{o: (v, 'routine', to, to, False) for o, (_, _, _, v, to) in entry.items()}}
-        for o, r in _tables(sorted(joined), joined, width).items():
-            if o in cands:
+        def evidence(cands):
+            order = sorted(cands)
+            # labels only add evidence: what the routine starts alone show still holds
+            plain = {o: c for o, c in cands.items() if o not in extra and (c[1] != 'routine' or c[2] - img.base in starts)}
+            first_table = _tables(sorted(plain), plain, width)
+            known = {o: c for o, c in cands.items() if o not in extra}         # and so do values into bss
+            table = {**_tables(order, cands, width), **first_table, **_tables(sorted(known), known, width)}
+            # a switch table's entries are not candidates, but pointers after one still share its table or record
+            joined = {**known, **{o: (v, 'routine', to, to, False) for o, (_, _, _, v, to) in entry.items()}}
+            for o, r in _tables(sorted(joined), joined, width).items():
+                if o in cands:
+                    table.setdefault(o, r)
+            rowless = {o: c for o, c in cands.items() if c[1] != 'data' or o in extra}      # and what holds with no data rows
+            for o, r in _tables(sorted(rowless), rowless, width).items():
                 table.setdefault(o, r)
-        rowless = {o: c for o, c in cands.items() if c[1] != 'data' or o in extra}      # and what holds with no data rows
-        for o, r in _tables(sorted(rowless), rowless, width).items():
-            table.setdefault(o, r)
+            records = {**_records(sorted(plain), plain, first_table), **_records(order, cands, table)}
+            # a table's label still holds a record together: a start beside it stays sure though no routine begins there
+            computed = [(s, s + z) for s, z in funcs if any(w >> 26 == 0 and w & 63 == 8 and w >> 21 & 31 != 31 for w in img.words[s // 4:(s + z) // 4])]
+            held = {o: c for o, c in cands.items() if o in plain or o in table and c[1] == 'routine' and not any(s < c[2] - img.base < e for s, e in computed)}
+            for o, r in _records(sorted(held), held, _tables(sorted(held), held, width)).items():
+                if o in plain:
+                    records.setdefault(o, r)
+            for o, r in _records(sorted(joined), joined, {o: t for o, t in table.items() if o in cands}).items():
+                if o in cands:
+                    records.setdefault(o, r)
+            return table, records
+        order = sorted(cands)
+        table, records = evidence(cands)
+        if wild:        # labels no walk reaches add evidence and take none away
+            seen = evidence({o: c for o, c in cands.items() if o not in wild})
+            table, records = {**table, **seen[0]}, {**records, **seen[1]}
         walked = {}     # a table walked by a stepping pointer: its entries from the first word up to the first that is no pointer
         for key, evs in used.items():
             if isinstance(key, tuple) and evs:
@@ -324,16 +345,6 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
                     if o not in cands:
                         break
                     walked.setdefault(o, (at, key[1], key[2]))
-        records = {**_records(sorted(plain), plain, first_table), **_records(order, cands, table)}
-        # a table's label still holds a record together: a start beside it stays sure though no routine begins there
-        computed = [(s, s + z) for s, z in funcs if any(w >> 26 == 0 and w & 63 == 8 and w >> 21 & 31 != 31 for w in img.words[s // 4:(s + z) // 4])]
-        held = {o: c for o, c in cands.items() if o in plain or o in table and c[1] == 'routine' and not any(s < c[2] - img.base < e for s, e in computed)}
-        for o, r in _records(sorted(held), held, _tables(sorted(held), held, width)).items():
-            if o in plain:
-                records.setdefault(o, r)
-        for o, r in _records(sorted(joined), joined, {o: t for o, t in table.items() if o in cands}).items():
-            if o in cands:
-                records.setdefault(o, r)
         if dispatched is not None:      # a table that mostly holds routine starts may dispatch through its other slots
             runs = defaultdict(list)
             for o in order:

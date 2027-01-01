@@ -336,7 +336,7 @@ def enter_pointed(an, img, funcs, segment, alone=False):
     fresh = binary.Image(img.unit, img.alone)      # find marks switch tables on the Image it reads
     fresh.siblings, fresh.links = img.siblings, img.links
     entered, dispatched = set(), set()
-    rows, _ = pointers.find(an, doc, alone, only=fresh, entered=entered, dispatched=dispatched)
+    rows, _ = pointers.find(an, doc, alone, only=fresh, entered=entered, dispatched=dispatched, unreached=False)
     out, words = {f.start: f for f in funcs}, img.words
     tabled = {img.locate(v) for v in dispatched}
     entered = {img.locate(v) for v in entered}

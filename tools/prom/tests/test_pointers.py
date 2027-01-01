@@ -258,6 +258,26 @@ class Pointers(unittest.TestCase):
         rows = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.pointers.json'])
         self.assertTrue(next(r for r in rows if int(r['address'], 16) == BASE + at['recs'])['sure'])
 
+    def test_a_table_of_case_blocks_no_walk_reaches_is_sure_labels(self):
+        items = [*main_calling('sw', 'a', 'b'), ('label', 'a'), *push(), *pop(), ('label', 'b'), *push(), *pop(), ('label', 'sw'), *push(), T0 << 21 | 8, NOP, ('label', 'x'), addiu(T0, T0, 1), ('b', 'out'), NOP,
+                 ('label', 'y'), addiu(T0, T0, 2), ('b', 'out'), NOP, ('label', 'z'), addiu(T0, T0, 3), ('label', 'out'), *pop(),
+                 *[NOP] * 8, ('label', 'table'), ('word', 'x'), ('word', 'y'), ('word', 'z'), 0]
+        data, at = assemble(items)
+        rows = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.pointers.json'])
+        got = [(r['sure'], r['target_kind'], r['target_row']) for r in rows if int(r['address'], 16) >= BASE + at['table']]
+        self.assertEqual(got, [(True, 'label', hex(BASE + at['sw']))] * 3)
+
+    def test_labels_no_walk_reaches_leave_a_record_of_starts_sure(self):
+        items = [*main_calling('a', 'b', 'sw'), ('label', 'a'), *push(), *pop(), ('label', 'b'), *push(), *pop(),
+                 ('label', 'sw'), *push(), ('bnez', T0, 'l1'), NOP, ('bnez', T1, 'l2'), NOP, T0 << 21 | 8, NOP,
+                 ('label', 'x1'), addiu(T0, T0, 1), ('b', 'out'), NOP, ('label', 'x2'), addiu(T0, T0, 2), ('b', 'out'), NOP,
+                 ('label', 'l1'), addiu(T0, T0, 3), ('b', 'out'), NOP, ('label', 'l2'), addiu(T0, T0, 4), ('label', 'out'), *pop(), *[NOP] * 8,
+                 ('label', 'recs'), ('word', 'l1'), 0, ('word', 'x1'), 0, ('word', 'l2'), 0, ('word', 'x2'), 0, 0, 0, 0, ('word', 'a'), 0, ('word', 'b'), 0]
+        data, at = assemble(items)
+        rows = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.pointers.json'])
+        sure = {int(r['address'], 16) - BASE - at['recs']: r['sure'] for r in rows}
+        self.assertEqual((sure[44], sure[52]), (True, True))
+
     def test_no_instruction_is_listed_and_every_row_validates(self):
         validate_pointers(self.rows)
         self.assertEqual([r for r in self.rows if int(r['address'], 16) < BASE + self.at['table'] and not r['in_code']], [])
