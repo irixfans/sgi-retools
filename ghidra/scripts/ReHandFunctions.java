@@ -68,6 +68,9 @@ public class ReHandFunctions extends GhidraScript {
                     println("ReHandFunctions: dropped " + f.getName() + " at " + f.getEntryPoint() + ", it overlaps " + name);
                     dropped++;
                 }
+                // Ghidra removes a function's thunks with it, and a curated routine may be one.
+                Address[] thunks = f.getFunctionThunkAddresses(false);
+                if (thunks != null) for (Address thunk : thunks) getFunctionAt(thunk).setThunkedFunction(null);
                 currentProgram.getFunctionManager().removeFunction(f.getEntryPoint());
             }
             try {

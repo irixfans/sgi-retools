@@ -21,11 +21,11 @@ if ! grep -q 'dispatch jr at .*: 3 entries' "$dir/headless.txt"; then
 fi
 
 cp "$here/SharedReturn.java" "$here/../ReHandFunctions.java" "$dir/scripts/"
-# override NAME JUMP TARGET WANT: what becomes of NAME.bin's jump to an automatic function, with NAME.json curated
+# override NAME JUMP TARGET WANT [THUNK]: what becomes of NAME.bin's jump to an automatic function, with NAME.json curated
 override() {
     analyzeHeadless "$dir" p -import "$dir/$1.bin" -loader BinaryLoader -loader-baseAddr 0x88000000 \
         -processor MIPS:BE:32:default -noanalysis -scriptPath "$dir/scripts" -preScript ReHandFunctions.java "$dir/$1.json" \
-        -preScript SharedReturn.java "$2" "$3" -postScript ReHandFunctions.java "$dir/$1.json" restore \
+        -preScript SharedReturn.java "$2" "$3" ${5:-} -postScript ReHandFunctions.java "$dir/$1.json" restore \
         -postScript SharedReturn.java check "$2" -deleteProject > "$dir/headless.txt" 2>&1 || { tail -40 "$dir/headless.txt" >&2; exit 1; }
     if ! grep -q "SharedReturn: override $4" "$dir/headless.txt"; then
         echo "$1: the jump is not $4" >&2
@@ -45,5 +45,14 @@ override tail 0 8 NONE
 { cat "$dir/shared.bin"; printf '\016\000\000\002\000\000\000\000\003\340\000\010\000\000\000\000'; } > "$dir/called.bin"
 printf '[{"entry":"0x88000000","end":"0x88000008","name":"jumper"},{"entry":"0x88000010","end":"0x88000020","name":"caller"}]' > "$dir/called.json"
 override called 0 8 CALL_RETURN
+
+# dropping an automatic function leaves the curated one that is its thunk
+cp "$dir/called.bin" "$dir/thunk.bin"
+printf '[{"entry":"0x88000010","end":"0x88000020","name":"thunk"},{"entry":"0x88000000","end":"0x88000010","name":"outer"}]' > "$dir/thunk.json"
+override thunk 0 8 NONE 0x10
+if ! grep -q 'SharedReturn: function thunk' "$dir/headless.txt"; then
+    grep -E 'SharedReturn|ReHandFunctions|SCRIPT ERROR' "$dir/headless.txt" >&2
+    exit 1
+fi
 
 echo ok
