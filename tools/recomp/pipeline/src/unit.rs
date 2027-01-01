@@ -350,9 +350,11 @@ fn array_words(c: &str, globals: &[Global]) -> String {
 
 /// A call through a data pointer needs it to be a pointer to code. `data` are the names declared as one.
 fn called_data(c: &str, data: &BTreeSet<&str>) -> String {
-    let mut parts = c.split("(*");
-    let mut out = parts.next().unwrap_or_default().to_owned();
-    for part in parts {
+    let mut out = String::with_capacity(c.len());
+    let mut copied = 0;
+    for (start, _) in c.match_indices("(*") {
+        let operand = start + 2;
+        let part = &c[operand..];
         let end = part.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).unwrap_or(part.len());
         let (name, tail) = part.split_at(end);
         let after = match tail.strip_prefix('[') {
@@ -362,13 +364,12 @@ fn called_data(c: &str, data: &BTreeSet<&str>) -> String {
         let parameter = [",", ")"].iter().any(|next| c.contains(&format!("void *{name}{next}")));
         let called = after.strip_prefix(')').is_some_and(|rest| rest.trim_start().starts_with('('));
         if called && (data.contains(name) || parameter) {
-            let index = &tail[..tail.len() - after.len()];
-            out.push_str(&format!("(*(code *){name}{index}{after}"));
-        } else {
-            out.push_str("(*");
-            out.push_str(part);
+            out.push_str(&c[copied..operand]);
+            out.push_str("(code *)");
+            copied = operand;
         }
     }
+    out.push_str(&c[copied..]);
     out
 }
 
@@ -1223,9 +1224,10 @@ mod tests {
         let signatures = BTreeMap::new();
         let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 4 };
         let globals = [global("table", "0x81000000", "pointer[8]", 32), global("hook", "0x81000100", "undefined *", 4)];
-        let c = "void me(void *a1) { (*a1)(1); (*hook)(); x = (*table[i + 1])(); (*(code *)b)(); (*other)(); (*table[0xe])\n      (1); }";
+        let c = "void me(void *a1) { (*a1)(1); (*hook)(); x = (*table[i + 1])(); (*(code *)b)(); (*other)(); (*table[0xe])\n      (1); (*table[2])(*(int *)p); }";
         let unit = build(&ctx, "me", c, &globals, &[]);
         assert!(unit.contains("(*(code *)a1)(1); (*(code *)hook)(); x = (*(code *)table[i + 1])(); (*(code *)b)(); (*other)(); (*(code *)table[0xe])\n      (1);"));
+        assert!(unit.contains("(*(code *)table[2])(*(int *)p);"));
     }
 
     #[test]
