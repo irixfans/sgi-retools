@@ -69,7 +69,7 @@ fn image(abi: Abi, code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<
     let map: CodeMap = serde_json::from_str(code_map).context("code map")?;
     let mut uses: HashMap<&str, usize> = HashMap::new();
     map.functions.iter().filter_map(|f| f.name.as_deref()).for_each(|n| *uses.entry(n).or_default() += 1);
-    let (mut routines, mut names, mut tails) = (HashMap::new(), HashMap::new(), Vec::new());
+    let (mut routines, mut names, mut tails, mut strlen) = (HashMap::new(), HashMap::new(), Vec::new(), Vec::new());
     for f in &map.functions {
         let at = hex(f.link_address.as_ref().unwrap_or(&f.address.address))?;
         let address = loaded(&segments, canonical(abi, at));
@@ -86,11 +86,14 @@ fn image(abi: Abi, code_map: &str, mut segments: Vec<(u64, Vec<u8>)>) -> Result<
             Some(n) => format!("{n}_{at:x}"),
             None => format!("fn_{at:x}"),
         };
+        if f.name.as_deref() == Some("strlen") {
+            strlen.push(address);
+        }
         routines.insert(name.clone(), (address, hex(&f.size)?));
         names.insert(address, name);
     }
     let gp = if abi == Abi::N64 { emu::global_pointer(&segments) } else { 0 };
-    Ok(Image { abi, segments, routines, names, tails, recorded: HashMap::new(), indirect: HashMap::new(), cpu: Mips64CpuModel::R10000, little: false, gp, trace: false })
+    Ok(Image { abi, segments, routines, names, tails, recorded: HashMap::new(), indirect: HashMap::new(), strlen, cpu: Mips64CpuModel::R10000, little: false, gp, trace: false })
 }
 
 /// Each loaded routine's address and bytes, a line apiece.
