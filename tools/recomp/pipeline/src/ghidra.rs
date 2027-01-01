@@ -243,14 +243,24 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     let mut applied = BTreeSet::new();
     let pair_names: BTreeSet<String> = facts.routines.iter().filter(|r| pairs.contains(&r.address)).map(|r| r.name.clone()).collect();
     args.extend(pair_names.iter().flat_map(|n| ["--return-pair".to_string(), n.clone()]));
+    let mut result_roots: BTreeSet<u64> = facts.routines.iter()
+        .filter(|r| r.prototype.as_deref().is_some_and(|p| !is_void(p)))
+        .map(|r| r.address).collect();
+    let mut first = true;
     let (file, export) = loop {
         let shown = re_run(paths, &args)?;
         let file = shown.lines().last().context("ghidra-export named no output file")?.to_string();
         let export: Export = serde_json::from_str(&std::fs::read_to_string(paths.work.join(&file))?)?;
-        let lost = lost_results(&export);
-        let mut rules: Vec<[String; 2]> = lost.iter().map(|n| ["--return-type".into(), format!("{n}:{value}")]).collect();
-        let mut voids = returned_voids(&export, &returned)?;
-        for f in export.functions.iter().filter(|f| lost.contains(&f.name)) {
+        let missing = lost_results(&export);
+        if first {
+            result_roots.extend(export.functions.iter()
+                .filter(|f| missing.contains(&f.name))
+                .filter_map(|f| parse_hex(&f.address).ok()));
+            first = false;
+        }
+        let mut rules: Vec<[String; 2]> = missing.iter().map(|n| ["--return-type".into(), format!("{n}:{value}")]).collect();
+        let mut voids = returned_voids(&export, &returned, &result_roots)?;
+        for f in export.functions.iter().filter(|f| missing.contains(&f.name)) {
             voids.insert(parse_hex(&f.address)?, f.name.clone());
         }
         rules.extend(voids.values().map(|name| ["--return-type".into(), format!("{name}:{value}")]));
@@ -418,16 +428,29 @@ fn lost_results(export: &Export) -> Vec<String> {
         .collect()
 }
 
-/// The void routines, by address and name, that one of the `returned` calls makes the result of a routine that has one.
-fn returned_voids(export: &Export, returned: &BTreeSet<(u64, u64)>) -> Result<BTreeMap<u64, String>> {
+/// Follow returned values from routines whose results are declared or used before inference.
+fn returned_voids(export: &Export, returned: &BTreeSet<(u64, u64)>, roots: &BTreeSet<u64>) -> Result<BTreeMap<u64, String>> {
     let mut void = BTreeMap::new();
     for f in &export.functions {
         if let Some(head) = f.c.as_deref().and_then(header) {
             void.insert(parse_hex(&f.address)?, (is_void(&head), &f.name));
         }
     }
-    let lost = returned.iter().filter(|(caller, _)| void.get(caller).is_some_and(|c| !c.0));
-    Ok(lost.filter_map(|(_, callee)| void.get(callee).filter(|c| c.0).map(|c| (*callee, c.1.clone()))).collect())
+    let returns_value = |address: &u64| void.get(address).is_some_and(|(is_void, _)| !is_void);
+    let mut needed = roots.clone();
+    loop {
+        let before = needed.len();
+        for (caller, callee) in returned {
+            if needed.contains(caller) && returns_value(caller) {
+                needed.insert(*callee);
+            }
+        }
+        if needed.len() == before {
+            break;
+        }
+    }
+    Ok(returned.iter().filter(|(caller, _)| needed.contains(caller) && returns_value(caller))
+        .filter_map(|(_, callee)| void.get(callee).filter(|c| c.0).map(|c| (*callee, c.1.clone()))).collect())
 }
 
 /// Gives a void prototype a result; one that is applied would undo a `--return-type` rule.
@@ -604,16 +627,22 @@ mod tests {
     }
 
     #[test]
-    fn a_void_routine_whose_result_is_returned_gets_one() {
-        let export: Export = serde_json::from_value(json!({"functions": [
+    fn a_forwarded_result_needs_a_caller_whose_result_is_observed() {
+        let mut export: Export = serde_json::from_value(json!({"functions": [
             {"address": "0x10", "name": "save", "c": "int save(void)\n{\n}\n"},
             {"address": "0x20", "name": "quiet", "c": "void quiet(void)\n{\n}\n"},
             {"address": "0x30", "name": "crash", "c": "void crash(void)\n{\n}\n"},
             {"address": "0x40", "name": "find", "c": "void * find(void)\n{\n}\n"},
+            {"address": "0x50", "name": "cleanup", "c": "int cleanup(void)\n{\n}\n"},
+            {"address": "0x60", "name": "release", "c": "void release(void)\n{\n}\n"},
+            {"address": "0x70", "name": "nested", "c": "void nested(void)\n{\n}\n"},
         ]}))
         .unwrap();
-        let voids = returned_voids(&export, &BTreeSet::from([(0x10, 0x30), (0x10, 0x40), (0x20, 0x20)])).unwrap();
-        assert_eq!(voids, BTreeMap::from([(0x30, "crash".to_owned())]));
+        let edges = BTreeSet::from([(0x10, 0x30), (0x10, 0x40), (0x20, 0x20), (0x30, 0x70), (0x50, 0x60)]);
+        let roots = BTreeSet::from([0x10]);
+        assert_eq!(returned_voids(&export, &edges, &roots).unwrap(), BTreeMap::from([(0x30, "crash".to_owned())]));
+        export.functions[2].c = Some("int crash(void)\n{\n}\n".into());
+        assert_eq!(returned_voids(&export, &edges, &roots).unwrap(), BTreeMap::from([(0x70, "nested".to_owned())]));
         let mut spec = json!({"prototypes": [{"address": "0x30", "prototype": "void crash(void)"}, {"address": "0x20", "prototype": "void quiet(void)"}]});
         give_result(&mut spec, 0x30, "undefined4");
         assert_eq!(spec["prototypes"][0]["prototype"], "undefined4 crash(void)");
