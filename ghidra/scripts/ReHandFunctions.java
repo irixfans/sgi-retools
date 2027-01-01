@@ -23,6 +23,7 @@ import ghidra.program.model.listing.FlowOverride;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.lang.Register;
+import ghidra.program.model.pcode.PcodeOp;
 import ghidra.program.model.scalar.Scalar;
 import ghidra.program.model.symbol.FlowType;
 import ghidra.program.model.symbol.Reference;
@@ -111,10 +112,23 @@ public class ReHandFunctions extends GhidraScript {
                 continue;
             }
             FlowType flow = i.getFlowType();
-            if (i.getFlowOverride() != FlowOverride.NONE || !flow.isJump() || flow.isConditional() || flow.isComputed()) continue;
+            if (i.getFlowOverride() != FlowOverride.NONE || !flow.isJump() || flow.isComputed()) continue;
             Function from = getFunctionContaining(i.getAddress());
-            if (routine && from != null && !target.equals(from)) i.setFlowOverride(FlowOverride.CALL_RETURN);
+            if (routine && from != null && !target.equals(from) && (!flow.isConditional() || branchesFirst(i, target.getEntryPoint()))) {
+                i.setFlowOverride(FlowOverride.CALL_RETURN);
+            }
         }
+    }
+
+    // A branch-likely can first branch around its delay slot. An override would replace that skip.
+    private boolean branchesFirst(Instruction i, Address target) {
+        for (PcodeOp op : i.getPcode()) {
+            switch (op.getOpcode()) {
+                case PcodeOp.CBRANCH: return target.equals(op.getInput(0).getAddress());
+                case PcodeOp.BRANCH, PcodeOp.BRANCHIND, PcodeOp.CALL, PcodeOp.CALLIND, PcodeOp.RETURN: return false;
+            }
+        }
+        return false;
     }
 
     // Hand-written code with no stack copies ra to another register before its first call and returns with a

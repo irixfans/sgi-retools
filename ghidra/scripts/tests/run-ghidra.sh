@@ -47,6 +47,19 @@ override tail 0 8 NONE
 printf '[{"entry":"0x88000000","end":"0x88000008","name":"jumper"},{"entry":"0x88000010","end":"0x88000020","name":"caller"}]' > "$dir/called.json"
 override called 0 8 CALL_RETURN
 
+# bnez a0,tail; nop; bnezl a1,tail; li v1,3; jr ra; li v0,1; tail: jr ra; li v0,2
+printf '\024\200\000\005\000\000\000\000\124\240\000\003\044\003\000\003\003\340\000\010\044\002\000\001\003\340\000\010\044\002\000\002' > "$dir/conditional.bin"
+printf '[{"entry":"0x88000000","end":"0x88000018","name":"outer"},{"entry":"0x88000018","end":"0x88000020","name":"tail"}]' > "$dir/conditional.json"
+analyzeHeadless "$dir" p -import "$dir/conditional.bin" -loader BinaryLoader -loader-baseAddr 0x88000000 \
+    -processor MIPS:BE:32:default -noanalysis -scriptPath "$dir/scripts" -preScript ReHandFunctions.java "$dir/conditional.json" \
+    -postScript ReHandFunctions.java "$dir/conditional.json" restore \
+    -postScript SharedReturn.java check 0 -postScript SharedReturn.java check 8 \
+    -deleteProject > "$dir/headless.txt" 2>&1 || { tail -40 "$dir/headless.txt" >&2; exit 1; }
+if [ "$(sed -n 's/.*SharedReturn: override \([A-Z_]*\).*/\1/p' "$dir/headless.txt" | paste -sd ' ' -)" != 'CALL_RETURN NONE' ]; then
+    grep -E 'SharedReturn|ReHandFunctions|SCRIPT ERROR' "$dir/headless.txt" >&2
+    exit 1
+fi
+
 # dropping an automatic function leaves the curated one that is its thunk
 cp "$dir/called.bin" "$dir/thunk.bin"
 printf '[{"entry":"0x88000010","end":"0x88000020","name":"thunk"},{"entry":"0x88000000","end":"0x88000010","name":"outer"}]' > "$dir/thunk.json"
