@@ -332,6 +332,18 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
         for o, r in _records(sorted(joined), joined, {o: t for o, t in table.items() if o in cands}).items():
             if o in cands:
                 records.setdefault(o, r)
+        if entered is not None:      # a table that mostly holds routine starts dispatches: its other slots are entries too
+            runs = defaultdict(list)
+            for o in order:
+                if cands[o][1] == 'routine':
+                    if o in table:
+                        runs['table', table[o][2], table[o][3]].append(cands[o])
+                    if o in records:
+                        runs['records', records[o][2]].append(cands[o])
+            for run in runs.values():
+                begun = [c[2] for c in run if c[2] - img.base in starts]
+                if len(set(begun)) >= MIN_TABLE and 2 * len(begun) > len(run):
+                    entered.update(c[0] for c in run)
         proof = {}
         for off in order:
             v, tk, row, _, new = cands[off]
