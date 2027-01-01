@@ -23,6 +23,8 @@ pub struct Image {
     /// Address ranges (start, exclusive end) where every access must survive decompiling.
     #[serde(default)]
     pub volatile: Vec<[String; 2]>,
+    #[serde(default)]
+    pub preserve_load_order: bool,
 }
 
 pub fn load(path: &Path) -> Result<Image> {

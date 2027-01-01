@@ -278,6 +278,19 @@ class PlanLanguage(unittest.TestCase):
             with open(os.path.join(job, 'ghidra.sh')) as f:
                 self.assertIn(' -noanalysis ', f.read())
 
+    def test_preserve_load_order_reaches_the_script_only_when_requested(self):
+        with tempfile.TemporaryDirectory() as d:
+            obj = os.path.join(d, 'obj')
+            with open(obj, 'wb') as f:
+                f.write(elf32(ge.EM_MIPS, '>'))
+            for enabled in (False, True):
+                job = os.path.join(d, str(enabled))
+                os.mkdir(job)
+                flags = ['--preserve-load-order'] if enabled else []
+                ge.prepare(['--job', job, '--decompile-all', *flags, obj])
+                with open(os.path.join(job, 'ghidra.sh')) as script:
+                    self.assertEqual('export RE_PRESERVE_LOAD_ORDER=1' in script.read(), enabled)
+
     def test_decompile_limits_reach_the_request_and_the_scripts(self):
         with tempfile.TemporaryDirectory() as d:
             obj, job = os.path.join(d, 'obj'), os.path.join(d, 'job')

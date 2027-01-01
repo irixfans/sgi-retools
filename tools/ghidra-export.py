@@ -17,6 +17,7 @@ Options (after OBJECT, a path inside the workspace):
                                           the import log or its FIT labels
   --decompile-list FILE                   one name, glob, @address or @range per line
   --decompile-all                         every function Ghidra found
+  --preserve-load-order                   keep indirect device reads in instruction order
   --decompile-timeout SECONDS             per function (default 60); a ceiling against a hung decompiler,
                                           not a limit on normal work. A function that times out is tried
                                           once more with four times as long
@@ -298,6 +299,7 @@ def parser():
     p.add_argument('--decompile-component', action='append', default=[], metavar='GLOB')
     p.add_argument('--decompile-list', metavar='FILE')
     p.add_argument('--decompile-all', action='store_true')
+    p.add_argument('--preserve-load-order', action='store_true')
     p.add_argument('--decompile-timeout', type=int, default=60)
     p.add_argument('--decompile-max-instructions', type=int, default=BUDGET_DEFAULTS['max_instructions'], metavar='N')
     p.add_argument('--decompile-max-payload', type=int, default=BUDGET_DEFAULTS['max_payload_mb'], metavar='MB')
@@ -588,6 +590,8 @@ def prepare(argv):
              # The scripts that decompile before the export (IA64Signatures) read the same limits.
              'export RE_DECOMPILE_BUDGET=%d,%d,%d' % (budget['max_instructions'], budget['max_payload_mb'],
                                                        budget['max_jumptable_entries'])]
+    if args.preserve_load_order:
+        lines.append('export RE_PRESERVE_LOAD_ORDER=1')
     heap = args.heap or (heap_for(sgi['size'] if sgi else obj.stat().st_size) if flat else None)
     if heap:
         lines.append('export GHIDRA_HEADLESS_MAXMEM=%s' % heap)
@@ -698,6 +702,7 @@ def prepare(argv):
     (job / 'plan.json').write_text(json.dumps({
         'object': str(original), 'image_sha256': sha, 'language': language or 'default (from the %s header)' % header_kind,
         'compiler_spec_requested': spec, 'relocatable': relocatable, 'exporting': exporting,
+        'preserve_load_order': args.preserve_load_order,
         'bsim': bool(args.bsim_db), 'xref': xref, 'mdebug_seeds': len(seeds), 'object_path': args.object,
         'flat': flat, 'dbg': args.dbg, 'pdb': args.pdb, 'returning': returning, 'retype_rules': rules,
         'pre_scripts': [str(s) for s in pre_scripts], 'post_scripts': [str(s) for s in post_scripts],

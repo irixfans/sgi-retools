@@ -70,6 +70,9 @@ public final class ReDecompBudget {
         // The o32 conventions for 64-bit values are ours, and their names are not C.
         options.setConventionPrint(!program.getLanguage().getProcessor().toString().equals("MIPS"));
         di.setOptions(options);
+        if ("1".equals(System.getenv("RE_PRESERVE_LOAD_ORDER"))) {
+            di.setSimplificationStyle("recompile");
+        }
         return di.openProgram(program) ? di : null;
     }
 

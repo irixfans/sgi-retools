@@ -235,6 +235,9 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
         args.push("--volatile".into());
         args.push(format!("{start}-{end}"));
     }
+    if image.preserve_load_order {
+        args.push("--preserve-load-order".into());
+    }
     // Retyping a result can expose the same loss in what that routine calls, hence more than two passes.
     let value = if image.abi == "n64" { "undefined8" } else { "undefined4" };
     let mut applied = BTreeSet::new();
