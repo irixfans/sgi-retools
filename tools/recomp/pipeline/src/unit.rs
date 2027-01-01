@@ -361,9 +361,13 @@ fn called_data(c: &str, data: &BTreeSet<&str>) -> String {
             Some(index) => index.split_once(']').map_or("", |(_, after)| after),
             None => tail,
         };
-        let parameter = [",", ")"].iter().any(|next| c.contains(&format!("void *{name}{next}")));
         let called = after.strip_prefix(')').is_some_and(|rest| rest.trim_start().starts_with('('));
-        if called && (data.contains(name) || parameter) {
+        if !called {
+            continue;
+        }
+        let parameter = [",", ")"].iter().any(|next| c.contains(&format!("void *{name}{next}")));
+        let declaration = if tail.starts_with('[') { format!("void **{name};") } else { format!("void *{name};") };
+        if data.contains(name) || parameter || c.lines().any(|line| line.trim() == declaration) {
             out.push_str(&c[copied..operand]);
             out.push_str("(code *)");
             copied = operand;
@@ -1228,6 +1232,13 @@ mod tests {
         let unit = build(&ctx, "me", c, &globals, &[]);
         assert!(unit.contains("(*(code *)a1)(1); (*(code *)hook)(); x = (*(code *)table[i + 1])(); (*(code *)b)(); (*other)(); (*(code *)table[0xe])\n      (1);"));
         assert!(unit.contains("(*(code *)table[2])(*(int *)p);"));
+    }
+
+    #[test]
+    fn calls_through_opaque_local_pointers_use_code_casts() {
+        let c = "void me(void)\n{\n  void *target;\n  void **table;\n  (*target)(1);\n  (*table[2])(*(int *)p);\n  (*table)(3);\n}";
+        let unit = called_data(c, &BTreeSet::new());
+        assert!(unit.contains("(*(code *)target)(1);\n  (*(code *)table[2])(*(int *)p);\n  (*table)(3);"));
     }
 
     #[test]
