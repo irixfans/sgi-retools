@@ -226,7 +226,7 @@ def _records(order, cands, table):
     return out
 
 
-def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, entered=None):
+def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, entered=None, dispatched=None):
     """(rows, left) for an analysed image and its code document: the sorted pointer rows, and counts of the words left
     out because they aim inside a routine but at no instruction of it ({'inside a routine': n}). only is one settled
     Image to read instead of the image's units. With a list as fresh, a word that aims at the unit's data outside every data
@@ -234,7 +234,8 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
     out ({'at no data row': n}); one into the zero-filled memory after the unit's bytes is listed as 'bss' either way, unless zeroed is False. The switch tables the routines index and jump through (jumptables.py) give a sure row for
     each entry, aimed at a routine start or, as a label, inside the
     routine; with a list as tables, each one's (segment, address, size, width) is added to it. With a set as entered,
-    each value that code calls or jumps through is added to it."""
+    each value that code calls or jumps through is added to it, and with a set as dispatched each slot's value of a
+    table that mostly holds routine starts."""
     rows, left = [], defaultdict(int)
     if only:
         ready = [(only.unit, only)]
@@ -344,6 +345,8 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
                 begun = [c[2] for c in run if c[2] - img.base in starts]
                 if len(set(begun)) >= MIN_TABLE and 2 * len(begun) > len(run):
                     entered.update(c[0] for c in run)
+                    if dispatched is not None:
+                        dispatched.update(c[0] for c in run)
         proof = {}
         for off in order:
             v, tk, row, _, new = cands[off]

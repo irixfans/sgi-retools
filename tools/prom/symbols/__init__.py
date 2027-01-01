@@ -9,7 +9,7 @@ from collections import Counter
 
 from . import abi as evidence
 from .. import elf
-from . import binary, corrections, layout, linked, match, ram, regions, source
+from . import binary, jumptables, corrections, layout, linked, match, ram, regions, source
 
 SCHEMA_GRADE = {'image-symtab': 'established', 'string-anchor': 'inferred', 'data-table': 'inferred',
                 'call-graph': 'inferred', 'constant': 'inferred'}
@@ -267,10 +267,11 @@ def enter_pointed(an, img, funcs, segment, alone=False):
                           'kind': 'tail' if f.tail else 'function'} for f in funcs if f.size], 'data': []}
     fresh = binary.Image(img.unit, img.alone)      # find marks switch tables on the Image it reads
     fresh.siblings, fresh.links = img.siblings, img.links
-    entered = set()
-    rows, _ = pointers.find(an, doc, alone, only=fresh, entered=entered)
+    entered, dispatched = set(), set()
+    rows, _ = pointers.find(an, doc, alone, only=fresh, entered=entered, dispatched=dispatched)
     out, words = {f.start: f for f in funcs}, img.words
-    called = {img.locate(v) for v in entered}
+    tabled = {img.locate(v) for v in dispatched}
+    called = {img.locate(v) for v in entered} | tabled
     for at in sorted({img.locate(int(r['target'], 16)) for r in rows if r['sure'] and r['target_kind'] == 'label'} - {None}):
         home = max((s for s, f in out.items() if s < at < s + f.size), default=None)
         if home is None:
@@ -278,8 +279,8 @@ def enter_pointed(an, img, funcs, segment, alone=False):
         end = home + out[home].size
         slot = _transfers(words[at // 4 - 1])
         last = slot and at + 4 == end
-        # a computed jump's own labels are not entries
-        if not last and (at not in called or any(w >> 26 == 0 and w & 63 == 8 and (w >> 21) & 31 != 31 for w in words[home // 4:end // 4])):
+        # a computed jump's own labels are not entries, but a dispatch table's slot is no label of it
+        if not last and (at not in called or at not in tabled and any(w >> 26 == 0 and w & 63 == 8 and (w >> 21) & 31 != 31 for w in words[home // 4:end // 4])):
             continue
         if not slot:
             out[home] = binary._scan(img, home // 4, at // 4)._replace(tail=out[home].tail)

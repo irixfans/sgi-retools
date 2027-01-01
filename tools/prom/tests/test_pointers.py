@@ -208,6 +208,14 @@ class Pointers(unittest.TestCase):
         code = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.code.json'])
         self.assertIn(at['mid'], {int(f['address']['address'], 16) - BASE for f in code['functions']})
 
+    def test_a_slot_of_a_table_of_routines_is_an_entry_in_a_routine_with_a_computed_jump_too(self):
+        items = [*main_calling('a', 'b', 'c'), ('label', 'a'), *push(), ('bnez', T0, 'mid'), NOP, T0 << 21 | 8, NOP,
+                 ('label', 'mid'), addiu(T0, T0, 2), *pop(), ('label', 'b'), *push(), *pop(), ('label', 'c'), *push(), *pop(), *[NOP] * 8,
+                 ('label', 'table'), ('word', 'a'), ('word', 'b'), ('word', 'mid'), ('word', 'c'), 0]
+        data, at = assemble(items)
+        code = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.code.json'])
+        self.assertIn(at['mid'], {int(f['address']['address'], 16) - BASE for f in code['functions']})
+
     def test_a_start_in_a_record_with_a_table_label_is_still_sure(self):
         items = [*main_calling('a', 'b', 's'), ('label', 'a'), *push(), addiu(T0, T0, 1), ('label', 'x'), addiu(T0, T0, 2), *pop(),
                  ('label', 'b'), *push(), *pop(), ('label', 's'), ('bnez', T0, 'p'), NOP, T0 << 21 | 8, NOP, ('label', 'p'), addiu(T0, T0, 3), JR_RA, NOP, *[NOP] * 8,
