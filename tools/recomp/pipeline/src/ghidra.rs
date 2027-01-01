@@ -344,6 +344,9 @@ fn call_arguments(code: &asm::Image, routines: &[Routine], argument_registers: u
                 out.push_str(&format!("{at:x}\t{count}\n"));
             }
         }
+        if let Some((at, _, count)) = asm::register_dispatch(&words, r.address, code) && count > 0 {
+            out.push_str(&format!("{at:x}\t{count}\n"));
+        }
     }
     out
 }

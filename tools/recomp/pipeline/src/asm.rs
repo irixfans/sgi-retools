@@ -289,9 +289,32 @@ pub fn passed_on(code: &[u32], base: u64, needs: impl Fn(u64, u64) -> u32, argum
     taken
 }
 
+/// A CP0 or FPU dispatcher branches to one of 32 inline register moves.
+pub fn register_dispatch(code: &[u32], base: u64, image: &Image) -> Option<(u64, u64, u32)> {
+    let [0x0004_10f8, 0x03e0_d825, 0x0411_0001, 0, 0x03e0_d025, 0x0360_f825,
+        0x0342_d02d, 0x675a_0018, 0x0340_0008, 0, ..] = code else { return None };
+    let table = base + 0x28;
+    let move_zero = image.word(table + 4)?;
+    let args = match move_zero {
+        0x4022_0000 | 0x4422_0000 => 0,
+        0x40a5_0000 | 0x44a5_0000 => 2,
+        _ => return None,
+    };
+    for register in 0..32 {
+        let entry = table + 8 * u64::from(register);
+        if image.word(entry) != Some(0x03e0_0008) || image.word(entry + 4) != Some(move_zero | register << 11) {
+            return None;
+        }
+    }
+    Some((base + 0x20, table, args))
+}
+
 /// The cases of a switch through the `jr` at index `i`: the entries of the table its target is loaded from, as
 /// many as the nearest `sltiu` before it allows. The table's address must be a constant the routine builds.
 pub fn switch_targets(code: &[u32], base: u64, i: usize, image: &Image) -> Vec<u64> {
+    if i == 8 && let Some((_, table, _)) = register_dispatch(code, base, image) {
+        return (0..32).map(|n| table + 8 * n).collect();
+    }
     let Some(&jump) = code.get(i) else { return Vec::new() };
     let Some(load) = defined(code, i, fields(jump).1) else { return Vec::new() };
     let (op, index_base, _) = fields(code[load]);
@@ -841,6 +864,18 @@ mod tests {
         // a case outside the routine reads a3
         let needs = |_, target: u64| if target == 0x3000 { 4 } else { 0 };
         assert_eq!(passed_on(&words, 0x1000, needs, 8, |i| switch_targets(&words, 0x1000, i, &image)), 4);
+    }
+
+    #[test]
+    fn an_inline_register_writer_leaves_its_second_argument_in_place() {
+        let code: [u32; 10] = [0x0004_10f8, 0x03e0_d825, 0x0411_0001, 0, 0x03e0_d025, 0x0360_f825,
+            0x0342_d02d, 0x675a_0018, 0x0340_0008, 0];
+        let table = (0..32u32).flat_map(|r| [0x03e0_0008, 0x44a5_0000 | r << 11]);
+        let mut image = Image { spans: vec![(0x1028, table.flat_map(u32::to_be_bytes).collect())] };
+        assert_eq!(register_dispatch(&code, 0x1000, &image), Some((0x1020, 0x1028, 2)));
+        assert_eq!(switch_targets(&code, 0x1000, 8, &image).len(), 32);
+        image.spans[0].1[15] ^= 1;
+        assert!(register_dispatch(&code, 0x1000, &image).is_none());
     }
 
     #[test]
