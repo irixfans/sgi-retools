@@ -78,6 +78,22 @@ class Bss(unittest.TestCase):
         got = {int(r['address'], 16) - BASE: (r['target_kind'], r['sure']) for r in rows if int(r['target'], 16) >= end}
         self.assertEqual(got, {**{at['table'] + 4 * n: ('bss', True) for n in range(3)}, at['lone']: ('bss', False)})
 
+    def test_data_rows_between_its_entries_leave_a_bss_column_sure(self):
+        def items(end):
+            return [*main_calling('start'), ('label', 'start'), *push(), ('la', 4, 'end'), ('jal', 'clear'), addiu(5, 0, 0x100), *pop(),
+                    ('label', 'clear'), i_type(0x2b, 4, 0, 0), JR_RA, NOP,
+                    *[NOP] * 8,
+                    ('label', 'table'), end + 4, 0, ('word', 'text'), 0, ('word', 'text'), 0, end + 12, *[0] * 5, end + 20, *[0] * 18,
+                    ('label', 'text'), 0x68656c6c, 0x6f000000, ('label', 'end')]
+        end = BASE + assemble(items(0))[1]['end']
+        data, at = assemble(items(end))
+        doc = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.code.json'])
+        segment = doc['functions'][0]['address']['segment']
+        doc['data'] = [{'address': {'segment': segment, 'address': hex(BASE + at['text'])}, 'size': '0x8'}]
+        rows = pointers.find(analyze(data), doc)[0]
+        self.assertTrue(next(r for r in rows if int(r['address'], 16) == BASE + at['table'] + 48)['sure'])
+
+
 
 class Pointers(unittest.TestCase):
     def setUp(self):

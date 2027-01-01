@@ -311,6 +311,9 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
         for o, r in _tables(sorted(joined), joined, width).items():
             if o in cands:
                 table.setdefault(o, r)
+        rowless = {o: c for o, c in cands.items() if c[1] != 'data' or o in extra}      # and what holds with no data rows
+        for o, r in _tables(sorted(rowless), rowless, width).items():
+            table.setdefault(o, r)
         walked = {}     # a table walked by a stepping pointer: its entries from the first word up to the first that is no pointer
         for key, evs in used.items():
             if isinstance(key, tuple) and evs:
