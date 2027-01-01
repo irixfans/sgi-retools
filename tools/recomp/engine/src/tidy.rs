@@ -163,6 +163,10 @@ impl VisitMut for Tidy<'_> {
             Expr::MethodCall(m) if m.method.to_string().starts_with("wrapping_") => {
                 let receiver = self.env.type_of(&m.receiver);
                 m.args.iter_mut().for_each(|a| self.unsuffix(a, receiver.clone()));
+                // `divu` does not trap on zero; the R4000 leaves the result open, and the checker's CPU divides by one
+                if matches!(m.method.to_string().as_str(), "wrapping_div" | "wrapping_rem") && !m.args.iter().all(constant) {
+                    m.args.iter_mut().for_each(|a| *a = if path_name(a).is_some() { parse_quote!(#a.max(1)) } else { parse_quote!((#a).max(1)) });
+                }
                 None
             }
             Expr::Call(c) => {

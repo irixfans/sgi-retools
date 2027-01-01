@@ -77,6 +77,12 @@ fn literal_casts_lose_the_cast_and_the_suffix_where_the_context_types_them() {
 }
 
 #[test]
+fn a_divide_by_zero_goes_on_as_it_does_on_mips() {
+    let (t, _) = run("", "a1 = a1.wrapping_div(a0 as uint).wrapping_add(a1.wrapping_rem(a0 as uint)).wrapping_div(10 as uint); a0");
+    has(&t, "arg1 = arg1.wrapping_div((arg0 as u32).max(1)).wrapping_add(arg1.wrapping_rem((arg0 as u32).max(1))).wrapping_div(10);");
+}
+
+#[test]
 fn fresh_place_temporaries_are_folded_into_the_store() {
     let (t, _) = run("", "let mut x: uint = 1; let ref mut fresh0 = *(a0 as *mut uint); *fresh0 = x; 0");
     has(&t, "::core::ptr::write_volatile(arg0 as *mut u32, x);");

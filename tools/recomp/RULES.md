@@ -100,6 +100,7 @@ lines = ['#[link_section = ".text.fn_{offset:05x}"]', '#[export_name = "rb_fn_{o
 - In a routine listed in `[unaligned]`, an access of a listed width that would be `read_volatile` or `write_volatile` goes
   through a packed struct where its address is misaligned, which rustc compiles to the unaligned instructions. `sgi-recomp translate` writes the table to
   `symbols.toml`.
+- An unsigned divide by a variable uses `.max(1)` on it: MIPS `divu` does not trap on zero, where Rust panics.
 - `*p = *p & mask | value`, where the mask is all ones shifted by whole bytes, is how Ghidra shows an `swl`, `swr`, `sdl` or `sdr`
   on its own. It becomes byte stores of the bytes outside the mask.
 - With `[device_memory]`, an access reached through a pointer to a listed structure calls `read{bits}` or
