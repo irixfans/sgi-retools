@@ -337,6 +337,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         recorded: Some(r.clone()),
     });
     let (mut compared, mut replayed, mut faults, mut endless) = (0, 0, 0, 0);
+    let mut partial = false;
     // a second round, for a routine every ordinary case faulted in
     for case in real.chain((0..2 * cases).map(|n| case(&unit, image.abi, n, n >= cases))) {
         if case.pointers && (compared > 0 || endless > 0) {
@@ -363,18 +364,24 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         let mut b = run_rewrite(&translated, &case, &unit)?;
         // a short text elsewhere than in a literal is as likely some other zeroed memory
         b.texts.retain(|at, t| t.len() >= 4 || own.iter().any(|r| r.contains(at)));
+        let unfinished = case.recorded.as_ref().is_some_and(|r| r.returned == Some(false));
         if let Some(cause) = difference(&a, &b, image.abi, unit.signature.result) {
             if image.trace {
                 eprintln!("args {:x?}\nrewrite entry {:#x} text {:x?}\noriginal {a:#x?}\nrewrite {b:#x?}", case.args, translated.entry, translated.body);
             }
-            let replayed = if case.recorded.is_some() { "recorded" } else { "random" };
-            return Ok(Verdict::Differs(cause.into(), format!("{replayed}: {}", detail(&a, &b, cause))));
+            let input = if unfinished { "partial recording" } else if case.recorded.is_some() { "recorded" } else { "random" };
+            return Ok(Verdict::Differs(cause.into(), format!("{input}: {}", detail(&a, &b, cause))));
         }
-        compared += 1;
-        replayed += u64::from(case.recorded.is_some());
+        if unfinished {
+            partial = true;
+        } else {
+            compared += 1;
+            replayed += u64::from(case.recorded.is_some());
+        }
     }
     Ok(match compared {
         0 if endless > 0 => Verdict::PassPrefix,
+        0 if partial => Verdict::Unchecked("only an unfinished recorded call could be compared".into()),
         0 if faults >= cases => Verdict::Unchecked("the original faults on every input".into()),
         0 => Verdict::Unchecked("the original never returns within the instruction limit".into()),
         _ if replayed > 0 => Verdict::PassRecorded,
@@ -423,6 +430,10 @@ mod tests {
     }
 
     fn verdict_of(first: Option<(u64, Vec<u8>)>, code: &[u32], data: &[u8], unit: &str, tag: &str, extra: &Extra) -> Verdict {
+        verdict_of_with_recorded(first, code, data, unit, tag, extra, &[])
+    }
+
+    fn verdict_of_with_recorded(first: Option<(u64, Vec<u8>)>, code: &[u32], data: &[u8], unit: &str, tag: &str, extra: &Extra, calls: &[Recorded]) -> Verdict {
         let dir = std::env::temp_dir().join(format!("sgi-check-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("r.rs");
@@ -433,7 +444,7 @@ mod tests {
             // an image's own memset may be in another 256 MB region
             routines: HashMap::from([("caller".into(), (AT, 4 * code.len() as u64)), ("helper".into(), (HELPER, 8)), ("memset".into(), (0xffff_ffff_a000_0100, 8))]),
             names: HashMap::from([(AT, "caller".into()), (HELPER, "helper".into())]),
-            recorded: HashMap::new(),
+            recorded: HashMap::from([(AT, calls.to_vec())]),
             indirect: HashMap::new(),
             cpu: Mips64CpuModel::R4000,
             little: LITTLE.get(),
@@ -443,6 +454,20 @@ mod tests {
         let v = check(&source, AT, &image, extra, 8, &dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
         v
+    }
+
+    #[test]
+    fn an_unfinished_recording_checks_for_differences_without_a_full_pass() {
+        let code = [0x3c08_54c0, 0x3508_a45f, 0x1488_0003, 0, 0x03e0_0008, 0x2402_0001, 0x1000_ffff, 0];
+        let checked = |returned, output, tag| {
+            let call = Recorded { routine: AT, args: vec![0x54c0_a45f], sp: 0, returned, reads: vec![], returns: vec![] };
+            let unit = format!("#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) -> i32 {{ if x != 0x54c0a45f {{ loop {{ core::hint::spin_loop(); }} }} {output} }}");
+            verdict_of_with_recorded(None, &code, &[], &unit, tag, &Extra::default(), &[call])
+        };
+        assert_eq!(checked(Some(false), 1, "partial"), Verdict::Unchecked("only an unfinished recorded call could be compared".into()));
+        assert_eq!(checked(Some(true), 1, "returned"), Verdict::PassRecorded);
+        assert_eq!(checked(None, 1, "legacy"), Verdict::PassRecorded);
+        assert!(matches!(checked(Some(false), 2, "partial-differs"), Verdict::Differs(cause, _) if cause == "return value"));
     }
 
     #[test]

@@ -93,6 +93,9 @@ pub struct Recorded {
     pub routine: u64,
     pub args: Vec<u64>,
     pub sp: u64,
+    /// Older recordings did not distinguish a return from an unfinished capture.
+    #[serde(default)]
+    pub returned: Option<bool>,
     pub reads: Vec<Read>,
     pub returns: Vec<(u64, u64)>,
 }
@@ -1290,6 +1293,7 @@ mod tests {
             routine: AT.into(),
             args: vec![0; 4],
             sp: 0x8120_0000,
+            returned: None,
             reads: vec![read(0, 0x8030_0000, 10), read(0, 0xb400_0000, 20), read(0, 0x8120_0010, 40), read(1, 0x8030_0000, 80)],
             returns: vec![(160, 0)],
         };
@@ -1312,6 +1316,7 @@ mod tests {
             routine: AT.into(),
             args: vec![0; 4],
             sp: 0x8120_0000,
+            returned: None,
             reads: vec![Read { calls: 1, address: 0x8120_0010, size: 4, value: 40 }],
             returns: Vec::new(),
         }
@@ -1327,6 +1332,7 @@ mod tests {
             routine: extend(AT),
             args: vec![0xa800_0000_0120_0000, 0, 0, 0, 0, 0, 0, 0],
             sp: 0xa800_0000_0120_0000,
+            returned: None,
             reads: vec![Read { calls: 0, address: 0xa800_0000_0120_0000, size: 8, value: 40 }],
             returns: Vec::new(),
         };
@@ -1343,6 +1349,7 @@ mod tests {
             routine: extend(AT),
             args: vec![0xa800_0000_0030_0000, UALIAS, 0, 0, 0, 0, 0, 0],
             sp: 0xa800_0000_0120_0000,
+            returned: None,
             reads: vec![read(0xa800_0000_0030_0000, 0x1_0000_0002), read(UALIAS, 0x20)],
             returns: Vec::new(),
         };

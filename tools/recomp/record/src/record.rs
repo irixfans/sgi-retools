@@ -21,6 +21,8 @@ pub struct Call {
     pub args: Vec<u64>,
     pub sp: u64,
     pub ra: u64,
+    /// The recorder reached this routine's return instruction.
+    pub returned: bool,
     pub reads: Vec<Read>,
     /// v0 and v1 after each callee.
     pub returns: Vec<(u64, u64)>,
@@ -33,7 +35,6 @@ struct Open {
     known: HashMap<u64, u8>,
     /// Where the callee it is in will come back to.
     pending: Option<u64>,
-    returned: bool,
 }
 
 #[derive(Default)]
@@ -70,7 +71,7 @@ impl Recorder {
 
     /// The routine's first instruction is about to run. `args` are its argument registers.
     pub fn enter(&mut self, routine: u64, size: u64, args: &[u64], sp: u64, ra: u64) {
-        let done: Vec<u64> = self.open.iter().filter(|(a, o)| o.returned || **a == routine).map(|(a, _)| *a).collect();
+        let done: Vec<u64> = self.open.iter().filter(|(a, o)| o.call.returned || **a == routine).map(|(a, _)| *a).collect();
         // a recursive call cuts the outer one short, so neither is usable
         let recursive = (routine..routine + size).contains(&ra);
         for address in done {
@@ -99,7 +100,7 @@ impl Recorder {
         if links(word) {
             open.pending = Some(pc + 8);
         } else if word == 0x03e0_0008 {
-            open.returned = true;
+            open.call.returned = true;
         }
     }
 
@@ -133,7 +134,7 @@ impl Recorder {
 
     #[allow(dead_code)]
     pub fn recording(&self, routine: u64) -> bool {
-        self.open.get(&routine).is_some_and(|o| !o.returned)
+        self.open.get(&routine).is_some_and(|o| !o.call.returned)
     }
 
     #[allow(dead_code)]
@@ -208,6 +209,16 @@ mod tests {
         assert!(r.take(false).is_empty());
         r.enter(AT + 0x100, 0x40, &[0; 4], 0, 0);
         assert_eq!(r.take(false).iter().map(|c| c.routine).collect::<Vec<_>>(), [AT]);
+    }
+
+    #[test]
+    fn a_shutdown_recording_says_whether_the_routine_returned() {
+        let open = entered().take(true).remove(0);
+        let mut recorder = entered();
+        recorder.step(AT, AT + 0x20, JR_RA, || unreachable!());
+        let returned = recorder.take(true).remove(0);
+        assert_eq!(serde_json::to_value(open).unwrap().get("returned"), Some(&serde_json::Value::Bool(false)));
+        assert_eq!(serde_json::to_value(returned).unwrap().get("returned"), Some(&serde_json::Value::Bool(true)));
     }
 
     #[test]
