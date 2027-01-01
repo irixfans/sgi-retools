@@ -934,7 +934,12 @@ pub fn build(ctx: &Context, name: &str, c: &str, globals: &[Global], accesses: &
     for g in globals {
         let printed = printed(&g.name);
         if let Some(name) = used.get(printed.as_str()).filter(|n| !ctx.signatures.contains_key(*n)) {
-            define(name, &c_type(&g.ty, g.size), hex(&g.address));
+            let address = hex(&g.address);
+            let signed_word = ctx.pointer_bytes == 8
+                && g.ty == "undefined4"
+                && accesses.iter().any(|a| a.signed && a.size == 4 && hex(&a.address) == address);
+            let ty = if signed_word { "int".to_owned() } else { c_type(&g.ty, g.size) };
+            define(name, &ty, address);
             declared.insert(*name);
         }
     }
@@ -1063,6 +1068,22 @@ mod tests {
         let unit = build(&ctx, "me", "long me(void) { return _var_9000000000100020; }", &globals, &accesses);
         assert!(unit.contains("#define _var_9000000000100020 (*(volatile __typeof__(longlong) *)0x9000000000100020UL)"));
         assert!(made_up("var_9000000000100020").is_none());
+    }
+
+    #[test]
+    fn a_signed_word_access_widens_an_untyped_global_with_its_sign() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 8 };
+        let globals = [
+            global("DAT_9000000000100020", "0x9000000000100020", "undefined4", 4),
+            global("typed_word", "0x9000000000100024", "uint", 4),
+        ];
+        let access = |address: &str| Access { address: address.into(), size: 4, ty: None, signed: true };
+        let accesses = [access("0x9000000000100020"), access("0x9000000000100024")];
+        let c = "long me(void) { return (long)DAT_9000000000100020 + (long)typed_word; }";
+        let unit = build(&ctx, "me", c, &globals, &accesses);
+        assert!(unit.contains("#define DAT_9000000000100020 (*(__typeof__(int) *)0x9000000000100020UL)"));
+        assert!(unit.contains("#define typed_word (*(__typeof__(uint) *)0x9000000000100024UL)"));
     }
 
     #[test]
