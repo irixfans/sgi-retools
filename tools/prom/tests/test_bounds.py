@@ -129,6 +129,19 @@ class Calls(unittest.TestCase):
         self.assertIn(at['sub'], starts)
         self.assertEqual(binary._end_of(img, 0, len(img.words), {s // 4 for s in starts}), at['sub'] // 4)
 
+    def test_a_jal_outside_the_code_calls_nothing(self):
+        items = [('label', 'a'), addiu(T0, T0, 1), addiu(T0, T0, 1), ('label', 'mid'), addiu(T0, T0, 1), JR_RA, NOP,
+                 ('label', 'data'), ('jal', 'mid'), 0]
+        data, at = assemble(items)
+        img = binary.Image(binary.Unit('seg', BASE, data, [(0, at['data'])]))
+        self.assertNotIn(at['mid'], binary.find_functions(img, [0]))
+
+    def test_the_delay_slot_of_a_branch_is_no_routine(self):
+        items = [('jal', 'slot'), NOP, JR_RA, NOP, ('label', 'a'), ('bnez', T0, 'a'), ('label', 'slot'), addiu(T0, T0, 1),
+                 JR_RA, NOP]
+        starts, at, _ = self.starts(items)
+        self.assertNotIn(at['slot'], starts)
+
     def test_a_call_that_only_reads_the_pc_starts_no_routine(self):
         n = len(self.pad)
         for first in (3 << 26 | (BASE + 4 * (n + 2)) >> 2, i_type(1, 0, 0x11, 1)):      # jal and bal to the word after the delay slot

@@ -202,7 +202,7 @@ def find_functions(img, extra_starts=()):
 
     starts = set()
     for i, w in enumerate(words):
-        if w >> 26 == 3:
+        if w >> 26 == 3 and (img.unit.code is None or any(lo <= 4 * i < hi for lo, hi in code)):     # a jal in data calls nothing
             tgt = (w & 0x3ffffff) << 2
             off = img.offset28(tgt, 4 * i)
             if in_code(off) and off != 4 * (i + 2):      # a jal to the word after its delay slot only reads the pc
@@ -245,6 +245,7 @@ def find_functions(img, extra_starts=()):
             img.vector_slots = slot_runs(img, head) + later
             hit |= {t for _, t in later}
             starts |= hit | {0, head} if img.alone else img.vector_starts      # a map made alone gets the handlers from the checker
+    starts = {x for x in starts if not _in_slot(words, x // 4)}
     if img.alone:
         starts = {x for x in starts if any(words[x // 4:x // 4 + MAX_NOPS])}         # a call into padding names nothing
     # flow sweep: the word after a function's end starts the next one, up to the last function something calls
@@ -259,7 +260,7 @@ def find_functions(img, extra_starts=()):
         e = _end_of(img, s // 4, len(words), {x // 4 for x in starts})
         while e < len(words) and words[e] == 0:
             e += 1
-        if e * 4 <= zone + 0x400 and e < len(words) and e * 4 not in starts and in_code(e * 4):
+        if e * 4 <= zone + 0x400 and e < len(words) and e * 4 not in starts and in_code(e * 4) and not _in_slot(words, e):
             starts.add(e * 4)
             swept.add(e * 4)
             todo.append(e * 4)
@@ -268,6 +269,16 @@ def find_functions(img, extra_starts=()):
         starts -= {x for x in swept if not all(is_insn(w) for w in words[x // 4:_end_of(img, x // 4, len(words), index)])}
         starts |= _unreached(img, starts, in_code)
     return sorted(starts)
+
+
+def _in_slot(words, i):
+    """True when word i is the delay slot of a branch and no prologue: a delay slot is no routine of its own."""
+    if i < 2 or is_prologue(words[i]):
+        return False
+    w = words[i - 1]
+    op = w >> 26
+    return (op in (4, 5, 6, 7, 0x14, 0x15, 0x16, 0x17) or op == 1 and (w >> 16) & 31 in (0, 1, 2, 3)) and is_insn(words[i - 2]) \
+        and 0 <= i + _simm(w) < len(words) and abs(_simm(w)) < 0x2000
 
 
 MIN_SLOTS = 4           # a run of this many j or jal and nop slots in a row is a vector table; fewer is a header word that decodes so
