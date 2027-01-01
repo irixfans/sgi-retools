@@ -26,10 +26,10 @@ check_calls() {
 }
 check_calls "$1" 'param_1,auStack_30)' PointerCalls
 check_calls "$1/signed" '((long)sVar1)' PointerCalls
-check_calls "$1/format" 'GOT printf has four arguments' GotFormat
+check_calls "$1/format" 'GOT printf has five arguments' GotFormat
 grep -Fq 'CallArguments: 1 calls given the arguments their format names' "$dir/headless.txt"
-test "$(awk '$1 == "0x88000020" {print $2}' "$dir/scripts/format-calls.tsv")" = 4
+test "$(awk '$1 == "0x88000024" {print $2}' "$dir/scripts/format-calls.tsv")" = 5
 check_calls "$1/variadic" 'CallArguments: 1 calls given the arguments their format names' PointerCalls print
-check_calls "$1/branch-format" 'GOT printf has four arguments' GotFormat
+check_calls "$1/branch-format" 'GOT printf has five arguments' GotFormat
 grep -Fq 'CallArguments: 1 calls given the arguments their format names' "$dir/headless.txt"
 echo ok

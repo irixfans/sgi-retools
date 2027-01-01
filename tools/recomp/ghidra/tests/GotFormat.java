@@ -30,10 +30,10 @@ public class GotFormat extends GhidraScript {
             var decompiler = new DecompInterface();
             decompiler.openProgram(currentProgram);
             var high = decompiler.decompileFunction(getFunctionAt(start), 60, monitor).getHighFunction();
-            for (var ops = high.getPcodeOps(start.add(branch ? 40 : 32)); ops.hasNext();) {
+            for (var ops = high.getPcodeOps(start.add(branch ? 44 : 36)); ops.hasNext();) {
                 var op = ops.next();
-                if (op.getOpcode() == PcodeOp.CALL && op.getNumInputs() == 5) {
-                    println("GOT printf has four arguments");
+                if (op.getOpcode() == PcodeOp.CALL && op.getNumInputs() == 6) {
+                    println("GOT printf has five arguments");
                 }
             }
             decompiler.dispose();
@@ -41,7 +41,7 @@ public class GotFormat extends GhidraScript {
         }
         var gp = currentProgram.getRegister("gp");
         currentProgram.getProgramContext().setValue(gp, start, currentProgram.getMaxAddress(), BigInteger.valueOf(0x88010000L));
-        define(start, start.add(branch ? 59 : 51), "show");
+        define(start, start.add(branch ? 63 : 55), "show");
         define(printf, printf.add(7), "printf");
         define(start.add(0x90), start.add(0x97), "prepare");
         var signature = new FunctionDefinitionDataType("printf");

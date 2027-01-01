@@ -286,7 +286,7 @@ public class CallArguments extends GhidraScript {
         return null;
     }
 
-    private static final Pattern CONVERSION = Pattern.compile("%%|%[-+ #0]*(\\*|\\d+)?(\\.(\\*|\\d+))?[hlL]*[diouxXycCHMSspbrR]");
+    private static final Pattern CONVERSION = Pattern.compile("%%|%[-+ #0]*(\\*|\\d+)?(\\.(\\*|\\d+))?[hlL]*[diouxXycCHMSspPbrR]");
 
     /** The type of each argument the format converts. */
     private List<DataType> conversions(String format) {

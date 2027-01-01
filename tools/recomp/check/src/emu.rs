@@ -652,7 +652,7 @@ fn format_reads(name: &str, args: &[Value], abi: Abi) -> Option<(usize, Vec<u64>
                 read.push(match c {
                     b'c' => 0xff,
                     b'H' | b'M' | b'S' => u16::MAX.into(),
-                    _ if longs > 1 || abi == Abi::N64 && (longs != 0 || c == b'y') => u64::MAX,
+                    _ if longs > 1 || abi == Abi::N64 && (longs != 0 || matches!(c, b'y' | b'P')) => u64::MAX,
                     _ => u32::MAX.into(),
                 });
                 // and then the table that names the bits
@@ -1535,10 +1535,10 @@ mod tests {
     }
 
     #[test]
-    fn a_prom_hex_conversion_reads_the_whole_register() {
-        let args = [Value::Text(b"%y %lx %x".to_vec())];
-        assert_eq!(format_reads("printf", &args, Abi::N64).unwrap().1, [u64::MAX, u64::MAX, 0xffff_ffff]);
-        assert_eq!(format_reads("printf", &args, Abi::O32).unwrap().1, [0xffff_ffff; 3]);
+    fn prom_hex_and_symbol_conversions_read_the_whole_register() {
+        let args = [Value::Text(b"%y (%P) %lx %x".to_vec())];
+        assert_eq!(format_reads("printf", &args, Abi::N64).unwrap().1, [u64::MAX, u64::MAX, u64::MAX, 0xffff_ffff]);
+        assert_eq!(format_reads("printf", &args, Abi::O32).unwrap().1, [0xffff_ffff; 4]);
     }
 
     #[test]
