@@ -22,7 +22,7 @@ fn triple(big: &str, little: bool) -> String {
 fn target(abi: Abi) -> (&'static str, &'static str, &'static str) {
     match abi {
         Abi::O32 => ("mips-unknown-linux-gnu", "mips2", "-mips32r2,-mips32,-mips4_32r2,-mips4_32,+mips2"),
-        Abi::N64 => ("mips64-unknown-linux-gnuabi64", "mips3", "-mips64r2,-mips32r2,+mips3"),
+        Abi::N64 => ("mips64-unknown-linux-gnuabi64", "mips3", "-mips64r2,-mips32r2,-mips64,-mips32,-mips5,-mips4_32r2,-mips4_32,+mips3"),
     }
 }
 
@@ -504,35 +504,52 @@ mod tests {
 
     #[test]
     fn a_call_through_a_null_code_pointer_jumps_to_0_on_both_sides() {
-        const HIGH: u64 = 0xc000_0000_1fc0_0000;
         // move s0,ra; move t9,zero; jalr t9; nop; jr s0; li v0,7
         let code: [u32; 6] = [0x03e0_8025, 0x0000_c825, 0x0320_f809, 0, 0x0200_0008, 0x2402_0007];
         // the form the engine writes for a call through a code pointer
         let stub = ".pushsection .text.caller_null_call,\\\"ax\\\",@progbits\\n.globl caller_null_call\\n.hidden caller_null_call\\n.set push\\n.set noreorder\\ncaller_null_call:\\n jr $0\\n nop\\n.set pop\\n.popsection";
         let jump = "::core::mem::transmute::<usize, unsafe extern \"C\" fn()>(match ::core::mem::transmute::<_, usize>(p) { 0 => caller_null_call as usize, word => word })();";
         let run = |call: &str, tag: &str| {
-            let dir = std::env::temp_dir().join(format!("sgi-check-{tag}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let source = dir.join("r.rs");
-            std::fs::write(&source, format!("#![feature(asm_experimental_arch)]\nextern \"C\" {{ fn caller_null_call(); }}\ncore::arch::global_asm!(\"{stub}\");\n#[no_mangle]\npub unsafe extern \"C\" fn caller() -> i64 {{ let p: Option<unsafe extern \"C\" fn()> = core::hint::black_box(None); {call} 7 }}\n")).unwrap();
-            let image = Image {
-                abi: Abi::N64,
-                segments: vec![(HIGH, code.iter().flat_map(|w| w.to_be_bytes()).collect())],
-                routines: HashMap::from([("caller".into(), (HIGH, 24))]),
-                tails: Vec::new(), names: HashMap::from([(HIGH, "caller".into())]),
-                recorded: HashMap::new(),
-                indirect: HashMap::new(),
-                cpu: Mips64CpuModel::R10000,
-                little: false,
-                gp: 0,
-                trace: false,
-            };
-            let v = check(&source, HIGH, &image, &Extra::default(), 8, &dir).unwrap();
-            std::fs::remove_dir_all(dir).unwrap();
-            v
+            let unit = format!("#![feature(asm_experimental_arch)]\nextern \"C\" {{ fn caller_null_call(); }}\ncore::arch::global_asm!(\"{stub}\");\n#[no_mangle]\npub unsafe extern \"C\" fn caller() -> i64 {{ let p: Option<unsafe extern \"C\" fn()> = core::hint::black_box(None); {call} 7 }}\n");
+            r10000(&code, &unit, tag)
         };
         assert_eq!(run(jump, "null-call"), Verdict::Pass);
         assert!(matches!(run("let _ = p;", "null-no-call"), Verdict::Differs(..)));
+    }
+
+    /// An n64 routine at the R10000's PROM address.
+    fn r10000(code: &[u32], unit: &str, tag: &str) -> Verdict {
+        const HIGH: u64 = 0xc000_0000_1fc0_0000;
+        let dir = std::env::temp_dir().join(format!("sgi-check-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("r.rs");
+        std::fs::write(&source, unit).unwrap();
+        let image = Image {
+            abi: Abi::N64,
+            segments: vec![(HIGH, code.iter().flat_map(|w| w.to_be_bytes()).collect())],
+            routines: HashMap::from([("caller".into(), (HIGH, 4 * code.len() as u64))]),
+            tails: Vec::new(), names: HashMap::from([(HIGH, "caller".into())]),
+            recorded: HashMap::new(),
+            indirect: HashMap::new(),
+            cpu: Mips64CpuModel::R10000,
+            little: false,
+            gp: 0,
+            trace: false,
+        };
+        let v = check(&source, HIGH, &image, &Extra::default(), 8, &dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        v
+    }
+
+    #[test]
+    fn a_rewrite_uses_only_instructions_the_r10000_has() {
+        // a store by width; the rewrite's jump table index counts leading zeros, an instruction MIPS IV lacks
+        let code: [u32; 21] = [
+            0x2401_0001, 0x2403_0004, 0x10a1_000c, 0x2407_0008, 0x2402_0002, 0x10a2_000b, 0, 0x10a3_000b, 0, 0x10a7_0003, 0,
+            0x03e0_0008, 0, 0x03e0_0008, 0xfc86_0000, 0x03e0_0008, 0xa086_0000, 0x03e0_0008, 0xa486_0000, 0x03e0_0008, 0xac86_0000,
+        ];
+        let unit = "#[no_mangle]\npub unsafe extern \"C\" fn caller(p: *mut u8, width: i64, value: i64) { match width { 1 => *p = value as u8, 2 => *(p as *mut i16) = value as i16, 4 => *(p as *mut i32) = value as i32, 8 => *(p as *mut i64) = value, _ => {} } }\n";
+        assert_eq!(r10000(&code, unit, "mips4-only"), Verdict::Pass);
     }
 
     #[test]
