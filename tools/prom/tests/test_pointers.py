@@ -9,13 +9,14 @@ import os
 import struct
 import sys
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import analyze, build  # noqa: E402
 from prom.schema import SchemaError, validate_pointers  # noqa: E402
-from prom.symbols import binary, pointers  # noqa: E402
-from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, i_type, lw, main_calling, pop, push  # noqa: E402
+from prom.symbols import binary, enter_pointed, pointers  # noqa: E402
+from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, i_type, lw, main_calling, pop, push, unit  # noqa: E402
 
 T9 = 25
 JALR_T9 = T9 << 21 | 31 << 11 | 9
@@ -227,6 +228,27 @@ class Pointers(unittest.TestCase):
         data, at = assemble(items)
         code = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.code.json'])
         self.assertIn(at['mid'], {int(f['address']['address'], 16) - BASE for f in code['functions']})
+
+    def test_a_switch_default_stays_inside_its_dispatcher(self):
+        sll = 4 << 16 | T1 << 11 | 2 << 6
+        addu = T0 << 21 | T1 << 16 | T0 << 11 | 0x21
+        items = [*main_calling('sw', 'a', 'b', 'c'), ('label', 'sw'), *push(), i_type(0xb, 4, T1, 4), ('b0', T1, 'default'), NOP,
+                 sll, ('la', T0, 'table'), addu, lw(T0, 0, T0), ('label', 'jump'), T0 << 21 | 8, NOP, ('label', 'default'), *pop(),
+                 ('label', 'a'), *push(), *pop(), ('label', 'b'), *push(), *pop(), ('label', 'c'), *push(), *pop(), *[NOP] * 8,
+                 ('label', 'table'), ('word', 'a'), ('word', 'default'), ('word', 'b'), ('word', 'c'), 0]
+        img, spans, at = unit(items, ('sw', 'a', 'b', 'c'))
+        funcs = [binary.Func(start, size, (), [], (), 0, False) for start, size in spans]
+        target = BASE + at['default']
+        self.assertIn(at['default'] // 4, img.flow.table(at['jump'] // 4, at['sw'] // 4))
+
+        def candidate(*args, dispatched, **kwargs):
+            dispatched.add(target)
+            return [{'sure': True, 'target_kind': 'label', 'target': hex(target)}], {}
+
+        with patch.object(pointers, 'find', side_effect=candidate):
+            sizes = {f.start: f.size for f in enter_pointed(analyze(assemble(items)[0]), img, funcs, 'seg')}
+        self.assertNotIn(at['default'], sizes)
+        self.assertEqual(sizes[at['sw']], at['a'] - at['sw'])
 
     def test_a_start_in_a_record_with_a_table_label_is_still_sure(self):
         items = [*main_calling('a', 'b', 's'), ('label', 'a'), *push(), addiu(T0, T0, 1), ('label', 'x'), addiu(T0, T0, 2), *pop(),

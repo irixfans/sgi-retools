@@ -310,7 +310,9 @@ def enter_pointed(an, img, funcs, segment, alone=False):
     rows, _ = pointers.find(an, doc, alone, only=fresh, entered=entered, dispatched=dispatched)
     out, words = {f.start: f for f in funcs}, img.words
     tabled = {img.locate(v) for v in dispatched}
-    called = {img.locate(v) for v in entered} | tabled
+    entered = {img.locate(v) for v in entered}
+    called = entered | tabled
+    guessed = tabled - entered - {t for f in funcs for t in f.calls}
     for at in sorted({img.locate(int(r['target'], 16)) for r in rows if r['sure'] and r['target_kind'] == 'label'} - {None}):
         home = max((s for s, f in out.items() if s < at < s + f.size), default=None)
         if home is None:
@@ -318,6 +320,10 @@ def enter_pointed(an, img, funcs, segment, alone=False):
         end = home + out[home].size
         slot = _transfers(words[at // 4 - 1])
         last = slot and at + 4 == end
+        # A run of pointers alone does not make a target of the routine's own switch an entry.
+        if not last and at in guessed and any(fresh.flow.op(i)[0] == 'jr' and at // 4 in fresh.flow.table(i, home // 4)
+                                              for i in range(home // 4, end // 4)):
+            continue
         # a computed jump's own labels are not entries, but a dispatch table's slot is no label of it
         if not last and (at not in called or at not in tabled and any(w >> 26 == 0 and w & 63 == 8 and (w >> 21) & 31 != 31 for w in words[home // 4:end // 4])):
             continue
