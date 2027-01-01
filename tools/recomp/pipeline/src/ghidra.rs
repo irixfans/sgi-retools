@@ -351,7 +351,9 @@ fn passed_through(
         let declared = parameter_count(&base) as usize - usize::from(variadic);
         // o32 gives a 64-bit parameter two registers, so a parameter's index is not its register's.
         let grows = !variadic && (n64 || !base.to_lowercase().contains("longlong")) && base.contains('(');
-        taken.insert(address, declared);
+        // a register Ghidra shows as read at entry, as a format's argument is, is passed in too
+        let read = (0..argument_registers).rev().find(|&n| read_at_entry(c, n)).map_or(0, |n| n + 1);
+        taken.insert(address, if grows { declared.max(read) } else { declared });
         shown.insert(address, (base, declared, grows));
     }
     // Ghidra also shows a register left over from a call as one passed in, so the binary decides.
@@ -388,6 +390,17 @@ fn passed_through(
         out.push((address, format!("{}({})", &base[..open], params.join(", "))));
     }
     out
+}
+
+/// Whether Ghidra's C reads argument register `n` as the routine found it: `in_a1`, or `in_t0` for n64's a4.
+fn read_at_entry(c: &str, n: usize) -> bool {
+    let names = [Some(format!("in_a{n}")), n.checked_sub(4).map(|t| format!("in_t{t}"))];
+    names.into_iter().flatten().any(|name| {
+        c.match_indices(&name).any(|(at, _)| {
+            let word = |ch: Option<char>| ch.is_some_and(|ch| ch.is_alphanumeric() || ch == '_');
+            !word(c[..at].chars().next_back()) && !word(c[at + name.len()..].chars().next())
+        })
+    })
 }
 
 /// Routines decompiled as void whose result a caller reads.
@@ -572,6 +585,18 @@ mod tests {
             [(0x10, "long load_abs(long a0,long a1, long a2, long a3)".to_string()),
              (0x20, "void caller(long a0, long a1, long a2, long a3)".to_string())]
         );
+    }
+
+    #[test]
+    fn a_register_ghidra_shows_as_read_at_entry_is_a_parameter() {
+        // fmt(x, in_a1): a format names the register, which the binary shows only inside the callee
+        let c = "void show(long a0)\n{\n  long in_a1;\n  long in_t0;\n  \n  printf(\"%d %d\",in_a1,in_t0);\n}\n";
+        let export: Export = serde_json::from_value(json!({"functions": [{"address": "0x10", "c": c}]})).unwrap();
+        let code = image(0x10, &[0x03e0_0008, 0]);
+        let routines = [Routine { size: 8, ..routine(0x10, "show", None) }];
+        assert_eq!(passed_through(&export, &BTreeMap::new(), 8, true, &code, &routines), [(0x10, "void show(long a0, long a1, long a2, long a3, long a4)".to_string())]);
+        // o32 passes four in registers, so t0 is no argument there
+        assert_eq!(passed_through(&export, &BTreeMap::new(), 4, false, &code, &routines), [(0x10, "void show(long a0, int a1)".to_string())]);
     }
 
     #[test]
