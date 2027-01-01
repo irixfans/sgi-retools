@@ -3,7 +3,8 @@
 // LIST.json is an array of {"entry": "0x...", "end": "0x...", "name": "..."}: Ghidra addresses, end
 // exclusive. Run as a pre-script, it makes each function (disassembling its body first). Run again as a
 // post-script with "restore", it checks every body after analysis, puts back any that moved, and drops and
-// reports any automatic function that overlaps one, and makes a jump to another function a tail call. The report
+// reports any automatic function that overlaps one, makes a jump to another function a tail call, and a jump
+// through a register holding the entry's ra a return. The report
 // line is
 //   ReHandFunctions: N functions, M restored, K dropped
 // A function Ghidra refuses to create is reported and the rest are still set.
@@ -21,6 +22,8 @@ import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.FlowOverride;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
+import ghidra.program.model.lang.Register;
+import ghidra.program.model.scalar.Scalar;
 import ghidra.program.model.symbol.FlowType;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.SourceType;
@@ -28,8 +31,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public class ReHandFunctions extends GhidraScript {
@@ -85,7 +90,10 @@ public class ReHandFunctions extends GhidraScript {
                 restored++;
             }
         }
-        if (restore) jumpsStayJumps(curated);
+        if (restore) {
+            jumpsStayJumps(curated);
+            savedReturns();
+        }
         println("ReHandFunctions: " + list.size() + " functions, " + restored + " restored, " + dropped + " dropped"
             + (failed > 0 ? ", " + failed + " failed" : ""));
     }
@@ -107,6 +115,47 @@ public class ReHandFunctions extends GhidraScript {
             Function from = getFunctionContaining(i.getAddress());
             if (routine && from != null && !target.equals(from)) i.setFlowOverride(FlowOverride.CALL_RETURN);
         }
+    }
+
+    // Hand-written code with no stack copies ra to another register before its first call and returns with a
+    // jump through that register; analysis takes the jump for an unrecovered switch.
+    private void savedReturns() {
+        Register ra = currentProgram.getRegister("ra");
+        if (ra == null) return;
+        for (Function f : currentProgram.getFunctionManager().getFunctions(true)) {
+            Map<Register, Integer> writes = new HashMap<>();
+            Set<Register> copies = new HashSet<>();
+            boolean called = false;
+            List<Instruction> jumps = new ArrayList<>();
+            for (Instruction i : currentProgram.getListing().getInstructions(f.getBody(), true)) {
+                FlowType flow = i.getFlowType();
+                Register copy = copyOf(i, ra);
+                if (copy != null && !called) copies.add(copy);
+                for (Object o : i.getResultObjects())
+                    if (o instanceof Register r) writes.merge(r.getBaseRegister(), 1, Integer::sum);
+                if (flow.isCall()) called = true;
+                else if (flow.isJump() && flow.isComputed() && !flow.isConditional()) jumps.add(i);
+            }
+            for (Instruction jump : jumps) {
+                Object[] target = jump.getOpObjects(0);
+                if (target.length != 1 || !(target[0] instanceof Register r)) continue;
+                Register through = r.getBaseRegister();
+                if (copies.contains(through) && writes.getOrDefault(through, 0) == 1) jump.setFlowOverride(FlowOverride.RETURN);
+            }
+        }
+    }
+
+    // The register an instruction only copies ra into, or null.
+    private static Register copyOf(Instruction i, Register ra) {
+        Object[] out = i.getResultObjects();
+        if (out.length != 1 || !(out[0] instanceof Register r) || r.getBaseRegister().equals(ra.getBaseRegister())) return null;
+        boolean read = false;
+        for (Object o : i.getInputObjects()) {
+            if (o instanceof Register x && x.getBaseRegister().equals(ra.getBaseRegister())) read = true;
+            // the zero register reads as the constant 0
+            else if (!(o instanceof Scalar c && c.getValue() == 0)) return null;
+        }
+        return read ? r.getBaseRegister() : null;
     }
 
     private boolean called(Address entry) {
