@@ -223,7 +223,7 @@ fn c_type(ty: &str, size: u64) -> String {
 /// The address and signedness in a name Ghidra makes up, such as `_DAT_81000000` or `iRambf000040`.
 fn made_up(name: &str) -> Option<(u64, bool)> {
     let plain = name.strip_prefix('_').unwrap_or(name);
-    let address = plain.strip_prefix("DAT_").or_else(|| plain.strip_prefix("UNK_")).or_else(|| name.strip_prefix("_var_"));
+    let address = plain.strip_prefix("DAT_").or_else(|| plain.strip_prefix("UNK_")).or_else(|| name.strip_prefix("_var_")).or_else(|| name.strip_prefix("ram0x"));
     let (prefix, digits) = match address {
         Some(digits) => ("", digits),
         None => name.split_once("Ram")?,
@@ -1318,6 +1318,9 @@ mod tests {
         // Taking an address needs no width.
         let unit = build(&ctx, "me", "void me(void) { x = DAT_b4000000._4_4_; }", &[], &[]);
         assert!(unit.contains("#define DAT_b4000000 (*(__typeof__(undefined) *)0xb4000000U)"));
+        // What Ghidra prints for an address without a symbol beside a wider global.
+        let unit = build(&ctx, "me", "void me(void) { x = ram0x81000008; }", &[], &[access("0x81000008", 8)]);
+        assert!(unit.contains("#define ram0x81000008 (*(__typeof__(ulonglong) *)0x81000008U)"));
         // No width, no declaration: better a compile error than a guess.
         assert!(!unit.contains("#define lRam81000020") && !unit.contains("#define uRegister"));
     }
