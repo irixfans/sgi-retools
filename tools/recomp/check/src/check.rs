@@ -343,7 +343,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
     let (mut compared, mut replayed, mut faults, mut endless, mut quiet, mut overran) = (0, 0, 0, 0, 0, 0);
     let mut partial = false;
     // a second round, for a routine every ordinary case faulted in
-    for case in real.chain((0..2 * cases).map(|n| case(&unit, image.abi, n, n >= cases))) {
+    for mut case in real.chain((0..2 * cases).map(|n| case(&unit, image.abi, n, n >= cases))) {
         if case.pointers && (compared > 0 || endless > 0) {
             break;
         }
@@ -351,6 +351,9 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         if a.end == End::Limit && a.events() == 0 && !a.stuck {
             budget = QUIET_INSTRUCTIONS;
             a = execute(&Side { instructions: budget, body: original.body.clone(), ..original }, &case)?;
+        }
+        if let Some(recorded) = &mut case.recorded {
+            recorded.write_spilled(&a);
         }
         if a.end == End::Limit && (a.events() > 0 || a.stuck) {
             // on the original's own budget: with more, one that only gets further would leave nothing to compare
@@ -762,6 +765,20 @@ mod tests {
         assert!(matches!(checked("(core::ptr::read_volatile(b.offset(i as isize)) ^ (i == 7) as u8)", "overrun-wrong"), Verdict::Differs(c, _) if c == "calls"));
         // stopping where the buffer ends is not what the original does with a length of 8
         assert!(matches!(checked("{ if i == 7 { return 0; } core::ptr::read_volatile(b.offset(i as isize)) }", "overrun-short"), Verdict::Differs(..)));
+    }
+
+    #[test]
+    fn a_recorded_callees_update_of_a_spilled_argument_reaches_the_rewrites_copy() {
+        // addiu sp,-24; sw ra,16(sp); sw a0,24(sp); jal helper; addiu a0,sp,24; lw v0,24(sp); lw ra,16(sp); jr ra; addiu sp,24
+        let code = [0x27bd_ffe8, 0xafbf_0010, 0xafa4_0018, 0x0c40_0400, 0x27a4_0018, 0x8fa2_0018, 0x8fbf_0010, 0x03e0_0008, 0x27bd_0018];
+        let call = Recorded {
+            routine: AT, args: vec![5, 0, 0, 0], sp: 0xffff_ffff_8120_0000, returned: Some(true), stack_writes: vec![], returns: vec![(0, 0)],
+            reads: vec![crate::emu::Read { calls: 1, address: 0xffff_ffff_8120_0000, size: 4, value: 77 }],
+        };
+        let unit = |result: &str| format!("extern \"C\" {{ fn helper(a0: *mut i32) -> i32; }}\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) -> i32 {{ let mut pad = [0i32; 9]; core::hint::black_box(&mut pad); let mut own = x; helper(&mut own); {result} }}\n");
+        let checked = |result: &str, tag| verdict_of_with_recorded(None, &code, &[], &unit(result), tag, &Extra::default(), &[call.clone()]);
+        assert_eq!(checked("own", "spilled"), Verdict::PassRecorded);
+        assert!(matches!(checked("x", "spilled-stale"), Verdict::Differs(c, d) if c == "return value" && d.starts_with("recorded")));
     }
 
     #[test]

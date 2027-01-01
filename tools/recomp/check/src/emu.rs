@@ -135,6 +135,18 @@ impl Recorded {
         }
         self
     }
+
+    /// Has callees write a spilled argument through the pointer that the original handed them. The recording knows
+    /// only the slot's address, and a rewrite keeps its copy elsewhere.
+    pub fn write_spilled(&mut self, original: &Trace) {
+        for read in &self.reads {
+            let above = read.address.wrapping_sub(self.sp);
+            let handed = original.spilled.iter().rfind(|(calls, _, slot)| *calls <= read.calls && (*slot..slot + 4).contains(&above));
+            if let Some(&(calls, argument, slot)) = handed {
+                self.stack_writes.push(StackWrite { calls, argument, offset: above - slot, size: read.size, value: read.value });
+            }
+        }
+    }
 }
 
 /// Whether an access to this physical address is one of a device's registers.
@@ -179,6 +191,8 @@ pub struct Trace {
     pub calls: Vec<(String, Vec<Value>)>,
     /// The run got back to an instruction with nothing changed, so it goes round for ever.
     pub stuck: bool,
+    /// Pointers to o32's home slots handed to callees: the call, the argument register and the slot's offset.
+    pub spilled: Vec<(usize, usize, u64)>,
     /// Device accesses, in order.
     pub device: Vec<Access>,
     /// Address and size of each RAM load through o32's uncached segment.
@@ -705,7 +719,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     let e = |x| anyhow!("unicorn: {x:?}");
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | if side.little.is_some() { Mode::LITTLE_ENDIAN } else { Mode::BIG_ENDIAN }).map_err(e)?;
     uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
-    let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), stuck: false, device: Vec::new(), uncached: BTreeSet::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new(), before: BTreeMap::new() };
+    let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), stuck: false, spilled: Vec::new(), device: Vec::new(), uncached: BTreeSet::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new(), before: BTreeMap::new() };
     let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, pointers: case.pointers, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new(), uncached: None, spin: None, moving: None, walks: HashMap::new(), overran: false }));
     let mut loaded = Vec::new();
     {
@@ -942,6 +956,11 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
                 if !index && *arg == Value::Stack && slot < if abi == Abi::O32 { 4 } else { 8 } {
                     let at = uc.reg_read(ARGS[slot]).unwrap_or(0);
                     let at = if abi == Abi::O32 { extend(at as u32) } else { at };
+                    let above = at.wrapping_sub(extend(STACK_TOP));
+                    if abi == Abi::O32 && above < 16 {
+                        let call = s.trace.calls.len() + 1;
+                        s.trace.spilled.push((call, slot, above));
+                    }
                     let seen = 0x3000 + ((s.trace.calls.len() as u64) << 8) + n as u64;
                     // no further than the word: the pointer may be to one byte, with something live beside it
                     for (i, byte) in (0..4 - at % 4).zip(left_behind(mix(s.seed, seen))) {
