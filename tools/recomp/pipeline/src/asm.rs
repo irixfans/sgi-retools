@@ -147,7 +147,7 @@ pub fn built_addresses(image: &Image, code: &[u32], gp: Option<u64>) -> BTreeSet
 
 /// How many argument registers each indirect call in a routine is given: up to the highest one set since the
 /// previous call on any path there, or passed in by its own caller if there was none.
-pub fn indirect_arguments(code: &[u32], base: u64, params: u32, argument_registers: u32) -> Vec<(u64, u32)> {
+pub fn indirect_arguments(code: &[u32], base: u64, params: u32, argument_registers: u32, cases: impl Fn(usize) -> Vec<u64>) -> Vec<(u64, u32)> {
     let bit = |i: usize| {
         let register = code.get(i).copied().and_then(written).and_then(|r| r.checked_sub(4)).filter(|&n| n < argument_registers);
         register.map_or(0u32, |n| 1 << n)
@@ -181,6 +181,10 @@ pub fn indirect_arguments(code: &[u32], base: u64, params: u32, argument_registe
                     work.push((i + 2, 0));
                 }
                 (2, _) => work.extend(jumped.map(|at| (at, through_delay))),
+                (0, 8) if rs != 31 => {
+                    let inside = cases(i).into_iter().filter_map(|t| t.checked_sub(base)).map(|at| (at as usize / 4, through_delay));
+                    work.extend(inside.filter(|c| c.0 < code.len()));
+                }
                 (0, 8) => {}
                 (1, _) if matches!(rt, 16 | 17) => work.push((i + 2, 0)),
                 (1 | 4..=7 | 20..=23, _) => {
@@ -303,14 +307,16 @@ pub fn switch_targets(code: &[u32], base: u64, i: usize, image: &Image) -> Vec<u
         return Vec::new();
     }
     let Some(table) = constant(code, sum, rs).or_else(|| constant(code, sum, rt)) else { return Vec::new() };
-    let table = table.wrapping_add_signed(signed(code[load]));
+    // a 32-bit image's addresses are not sign-extended
+    let address = |a: u64| if base <= u64::from(u32::MAX) { a & 0xffff_ffff } else { a };
+    let table = address(table.wrapping_add_signed(signed(code[load])));
     let Some(count) = (i.saturating_sub(16)..i).rev().find(|&k| code[k] >> 26 == 11).map(|k| u64::from(code[k] & 0xffff)) else {
         return Vec::new();
     };
     (0..count)
         .map_while(|n| image.read(table + width * n, width))
         .map(|b| b.iter().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-        .map(|e| if width == 4 { e as u32 as i32 as i64 as u64 } else { e })
+        .map(|e| address(if width == 4 { e as u32 as i32 as i64 as u64 } else { e }))
         .filter(|&e| e % 4 == 0 && e.abs_diff(base) < 0x10_0000)
         .collect()
 }
@@ -974,13 +980,25 @@ mod tests {
             0x0c40_9618, 0x2624_003f, 0x304300ff, 0xa202001b, 0x26240038, 0x0c409618, 0xa3a30025, 0x93a30025, 0x24010002, 0x304500ff,
             0x8e040004, 0x8d99_00dc, 0x0320_f809, 0x0000_0000, 0x8e040004, 0xa3a50026, 0x8db9_00d8, 0x0320_f809, 0x0000_0000, 0x93a5_0026,
         ];
-        assert_eq!(indirect_arguments(&words, 0x8101_b714, 2, 4), [(0x8101_b744, 2), (0x8101_b758, 1)]);
+        assert_eq!(indirect_arguments(&words, 0x8101_b714, 2, 4, |_| Vec::new()), [(0x8101_b744, 2), (0x8101_b758, 1)]);
         // a call on the other side of a branch takes nothing from this one: li a1; bne a0,zero; jalr; jr ra; jalr
         let branched = [0x2405_0005, 0x1480_0005, 0, 0x0320_f809, 0, 0x03e0_0008, 0, 0, 0x0320_f809, 0];
-        assert_eq!(indirect_arguments(&branched, 0, 0, 4), [(12, 2), (32, 2)]);
+        assert_eq!(indirect_arguments(&branched, 0, 0, 4, |_| Vec::new()), [(12, 2), (32, 2)]);
         // untouched incoming arguments are passed on before the first call
-        assert_eq!(indirect_arguments(&[0x0320_f809, 0], 0, 3, 4), [(0, 3)]);
+        assert_eq!(indirect_arguments(&[0x0320_f809, 0], 0, 3, 4, |_| Vec::new()), [(0, 3)]);
         // the argument in a call's delay slot is for that call only: jalr; move a3,s3; jalr
-        assert_eq!(indirect_arguments(&[0x0320_f809, 0x0260_3825, 0x0320_f809, 0], 0, 0, 4), [(0, 4), (8, 0)]);
+        assert_eq!(indirect_arguments(&[0x0320_f809, 0x0260_3825, 0x0320_f809, 0], 0, 0, 4, |_| Vec::new()), [(0, 4), (8, 0)]);
     }
+
+    #[test]
+    fn a_switch_case_keeps_the_arguments_set_before_the_switch() {
+        // li a1,5; sltiu at,a2,2; beqz at,+9; sll t6,a2,2; lui at,0x8100; addu at,at,t6; lw t6,0x100(at); jr t6; nop;
+        // case: jalr t9; nop; jr ra; jr ra; nop
+        let at = 0x8100_0000;
+        let code = [0x2405_0005, 0x2cc1_0002, 0x1020_0009, 0x0006_7080, 0x3c01_8100, 0x002e_0821, 0x8c2e_0100, 0x01c0_0008, 0, 0x0320_f809, 0, 0x03e0_0008, 0x03e0_0008, 0];
+        let table = [0x8100_0024u32, 0x8100_0024].iter().flat_map(|w| w.to_be_bytes()).collect();
+        let image = Image { spans: vec![(at + 0x100, table)] };
+        assert_eq!(indirect_arguments(&code, at, 0, 4, |i| switch_targets(&code, at, i, &image)), [(at + 36, 2)]);
+    }
+
 }

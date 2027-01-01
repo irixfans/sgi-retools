@@ -317,7 +317,7 @@ fn call_arguments(code: &asm::Image, routines: &[Routine], argument_registers: u
     for r in routines {
         let words: Vec<u32> = (0..r.size / 4).filter_map(|i| code.word(r.address + 4 * i)).collect();
         let params = r.prototype.as_deref().map_or(0, parameter_count);
-        for (at, count) in asm::indirect_arguments(&words, r.address, params, argument_registers) {
+        for (at, count) in asm::indirect_arguments(&words, r.address, params, argument_registers, |i| asm::switch_targets(&words, r.address, i, code)) {
             if count > 0 {
                 out.push_str(&format!("{at:x}\t{count}\n"));
             }
