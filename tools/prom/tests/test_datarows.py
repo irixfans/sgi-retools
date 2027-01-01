@@ -106,6 +106,19 @@ class Uncovered(unittest.TestCase):
         self.assertEqual([(r['address']['address'], r['type']) for r in doc['data']], [(hex(base + 16), 'void *[2]')])
 
 
+class CodePointers(unittest.TestCase):
+    def test_a_row_of_pointers_to_routines_is_typed_code_and_others_stay_void(self):
+        def row(at, typ, size):
+            return {'address': {'segment': 'seg', 'address': hex(at)}, 'size': hex(size), 'type': typ, 'name_kind': 'placeholder'}
+
+        def pointer(at, kind):
+            return {'segment': 'seg', 'address': hex(at), 'sure': True, 'target_kind': kind}
+        doc = {'data': [row(0x100, 'void *[3]', 12), row(0x200, 'void *', 4), row(0x300, 'void *[2]', 8)]}
+        datarows.code_pointers(doc, [pointer(0x100, 'routine'), pointer(0x108, 'routine'), pointer(0x200, 'data'),
+                                     pointer(0x300, 'routine'), pointer(0x304, 'label')])
+        self.assertEqual([r['type'] for r in doc['data']], ['code *[3]', 'void *', 'void *[2]'])
+
+
 class LateRows(unittest.TestCase):
     def test_a_pointer_whose_target_a_later_pass_rows_is_listed(self):
         at = image()[1]

@@ -105,6 +105,7 @@ public class ReDecompileExport extends GhidraScript {
             case "u64": case "uint64_t": case "unsigned long long": return new UnsignedLongLongDataType();
             case "f32": case "float": return new FloatDataType();
             case "f64": case "double": return new DoubleDataType();
+            case "code": return new FunctionDefinitionDataType("code");
             default: return null;
         }
     }

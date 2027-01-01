@@ -4,7 +4,7 @@ a string row for each NUL-terminated string in a gap. Sure stored pointers and l
 too; the report counts what a size limit leaves out. Everything comes from the image's bytes and the routines'
 accesses; names stay placeholders."""
 import struct
-from bisect import bisect
+from bisect import bisect, bisect_left
 from collections import defaultdict
 
 from .. import layouts
@@ -287,6 +287,20 @@ def carve(doc, pointers_):
     doc['data'] = sorted(out, key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
 
 
+def code_pointers(doc, pointers_):
+    """A pointer row whose sure pointers all land on routine starts holds code pointers: a call through void * is no C."""
+    kinds = defaultdict(dict)
+    for p in pointers_:
+        kinds[p['segment']][int(p['address'], 16)] = p['sure'] and p['target_kind'] == 'routine'
+    slots = {seg: sorted(m) for seg, m in kinds.items()}
+    for r in doc['data']:
+        if r['name_kind'] == 'placeholder' and r['type'].startswith('void *'):
+            seg, a, mine = r['address']['segment'], int(r['address']['address'], 16), slots.get(r['address']['segment'], [])
+            held = mine[bisect_left(mine, a):bisect_left(mine, a + int(r['size'], 16))]
+            if held and all(kinds[seg][x] for x in held):
+                r['type'] = 'code *' + r['type'][len('void *'):]
+
+
 def retarget(doc, rows):
     """Point each pointer row's target_row at the data row that now holds its target."""
     starts, ends = defaultdict(list), {}
@@ -510,6 +524,7 @@ def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
     # a later pass can give a pointer's target its first row; list that pointer, too late to decide any type
     rows += [r for r in pointers.find(an, doc, alone)[0] if (r['segment'], int(r['address'], 16)) not in words]
     rows.sort(key=lambda r: (r['segment'], int(r['address'], 16)))
+    code_pointers(doc, rows)
     final = dict(final, **{k: v for k, v in left.items() if k == 'at no data row'})
     if cut:
         final.update({'rows cut at %d bytes' % CAP: len(cut), 'bytes past a cut row': sum(cut)})
