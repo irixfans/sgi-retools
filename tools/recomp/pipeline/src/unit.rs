@@ -979,23 +979,62 @@ pub fn widen(mut routines: Vec<(&str, &mut Vec<Global>)>) {
 }
 
 /// The arguments of the call whose bracket opens at `open`.
-fn argument_count(c: &str, open: usize) -> usize {
-    let inside = &c[open + 1..];
-    let (mut depth, mut count, mut quote, mut escaped) = (0, 1, None, false);
-    for (at, ch) in inside.char_indices() {
+fn arguments(c: &str, open: usize) -> Vec<std::ops::Range<usize>> {
+    let (mut start, mut depth, mut quote, mut escaped, mut out) = (open + 1, 0, None, false, Vec::new());
+    for (at, ch) in c[open + 1..].char_indices().map(|(at, ch)| (open + 1 + at, ch)) {
         match (quote, ch) {
             _ if escaped => escaped = false,
             (Some(_), '\\') => escaped = true,
             (Some(q), _) => quote = Some(q).filter(|q| *q != ch),
             (None, '"' | '\'') => quote = Some(ch),
             (None, '(') => depth += 1,
-            (None, ')') if depth == 0 => return if inside[..at].trim().is_empty() { 0 } else { count },
+            (None, ')') if depth == 0 => {
+                if !out.is_empty() || !c[start..at].trim().is_empty() {
+                    out.push(start..at);
+                }
+                return out;
+            }
             (None, ')') => depth -= 1,
-            (None, ',') if depth == 0 => count += 1,
+            (None, ',') if depth == 0 => out.push(std::mem::replace(&mut start, at + 1)..at),
             _ => {}
         }
     }
-    0
+    Vec::new()
+}
+
+/// An n64 register holds a 32-bit value sign-extended, whatever its type. Ghidra passes an `undefined4` where the
+/// callee takes the whole register, and C would zero-extend it.
+pub fn extended_arguments(c: &str) -> String {
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+    let declared = |name: &str, ends: &[&str]| !name.is_empty() && name.chars().all(word) && ends.iter().any(|end| c.contains(&format!("undefined4 {name}{end}")));
+    let untyped = |argument: &str| match argument.strip_prefix("*(undefined4 *)") {
+        Some(rest) => rest.chars().all(word) || rest.starts_with('(') && arguments(rest, 0).last().is_some_and(|a| a.end + 1 == rest.len()),
+        None => declared(argument, &[";", ",", ")"]),
+    };
+    let called = |open: usize| {
+        let name = &c[c[..open].trim_end_matches(word).len()..open];
+        // a pointer is called through `(*`, which no cast starts with
+        let pointer = || {
+            let mut depth = 0;
+            let opens = c[..open].rfind(|ch| {
+                depth += i32::from(ch == ')') - i32::from(ch == '(');
+                depth == 0
+            });
+            opens.is_some_and(|at| c[at..].starts_with("(*"))
+        };
+        if name.is_empty() { pointer() } else { !["if", "while", "for", "switch", "return"].contains(&name) }
+    };
+    let body = c.find('{').unwrap_or(c.len());
+    let calls = c.match_indices('(').map(|(at, _)| at).filter(|&at| at > body && called(at));
+    let mut starts: Vec<usize> = calls
+        .flat_map(|at| arguments(c, at))
+        .filter(|a| untyped(c[a.clone()].trim()))
+        .map(|a| a.end - c[a].trim_start().len())
+        .collect();
+    starts.sort_unstable();
+    let mut out = c.to_owned();
+    starts.into_iter().rev().for_each(|at| out.insert_str(at, "(int)"));
+    out
 }
 
 /// A call resolved through a table passes what the table's other routines take. A routine that declares fewer
@@ -1006,9 +1045,9 @@ fn surplus_arguments(c: &str, own: &str, signatures: &BTreeMap<&str, &str>) -> S
     for name in identifiers(c).into_iter().filter(|name| *name != own) {
         let Some(signature) = signatures.get(name).filter(|s| !s.contains("...") && !s.ends_with("()")) else { continue };
         let Some(open) = signature.find('(') else { continue };
-        let declared = if signature.ends_with("(void)") { 0 } else { argument_count(signature, open) };
+        let declared = if signature.ends_with("(void)") { 0 } else { arguments(signature, open).len() };
         for (at, _) in out.clone().rmatch_indices(&format!("{name}(")) {
-            if !out[..at].ends_with(word) && argument_count(&out, at + name.len()) > declared {
+            if !out[..at].ends_with(word) && arguments(&out, at + name.len()).len() > declared {
                 out.replace_range(at..at + name.len(), &format!("(*(code *){name})"));
             }
         }
@@ -1167,6 +1206,13 @@ mod tests {
         assert_eq!(strings("while (p < \"0123\" && c == '\"') {"), "while (p < ((char *)0x20U) && c == '\"') {");
         // two places hold an empty string, so it cannot be told which is meant
         assert_eq!(strings("x = \"\"[i];"), "x = \"\"[i];");
+    }
+
+    #[test]
+    fn an_untyped_word_fills_an_n64_argument_register_with_its_sign() {
+        let c = "void f(undefined4 a0)\n{\n  undefined4 uVar1;\n  g(*(undefined4 *)((long)p + 0x38),\"(,\",uVar1,a0);\n  (**(code **)(p + 4))(1, *(undefined4 *)p);\n  x = (ulong)(uVar1) + h(*(undefined4 *)(p + 4) >> 1) + (int)(*q)(uVar1);\n  if (uVar1) {\n  }\n}\n";
+        let want = "void f(undefined4 a0)\n{\n  undefined4 uVar1;\n  g((int)*(undefined4 *)((long)p + 0x38),\"(,\",(int)uVar1,(int)a0);\n  (**(code **)(p + 4))(1, (int)*(undefined4 *)p);\n  x = (ulong)(uVar1) + h(*(undefined4 *)(p + 4) >> 1) + (int)(*q)((int)uVar1);\n  if (uVar1) {\n  }\n}\n";
+        assert_eq!(extended_arguments(c), want);
     }
 
     #[test]
