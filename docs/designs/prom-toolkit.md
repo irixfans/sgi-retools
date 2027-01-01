@@ -380,7 +380,9 @@ retools/tools/re-run --ghidra-export IMAGE --sgi-prom MANIFEST [--program NAME] 
   word that code loads from its constant address (or through a saved register that starts at a constant, also when the
   delay slot of the only branch into the loop sets it up, and only steps by a constant, as a loop over a table does: then
   the words from the first up to the first that is no pointer) and then calls or jumps through or reads or writes
-  through, or a word that code loads from its constant address whose value is exactly a routine start; `why` says which, or what is missing. The build prints how many doubtful pointers aim at a routine
+  through, or a word that code loads from its constant address whose value is exactly a routine start, or an 8-byte word that holds the address of a
+  routine start spelled in the unit's own high word (chance bytes do not spell it, and driver records leave null slots
+  and single pointers that no table rule reaches); `why` says which, or what is missing. The build prints how many doubtful pointers aim at a routine
   start (a relink leaves those unrelocated) and whether each is alone or in a run of two. `in_code` marks a literal pool among a routine's instructions, listed only when code loads it. Not listed:
   values that land inside a routine at no instruction of it, pointers into another segment, and
   strings no data row covers. A switch table is found from its dispatch (`symbols/jumptables.py`): an index is compared with

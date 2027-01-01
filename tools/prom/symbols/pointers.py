@@ -4,7 +4,8 @@ of the image's kind (kseg0 or kseg1 in a 32-bit unit; the unit's own, xkphys or 
 one) and lands on a routine start or inside a data row. It is sure only with evidence beyond the value: it sits in a
 table (three or more candidates a constant stride apart, aiming at the same kind of thing), or code loads it from its
 address, or through a pointer that steps along its table, and calls, jumps or loads and stores through the result, or code loads
-it from its address and its value is exactly a routine start. Everything else is listed as doubtful, with what is
+it from its address and its value is exactly a routine start, or it is an 8-byte word that spells a routine start in the unit's own
+high word. Everything else is listed as doubtful, with what is
 missing. A value that lands on an instruction inside a routine is a candidate too, a label until the code map enters it.
 A word inside a routine's range that no instruction reaches (a literal pool) is a candidate only when code
 loads it."""
@@ -383,6 +384,9 @@ def find(an, doc, alone=False, fresh=None, tables=None, only=None, zeroed=True, 
             if new and not facts and not into_bss:      # a value into bss is listed even with no row to name
                 left['at no data row'] += 1
                 continue
+            # nothing but a pointer holds a 64-bit unit's own spelling of a routine start, whatever sits around it
+            if not facts and wide and tk == 'routine' and v >> 32 == img.base >> 32 and row - img.base in starts:
+                facts = ['an 8-byte word that holds the address of a routine start']
             near = (off - width in cands) + (off + width in cands)
             what = 'inside a data row'
             if tk == 'routine':

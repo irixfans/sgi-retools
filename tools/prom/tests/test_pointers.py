@@ -6,6 +6,7 @@ Run: python3 tools/prom/tests/test_pointers.py
 """
 import json
 import os
+import struct
 import sys
 import unittest
 
@@ -13,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import analyze, build  # noqa: E402
 from prom.schema import SchemaError, validate_pointers  # noqa: E402
-from prom.symbols import pointers  # noqa: E402
+from prom.symbols import binary, pointers  # noqa: E402
 from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, i_type, lw, main_calling, pop, push  # noqa: E402
 
 T9 = 25
@@ -93,6 +94,17 @@ class Bss(unittest.TestCase):
         rows = pointers.find(analyze(data), doc)[0]
         self.assertTrue(next(r for r in rows if int(r['address'], 16) == BASE + at['table'] + 48)['sure'])
 
+
+
+class Wide(unittest.TestCase):
+    def test_a_routine_start_in_a_64_bit_unit_is_sure_beside_a_null_slot_and_alone(self):
+        base = 0xc000000010100000
+        a, b = base + 0, base + 8
+        words = [JR_RA, NOP, JR_RA, NOP, 0x0b, 0, a >> 32, a & 0xffffffff, 0, 0, b >> 32, b & 0xffffffff]
+        img = binary.Image(binary.Unit('seg', base, struct.pack('>%dI' % len(words), *words), [(0, 16)]))
+        doc = {'functions': [{'address': {'segment': 'seg', 'address': hex(x)}, 'size': '0x8'} for x in (a, b)], 'data': []}
+        rows = pointers.find(None, doc, only=img, zeroed=False)[0]
+        self.assertEqual([(r['target'], r['sure']) for r in rows], [(hex(a), True), (hex(b), True)])
 
 
 class Pointers(unittest.TestCase):
