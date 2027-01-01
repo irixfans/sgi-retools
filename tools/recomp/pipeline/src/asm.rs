@@ -114,7 +114,8 @@ pub fn indirect_arguments(code: &[u32], base: u64, params: u32, argument_registe
     let mut found: BTreeMap<u64, u32> = BTreeMap::new();
     let mut work = Vec::new();
     for root in 0..code.len() {
-        if given[root].is_some() || (root > 0 && code[root] == 0) {
+        // a delay slot belongs to the walks that pass its jump, and starts none of its own
+        if given[root].is_some() || (root > 0 && (code[root] == 0 || has_delay_slot(code[root - 1]))) {
             continue;
         }
         work.push((root, if root == 0 { (1u32 << params.min(argument_registers)) - 1 } else { 0 }));
@@ -198,6 +199,10 @@ fn branch(w: u32, pc: u64) -> Option<(u64, bool)> {
     let (op, rs, rt) = fields(w);
     let is = matches!(op, 4..=7 | 20..=23) || (op == 1 && rt < 4) || (op == 17 && rs == 8);
     is.then(|| (pc.wrapping_add_signed(4 + signed(w) * 4), op == 4 && rs == rt))
+}
+
+fn has_delay_slot(w: u32) -> bool {
+    matches!(w >> 26, 2 | 3) || (w >> 26 == 0 && matches!(w & 63, 8 | 9)) || (w >> 26 == 1 && w >> 19 & 1 == 0) || branch(w, 0).is_some()
 }
 
 fn jump_target(w: u32, pc: u64) -> u64 {
@@ -664,5 +669,7 @@ mod tests {
         assert_eq!(indirect_arguments(&branched, 0, 0, 4), [(12, 2), (32, 2)]);
         // untouched incoming arguments are passed on before the first call
         assert_eq!(indirect_arguments(&[0x0320_f809, 0], 0, 3, 4), [(0, 3)]);
+        // the argument in a call's delay slot is for that call only: jalr; move a3,s3; jalr
+        assert_eq!(indirect_arguments(&[0x0320_f809, 0x0260_3825, 0x0320_f809, 0], 0, 0, 4), [(0, 4), (8, 0)]);
     }
 }
