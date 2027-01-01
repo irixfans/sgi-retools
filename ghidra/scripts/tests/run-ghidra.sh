@@ -1,6 +1,7 @@
 #!/bin/sh
 # IrixJumpTables reads the case count from the compare the branch tests, and ReHandFunctions
-# takes a jump inside a curated body, or to a tail that nothing calls, for a jump.
+# takes a jump inside a curated body, or to a tail that nothing calls, for a jump. ReDecompileExport
+# names a global as the C does.
 #
 #   python3 ghidra/scripts/tests/synthetic.py SWITCH.bin
 #   ghidra/scripts/tests/run-ghidra.sh SWITCH.bin        (inside an image with analyzeHeadless)
@@ -55,4 +56,17 @@ if ! grep -q 'SharedReturn: function thunk' "$dir/headless.txt"; then
     exit 1
 fi
 
+# lui v0,0; sw zero,0(v0); jr ra; nop, with a label on address 0, where there is no memory
+printf '\074\002\000\000\254\100\000\000\003\340\000\010\000\000\000\000' > "$dir/label.bin"
+cp "$here/LabelZero.java" "$here/../ReDecompileExport.java" "$here/../ReDecompBudget.java" "$dir/scripts/"
+mkdir "$dir/export"
+echo '{"all": true, "names": [], "glob": [], "addresses": [], "timeout": 60}' > "$dir/export/export.json"
+analyzeHeadless "$dir" p -import "$dir/label.bin" -loader BinaryLoader -loader-baseAddr 0x88000000 \
+    -processor MIPS:BE:32:default -noanalysis -scriptPath "$dir/scripts" -preScript LabelZero.java \
+    -postScript ReDecompileExport.java "$dir/export" -deleteProject > "$dir/headless.txt" 2>&1 || { tail -40 "$dir/headless.txt" >&2; exit 1; }
+if ! grep '__gp_1 = 0' "$dir/export/functions.jsonl" | grep -q '"name": *"_gp_1"'; then
+    grep 'SCRIPT ERROR' "$dir/headless.txt" >&2 || true
+    cat "$dir/export/functions.jsonl" >&2
+    exit 1
+fi
 echo ok

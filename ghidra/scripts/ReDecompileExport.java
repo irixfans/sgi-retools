@@ -459,7 +459,9 @@ public class ReDecompileExport extends GhidraScript {
                 continue;
             }
             Map<String, Object> row = new LinkedHashMap<>();
-            row.put("name", symbol.getName());
+            // where there is no memory Ghidra makes a name up here, but the C has the label
+            Symbol label = getSymbolAt(address);
+            row.put("name", label != null && symbol.getName().startsWith("UNK_") ? label.getName() : symbol.getName());
             row.put("address", hex(address));
             row.put("type", symbol.getDataType().getDisplayName());
             row.put("size", symbol.getSize());
