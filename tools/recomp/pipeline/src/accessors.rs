@@ -325,23 +325,48 @@ fn naked_accessor(unit: &str, body: &[String], returns_value: bool) -> Option<St
         &head[..start]))
 }
 
+fn restore_after_sync(words: &[u32]) -> Option<u32> {
+    let [.., 0x1580_0003, 0, 0x0000_000f, restore, 0x03e0_0008, 0] = words else { return None };
+    (restore & 0xffff_07ff == 0x44a4_0000).then_some(restore >> 11 & 31)
+}
+
+fn keep_sync_restore(unit: &str, register: u32) -> Option<String> {
+    let (_, signature) = unit.split_once("pub unsafe extern \"C\" fn ")?;
+    let (_, formals) = signature.split_once('(')?;
+    let formal = formals.trim_start().trim_start_matches("mut ");
+    if !formal.starts_with("arg0:") || unit.contains("recomp_rt::dmtc1") { return None; }
+    let barrier = "recomp_rt::sync();";
+    let (before, after) = unit.split_once(barrier)?;
+    if after.contains(barrier) { return None; }
+    let indent = before.rsplit('\n').next().unwrap_or_default();
+    if !indent.trim().is_empty() { return None; }
+    Some(format!("{before}{barrier}\n{indent}recomp_rt::dmtc1::<{register}>(arg0 as u64);{after}"))
+}
+
 /// Preserve entry registers and TLB operations that the decompiler models as expressions.
 pub fn write_context_accessors(image: &Image, routines: &[(u64, u64)], raw: &Path, out: &Path) -> Result<usize> {
     let mut written = 0;
     for &(address, size) in routines {
         let words = (0..size / 4).map(|i| image.word(address + 4 * i)).collect::<Option<Vec<_>>>();
-        let Some((body, returns_value)) = words.as_deref().and_then(|w| {
-            frame_stores(w).or_else(|| read_entry_register(w)).or_else(|| update_entry_result(w))
-                .or_else(|| tlb_sequence(w)).or_else(|| frame_restore(w))
-        }) else { continue };
+        let Some(words) = words.as_deref() else { continue };
+        let body = frame_stores(words).or_else(|| read_entry_register(words)).or_else(|| update_entry_result(words))
+            .or_else(|| tlb_sequence(words)).or_else(|| frame_restore(words));
+        let restore = restore_after_sync(words);
+        if body.is_none() && restore.is_none() { continue; }
         let file = format!("r_{address:x}.rs");
         let path = out.join(&file);
+        let typed = path.is_file() && path.with_extension("rs.typed").is_file();
         let source = if path.is_file() { path.clone() } else { raw.join(file) };
         if !source.is_file() {
             continue;
         }
         let unit = std::fs::read_to_string(source)?;
-        if let Some(unit) = naked_accessor(&unit, &body, returns_value) {
+        let replacement = match body {
+            Some((instructions, returns_value)) => naked_accessor(&unit, &instructions, returns_value),
+            None if typed => restore.and_then(|register| keep_sync_restore(&unit, register)),
+            None => None,
+        };
+        if let Some(unit) = replacement {
             std::fs::write(&path, unit)?;
             std::fs::write(path.with_extension("rs.typed"), "")?;
             written += 1;
@@ -363,6 +388,15 @@ mod tests {
         assert_eq!(fir, ["cfc1 $2,$0", "nop", "jr $31", "nop"]);
         assert!(read_entry_register(&[0x03a0_1025, 0x4442_0000, 0x03e0_0008, 0]).is_none());
         assert!(read_entry_register(&[0x03e0_0008, 0x03e0_0008, 0x03a0_1025]).is_none());
+    }
+
+    #[test]
+    fn a_conditional_fp_restore_stays_after_the_barrier() {
+        let words = [0x1580_0003, 0, 0xf, 0x44a4_1000, 0x03e0_0008, 0];
+        let src = "pub unsafe extern \"C\" fn restore(arg0: i64) {\n    if ready() {\n        recomp_rt::sync();\n    }\n}";
+        let unit = keep_sync_restore(src, restore_after_sync(&words).unwrap()).unwrap();
+        assert!(unit.contains("recomp_rt::sync();\n        recomp_rt::dmtc1::<2>(arg0 as u64);\n    }"));
+        assert!(keep_sync_restore(&unit, 2).is_none());
     }
 
     #[test]
