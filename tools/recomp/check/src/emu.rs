@@ -291,10 +291,12 @@ fn replay(uc: &mut Unicorn<()>, state: &mut State, abi: Abi, recorded: &Recorded
     // the caller's stack arguments are there on entry, however late the original loads them
     let incoming = if abi == Abi::O32 { 16..0x100 } else { 0..0x100 };
     let early = recorded.reads.iter().filter(|r| calls == 0 && r.calls > 0 && incoming.contains(&r.address.wrapping_sub(recorded.sp)));
-    for read in recorded.reads.iter().filter(|r| r.calls == calls).chain(early) {
-        // arguments on the stack move with it
-        let above = read.address.wrapping_sub(recorded.sp);
-        let address = if above < 0x100 { extend(STACK_TOP + above as u32) } else { read.address };
+    // arguments on the stack move with it, but a pointer into the caller's frame still holds the recorded address
+    let places = |r: &Read| {
+        let above = r.address.wrapping_sub(recorded.sp);
+        std::iter::once(r.address).chain((above < 0x100).then(|| extend(STACK_TOP + above as u32)))
+    };
+    for (read, address) in recorded.reads.iter().filter(|r| r.calls == calls).chain(early).flat_map(|r| places(r).map(move |at| (r, at))) {
         let phys = physical(address);
         if is_device(abi, phys, &state.loaded) {
             continue;
@@ -1317,6 +1319,20 @@ mod tests {
         let case = Case { args: recorded.args.clone(), seed: 7, pointers: false, recorded: Some(recorded) };
         // lw v0,16(sp); jr ra; nop
         assert!(matches!(run_case(&[0x8fa2_0010, JR_RA, NOP], &case).end, End::Returned(40, _)));
+    }
+
+    #[test]
+    fn an_argument_pointing_at_the_bottom_of_the_callers_frame_finds_what_was_there() {
+        let recorded = Recorded {
+            routine: extend(AT),
+            args: vec![0xa800_0000_0120_0000, 0, 0, 0, 0, 0, 0, 0],
+            sp: 0xa800_0000_0120_0000,
+            reads: vec![Read { calls: 0, address: 0xa800_0000_0120_0000, size: 8, value: 40 }],
+            returns: Vec::new(),
+        };
+        let case = Case { args: recorded.args.clone(), seed: 7, pointers: false, recorded: Some(recorded) };
+        // ld v0,0(a0); jr ra; nop
+        assert!(matches!(run_case_as(Abi::N64, &[0xdc82_0000, JR_RA, NOP], &case).end, End::Returned(40, _)));
     }
 
     #[test]
