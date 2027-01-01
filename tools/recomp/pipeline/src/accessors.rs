@@ -228,6 +228,22 @@ fn read_entry_register(words: &[u32]) -> Option<(Vec<String>, bool)> {
     (reads == 1).then_some((instructions, true))
 }
 
+fn update_entry_result(words: &[u32]) -> Option<(Vec<String>, bool)> {
+    let &[update, 0x03e0_0008, effect] = words else { return None };
+    let (update, effect) = if update >> 16 == 0x3442 && effect & 0xffff_07ff == 0x44a2_0000 {
+        (format!("ori $2,$2,{}", update as u16), format!("dmtc1 $2,$f{}", effect >> 11 & 31))
+    } else if update & 0xffff_f83f == 0x0002_103e && effect >> 26 == 63 {
+        let (base, value) = (effect >> 21 & 31, effect >> 16 & 31);
+        if !(4..=11).contains(&base) || !(4..=11).contains(&value) {
+            return None;
+        }
+        (format!("dsrl32 $2,$2,{}", update >> 6 & 31), format!("sd ${value},{}(${base})", effect as i16))
+    } else {
+        return None;
+    };
+    Some((vec![update, "jr $31".to_owned(), effect], true))
+}
+
 fn tlb_sequence(words: &[u32]) -> Option<(Vec<String>, bool)> {
     let [.., 0x03e0_0008, _] = words else { return None };
     let mut used_tlb = false;
@@ -292,7 +308,9 @@ pub fn write_context_accessors(image: &Image, routines: &[(u64, u64)], raw: &Pat
     let mut written = 0;
     for &(address, size) in routines {
         let words = (0..size / 4).map(|i| image.word(address + 4 * i)).collect::<Option<Vec<_>>>();
-        let Some((body, returns_value)) = words.as_deref().and_then(|w| frame_stores(w).or_else(|| read_entry_register(w)).or_else(|| tlb_sequence(w))) else { continue };
+        let Some((body, returns_value)) = words.as_deref().and_then(|w| {
+            frame_stores(w).or_else(|| read_entry_register(w)).or_else(|| update_entry_result(w)).or_else(|| tlb_sequence(w))
+        }) else { continue };
         let file = format!("r_{address:x}.rs");
         let path = out.join(&file);
         let source = if path.is_file() { path.clone() } else { raw.join(file) };
@@ -331,6 +349,16 @@ mod tests {
         assert!(returns);
         assert_eq!(body, ["dmfc0 $13,$10", "dmtc0 $4,$10", "tlbp", "mfc0 $2,$0", "jr $31", "dmtc0 $13,$10"]);
         assert!(tlb_sequence(&[0x1000_0001, 0x4200_0008, 0x03e0_0008, 0]).is_none());
+    }
+
+    #[test]
+    fn the_incoming_result_register_is_updated_before_the_delay_slot() {
+        let (body, returns) = update_entry_result(&[0x3442_0004, 0x03e0_0008, 0x44a2_3800]).unwrap();
+        assert!(returns);
+        assert_eq!(body, ["ori $2,$2,4", "jr $31", "dmtc1 $2,$f7"]);
+        let (body, _) = update_entry_result(&[0x0002_107e, 0x03e0_0008, 0xfc85_0008]).unwrap();
+        assert_eq!(body, ["dsrl32 $2,$2,1", "jr $31", "sd $5,8($4)"]);
+        assert!(update_entry_result(&[0x0002_107e, 0x03e0_0008, 0xffa5_0008]).is_none());
     }
 
     #[test]
