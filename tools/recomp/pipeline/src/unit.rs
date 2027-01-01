@@ -449,8 +449,12 @@ fn one_frame(c: &str) -> String {
     // `_name` is Ghidra's access over a local and the ones after it, as wide as the piece it moves
     let wide = |name: &str| {
         let rest = statements.split_once(&format!(" _{name} = "))?.1;
-        let piece = rest.split_once(';')?.0.strip_suffix('_')?;
-        sized(piece.rsplit_once('_')?.1.parse().ok()?, false)
+        let piece = rest.split_once(';')?.0;
+        if piece.starts_with("CONCAT12(") || piece.starts_with("CONCAT21(") {
+            return Some(3);
+        }
+        let bytes = piece.strip_suffix('_')?.rsplit_once('_')?.1.parse().ok()?;
+        sized(bytes, false).map(|_| bytes)
     };
     if locals.len() < 2 || !locals.iter().any(|(_, name, array, offset)| *array || *offset > 0 || wide(name).is_some()) {
         return c.to_owned();
@@ -459,6 +463,7 @@ fn one_frame(c: &str) -> String {
     let high = locals.iter().map(|l| l.3).max().unwrap_or(0).max(0) + 32;
     let mut out = String::new();
     let mut declared = false;
+    let mut body = statements.to_owned();
     for line in declarations.split_inclusive('\n') {
         let Some((ty, name, array, offset)) = local(line) else {
             out.push_str(line);
@@ -477,13 +482,28 @@ fn one_frame(c: &str) -> String {
             _ => format!("(*{at})"),
         };
         out.push_str(&format!("#define {name} {value}\n"));
-        if let Some(ty) = wide(name) {
+        let bytes = wide(name);
+        if bytes == Some(3) {
+            // The wider name covers three bytes, so a word access would touch the next byte.
+            let at = format!("(char *)stack_block + {}", offset - low);
+            let assign = format!("_{name} = ");
+            for (start, _) in body.clone().rmatch_indices(&assign) {
+                let rhs = start + assign.len();
+                if !body[..start].rsplit('\n').next().unwrap_or_default().trim().is_empty() {
+                    continue;
+                }
+                if let Some((value, _)) = body[rhs..].split_once(';') {
+                    body.replace_range(start..rhs + value.len(), &format!("PUT3({at}, {value})"));
+                }
+            }
+            out.push_str(&format!("#define _{name} GET3({at})\n"));
+        } else if let Some(ty) = bytes.and_then(|size| sized(size, false)) {
             out.push_str(&format!("#define _{name} (*({ty} *)((char *)stack_block + {}))\n", offset - low));
         }
     }
     // the last declaration lost its newline to the split
     let gap = if out.ends_with('\n') { "  \n" } else { "\n  \n" };
-    out + gap + statements
+    out + gap + &body
 }
 
 /// An array `one_frame` moved into the shared block is a pointer there, so its name is already its address.
@@ -1652,6 +1672,18 @@ mod tests {
         let out = one_frame(c);
         assert!(out.contains("#define _local_a08 (*(ulonglong *)((char *)stack_block + 0))\n"), "{out}");
         assert!(out.contains("#define uStack_a04 (*(ushort *)((char *)stack_block + 4))\n"), "{out}");
+    }
+
+    #[test]
+    fn a_three_byte_stack_alias_preserves_the_following_byte() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 8 };
+        let c = "uint me(void)\n\n{\n  uchar local_53;\n  ushort local_52;\n  \n  _local_53 = CONCAT12(1, 0x2345);\n  return CONCAT13(0, _local_53);\n}\n";
+        let unit = build(&ctx, "me", c, &[], &[]);
+        assert!(unit.contains("PUT3((char *)stack_block + 5, CONCAT12(1, 0x2345));"), "{unit}");
+        assert!(unit.contains("#define _local_53 GET3((char *)stack_block + 5)"), "{unit}");
+        assert!(unit.contains("return CONCAT13(0, _local_53);"), "{unit}");
+        assert!(unit.contains("#define local_52 (*(ushort *)((char *)stack_block + 6))"), "{unit}");
     }
 
     #[test]
