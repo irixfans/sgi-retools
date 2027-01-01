@@ -1,0 +1,47 @@
+#!/bin/sh
+# Ghidra keeps every CP0 access of 64-bit code, as tools/recomp/ghidra/tests/o32.sh checks for o32.
+#
+#   tools/recomp/ghidra/tests/n64.sh DIR        DIR is scratch, outside the source tree
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$1"
+cd "$1"
+sed 's/ *#.*//' <<'EOF2' | while read -r w; do
+40034800 # ticks(void): mfc0 v1,Count
+40024800 # mfc0 v0,Count
+03e00008 # jr ra
+0043102f # dsubu v0,v0,v1
+40036000 # write_entry(void): mfc0 v1,Status
+40806000 # mtc0 zero,Status
+42000002 # tlbwi
+03e00008 # jr ra
+40836000 # mtc0 v1,Status
+40235000 # probe(void): dmfc0 v1,EntryHi
+40a05000 # dmtc0 zero,EntryHi
+42000008 # tlbp
+03e00008 # jr ra
+40a35000 # dmtc0 v1,EntryHi
+40809000 # watch(void): mtc0 zero,WatchLo
+03e00008 # jr ra
+40a09800 # dmtc0 zero,WatchHi
+EOF2
+    for byte in $(echo "$w" | sed 's/../0x& /g'); do printf "\\$(printf %03o "$byte")"; done
+done > n64.bin
+cat > functions.json <<'EOF2'
+[{"entry": "0x81000000", "end": "0x81000010", "name": "ticks"}, {"entry": "0x81000010", "end": "0x81000024", "name": "write_entry"},
+ {"entry": "0x81000024", "end": "0x81000038", "name": "probe"}, {"entry": "0x81000038", "end": "0x81000044", "name": "watch"}]
+EOF2
+cat > types.json <<'EOF2'
+{"prototypes": [{"address": "0x81000000", "prototype": "long ticks(void)"}, {"address": "0x81000010", "prototype": "void write_entry(void)"},
+ {"address": "0x81000024", "prototype": "void probe(void)"},
+ {"address": "0x81000038", "prototype": "void watch(void)"}]}
+EOF2
+"$here/../../../re-run" --no-prune-images --workspace "$PWD" --ghidra-export n64.bin --flat --load 0x81000000 \
+    --processor MIPS:BE:64:default --hand-functions functions.json --types types.json --decompile-all > log.txt 2>&1 ||
+    { tail -40 log.txt >&2; exit 1; }
+c=$(python3 -c 'import json, sys; print("\n".join(f.get("c") or "" for f in json.load(open(sys.argv[1]))["functions"]))' "$(sed -n 's/.* functions to //p' log.txt)")
+for want in '(long)iVar2 - (long)iVar1' 'iVar1 = Status;' 'setCopReg(0,0xc,(long)iVar1);' 'EntryHi = uVar1;' 'setCopReg(0,0x12,0);' 'WatchHi = 0;'; do
+    case $c in *"$want"*) ;; *) printf 'no %s in:\n%s\n' "$want" "$c" >&2; exit 1 ;; esac
+done
+case $c in *in_* | *extraout_*) printf 'a register nothing sets:\n%s\n' "$c" >&2; exit 1 ;; esac
+echo ok

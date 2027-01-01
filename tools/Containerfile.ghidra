@@ -63,15 +63,21 @@ COPY ghidra/processors/ia64/Module.manifest ghidra/processors/ia64/extension.pro
 COPY ghidra/processors/ia64/data /opt/ghidra/Ghidra/Processors/IA64/data
 COPY --from=ia64-slaspec /ia64.slaspec /opt/ghidra/Ghidra/Processors/IA64/data/languages/ia64.slaspec
 # o32 code on a 64-bit MIPS: Ghidra's own language with 32-bit FPRs, and o32's calling conventions.
-# CP0 registers change by themselves and by instructions that do not name them, so they are volatile.
+# CP0 registers change by themselves and by instructions that do not name them, so they are volatile,
+# in o32 and in every language on Ghidra's own big-endian 64-bit SLEIGH, which now gets cp0.sed too.
+# There mtc0 names its register by number, or it would be the assignment dmtc0 also is.
 COPY ghidra/processors/mips-o32 /opt/ghidra/Ghidra/Processors/MIPS/data/languages
 RUN cd /opt/ghidra/Ghidra/Processors/MIPS/data/languages \
  && sed 's/^@define FREGSIZE "8"/@define FREGSIZE "4"/' mips.sinc > mipsfp32.sinc \
  && sed '/^:dm[ft]c1/,/^}/s/\bfs\b/fsD/g' mips64Instructions.sinc > mips64fp32.sinc \
  && sed -f cp0.sed mips32Instructions.sinc > mips32fp32.sinc \
- && sed 's|^  <register_data>|  <volatile outputop="write_volatile" inputop="read_volatile">\n    <range space="register" first="0x2000" last="0x20ff"/>\n  </volatile>\n&|' mips64.pspec > mips64fp32.pspec \
+ && sed -e '/^:mtc0 /s/& RD0 &/\& RD0 \& RD0thread \&/' -e '/^:mtc0 /,/^}/s/RD0 = sext(.*)/setCopReg(0:1, RD0thread:1, RTsrc)/' mips32fp32.sinc > mips32n64.sinc \
+ && sed -i 's|^  <register_data>|  <volatile outputop="write_volatile" inputop="read_volatile">\n    <range space="register" first="0x2000" last="0x20ff"/>\n  </volatile>\n&|' mips64.pspec mips64_16e.pspec mips64micro.pspec mips64R6.pspec \
+ && cp mips64.pspec mips64fp32.pspec \
+ && sed -i 's/"mips32Instructions.sinc"/"mips32n64.sinc"/' mips64be.slaspec \
  && /opt/ghidra/support/sleigh mips64fp32be.slaspec \
- && chmod a+r mips*fp32*
+ && /opt/ghidra/support/sleigh mips64be.slaspec \
+ && chmod a+r mips*fp32* mips32n64.sinc mips64be.sla
 COPY ghidra/import/sn2-prom/ghidra_scripts/SN2PromImport.java /opt/re-scripts/
 COPY ghidra/import/sgi-prom/ghidra_scripts/SgiPromImport.java /opt/re-scripts/
 RUN /opt/ghidra/support/sleigh /opt/ghidra/Ghidra/Processors/IA64/data/languages/ia64.slaspec \
