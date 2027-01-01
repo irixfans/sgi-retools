@@ -47,7 +47,8 @@ fn signature(sig: &syn::Signature, aliases: &HashMap<String, syn::Type>, abi: Ab
         syn::ReturnType::Default => 0,
         syn::ReturnType::Type(_, t) => mask(t, aliases, abi),
     };
-    Signature { params: params.collect(), result }
+    let pointer = matches!(&sig.output, syn::ReturnType::Type(_, t) if spelled(t, aliases).starts_with('*'));
+    Signature { params: params.collect(), result, pointer }
 }
 
 /// A type with the unit's aliases expanded and C's names for the integers replaced.

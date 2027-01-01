@@ -726,6 +726,19 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_of_a_made_up_tree_ends() {
+        // count(p): 0 for null, else 1 + count(helper(p)) + count(helper(p))
+        let code = [
+            0x1480_0003, 0, 0x03e0_0008, 0x0000_1025, 0x27bd_ffe0, 0xafbf_0010, 0xafb0_0014, 0xafb1_0018, 0x0080_8025, 0x0c40_0400, 0,
+            0x0c40_0000, 0x0040_2025, 0x2451_0001, 0x0c40_0400, 0x0200_2025, 0x0c40_0000, 0x0040_2025, 0x0051_1021, 0x8fbf_0010,
+            0x8fb0_0014, 0x8fb1_0018, 0x03e0_0008, 0x27bd_0020,
+        ];
+        let unit = |one: u32| format!("extern \"C\" {{ fn helper(a0: *mut u32) -> *mut u32; }}\n#[no_mangle]\npub unsafe extern \"C\" fn caller(p: *mut u32) -> u32 {{ if p.is_null() {{ return 0; }} let n = {one} + caller(helper(p)); n + caller(helper(p)) }}\n");
+        assert_eq!(verdict_of(None, &code, &[], &unit(1), "tree", &Extra::default()), Verdict::Pass);
+        assert!(matches!(verdict_of(None, &code, &[], &unit(2), "tree-wrong", &Extra::default()), Verdict::Differs(..)));
+    }
+
+    #[test]
     fn a_jump_into_the_routines_own_uncached_alias_runs_it() {
         // lui t0,0xa100; addiu t0,16; jr t0; nop; li v0,7; jr ra; nop
         let code = [0x3c08_a100, 0x2508_0010, 0x0100_0008, 0, 0x2402_0007, 0x03e0_0008, 0];
