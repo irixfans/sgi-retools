@@ -243,6 +243,28 @@ def analyse_unit(img, idx, symtab, segment='', fixes=()):
     return funcs, match.Matcher(idx, img, funcs).run(), own, found
 
 
+def fold_cases(img, funcs):
+    """funcs with each switch's case blocks back in the routine that jumps to them: they run in its frame. A block that
+    is called, is a vector target or makes a frame of its own stays a routine."""
+    fresh = binary.Image(img.unit, img.alone)
+    fresh.siblings, fresh.links = img.siblings, img.links
+    out = {f.start: f for f in funcs}
+    spans = [(f.start // 4, (f.start + f.size) // 4, f.tail) for f in funcs if f.size]
+    fresh.flow.learn([(a, b) for a, b, _ in spans], {a for a, _, _ in spans}, jumptables.blocks(spans))
+    kept = {t for f in funcs for t in f.calls} | {t for _, t in img.vector_slots}
+    for lo, t in fresh.flow.switches:
+        home = max(s for s in out if s <= 4 * lo)
+        last = max(fresh.locate(v) for v in t['targets'])
+        cases = sorted(s for s in out if home < s <= last)
+        if not cases or any(s in kept or img.words[s // 4] >> 16 in (0x27bd, 0x67bd) and img.words[s // 4] & 0x8000 for s in cases):
+            continue
+        end = max(s + out[s].size for s in [home, *cases])
+        for s in cases:
+            del out[s]
+        out[home] = binary._scan(img, home // 4, end // 4)._replace(tail=out[home].tail)
+    return [out[s] for s in sorted(out)]
+
+
 def enter_tails(funcs, vectors=()):
     """(funcs, count): a shared tail that some routine calls or a vector slot targets is a routine of its own, entered at its
     first word from outside as well as by the fall-through of the code before it, so it stops being a tail. A jump into it
@@ -320,7 +342,7 @@ def code_document(an, file, idx, revision, load=None, board=None, fixes=(), fact
         if keys not in views:
             views[keys] = idx if keys is None else idx.view(keys)
         funcs, m, sym, found = analyse_unit(img, views[keys], symtab, unit.segment, fixes)
-        funcs, promoted = enter_tails(funcs)
+        funcs, promoted = enter_tails(fold_cases(img, funcs))
         funcs = enter_pointed(an, img, funcs, unit.segment, alone)
         entries = entry_offsets(img, roles.get(unit.segment, {}))
         funcs = split_at(img, funcs, entries)       # after matching, so no other routine's name moves

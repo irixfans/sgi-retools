@@ -369,6 +369,8 @@ retools/tools/re-run --ghidra-export IMAGE --sgi-prom MANIFEST [--program NAME] 
   code calls or jumps through the value or its table mostly holds routine starts, unless it is a label of a routine with a computed jump: a table of words that
   only look like pointers makes no routine. An entry at a delay slot overlaps the routine that owns it, and one at a
   routine's last delay slot needs no call. Elsewhere that routine ends at the entry and falls through into it.
+  A switch's case blocks are part of the routine that jumps to them, even past its return, unless one is called, is a
+  vector target or makes a frame of its own.
   `<image>.pointers.json` lists the pointers the image stores in its data, for a link step that moves code: a sorted
   list of `{segment, address, width, target, target_kind, target_row, sure, in_code, why}` (the `pointer` definition
   of the schema). A word is listed when it is not an instruction, is spelled as an address of its unit's kind and lands

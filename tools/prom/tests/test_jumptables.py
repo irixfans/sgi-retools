@@ -11,9 +11,9 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
-from prom import build  # noqa: E402
+from prom import analyze, build  # noqa: E402
 from prom.schema import validate_pointers  # noqa: E402
-from prom.symbols import binary, jumptables  # noqa: E402
+from prom.symbols import binary, code_document, jumptables, source  # noqa: E402
 from test_bounds import A0, BASE, JR_RA, NOP, T0, T1, addiu, assemble, daddu, i_type, jr, main_calling, pop, push, sltiu  # noqa: E402
 
 SLL2 = lambda rd, rt: rt << 16 | rd << 11 | 2 << 6        # noqa: E731
@@ -123,6 +123,16 @@ class Switch(unittest.TestCase):
             data, at = assemble(items)
             rows = json.loads(build.build(data, 'blob.img', None, [], None)[0]['blob.img.pointers.json'])
             self.assertEqual([r['sure'] for r in rows if int(r['address'], 16) - BASE - at['tab'] in sure], [True] * len(sure))
+
+    def test_cases_past_the_epilogue_are_part_of_the_routine_that_jumps_to_them(self):
+        items = [*main_calling('sw', 'other'), ('label', 'sw'), *push(), sltiu(T1, A0, 2), ('b0', T1, 'out'), NOP,
+                 SLL2(T1, A0), ('la', T0, 'tab'), *daddu(T0, T0, T1), i_type(0x23, T0, T0, 0), jr(T0), NOP,
+                 ('label', 'out'), *pop(), ('label', 'c0'), ('b', 'out'), addiu(2, 0, 10), ('label', 'c1'), ('b', 'out'), addiu(2, 0, 11),
+                 ('label', 'other'), *push(), *pop(), *[NOP] * 0x108, ('label', 'tab'), ('word', 'c0'), ('word', 'c1')]
+        data, at = assemble(items)
+        code = code_document(analyze(data), 'blob.img', source.Index().finish(), 'test', BASE, alone=False)[0]
+        sizes = {int(f['address']['address'], 16) - BASE: int(f['size'], 16) for f in code['functions']}
+        self.assertEqual((at['c0'] in sizes, at['c1'] in sizes, sizes[at['sw']]), (False, False, at['other'] - at['sw']))
 
     def test_two_runs_write_the_same_bytes(self):
         data, _ = image()
