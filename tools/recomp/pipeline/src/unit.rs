@@ -221,7 +221,8 @@ fn c_type(ty: &str, size: u64) -> String {
 /// The address and signedness in a name Ghidra makes up, such as `_DAT_81000000` or `iRambf000040`.
 fn made_up(name: &str) -> Option<(u64, bool)> {
     let plain = name.strip_prefix('_').unwrap_or(name);
-    let (prefix, digits) = match plain.strip_prefix("DAT_").or_else(|| plain.strip_prefix("UNK_")) {
+    let address = plain.strip_prefix("DAT_").or_else(|| plain.strip_prefix("UNK_")).or_else(|| name.strip_prefix("_var_"));
+    let (prefix, digits) = match address {
         Some(digits) => ("", digits),
         None => name.split_once("Ram")?,
     };
@@ -1046,6 +1047,17 @@ mod tests {
         assert!(unit.contains("#define DAT_b4000000 (*(__typeof__(undefined) *)0xb4000000U)"));
         // No width, no declaration: better a compile error than a guess.
         assert!(!unit.contains("#define lRam81000020") && !unit.contains("#define uRegister"));
+    }
+
+    #[test]
+    fn an_expanded_placeholder_uses_the_access_width() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[(0x9000_0000_0010_0000, 0x9000_0000_0020_0000)], types: None, pointer_bytes: 8 };
+        let globals = [global("var_9000000000100020", "0x9000000000100020", "undefined", 1)];
+        let accesses = [Access { address: "0x9000000000100020".into(), size: 8, ty: None, signed: true }];
+        let unit = build(&ctx, "me", "long me(void) { return _var_9000000000100020; }", &globals, &accesses);
+        assert!(unit.contains("#define _var_9000000000100020 (*(volatile __typeof__(longlong) *)0x9000000000100020UL)"));
+        assert!(made_up("var_9000000000100020").is_none());
     }
 
     #[test]
