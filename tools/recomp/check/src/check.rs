@@ -9,7 +9,7 @@ use object::read::archive::ArchiveFile;
 use object::{Object, ObjectSection, ObjectSymbol};
 use unicorn_engine::Mips64CpuModel;
 
-use crate::emu::{INSTRUCTIONS, QUIET_INSTRUCTIONS, REWRITE_INSTRUCTIONS, Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, mix, plausible, keeps_data_in_fp, Trace, swap_doublewords};
+use crate::emu::{INSTRUCTIONS, QUIET_INSTRUCTIONS, REWRITE_INSTRUCTIONS, Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, execute_with_prefix, mix, plausible, keeps_data_in_fp, Trace, swap_doublewords};
 use crate::unit::{self, Unit};
 
 /// The little-endian name of a big-endian target.
@@ -264,11 +264,11 @@ fn case(unit: &Unit, abi: Abi, n: u64, pointers: bool) -> Case {
 
 /// Runs the rewrite on the original's case. Little-endian o32 keeps a 64-bit value's halves the other way round,
 /// going in and coming out.
-fn run_rewrite(side: &Side, case: &Case, unit: &Unit) -> Result<Trace> {
+fn run_rewrite(side: &Side, case: &Case, unit: &Unit, prefix: Option<&Trace>) -> Result<Trace> {
     if side.little.is_none() || side.abi != Abi::O32 {
-        return execute(side, case);
+        return execute_with_prefix(side, case, prefix);
     }
-    let mut trace = execute(side, &swap_doublewords(case, &unit.signature))?;
+    let mut trace = execute_with_prefix(side, &swap_doublewords(case, &unit.signature), prefix)?;
     if let End::Returned(v0, v1) = trace.end {
         if unit.signature.result == u64::MAX {
             trace.end = End::Returned(v1, v0);
@@ -361,7 +361,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         }
         if a.end == End::Limit && (a.events() > 0 || a.stuck) {
             // on the original's own budget: with more, one that only gets further would leave nothing to compare
-            let b = run_rewrite(&Side { instructions: budget, body: translated.body.clone(), ..translated }, &case, &unit)?;
+            let b = run_rewrite(&Side { instructions: budget, body: translated.body.clone(), ..translated }, &case, &unit, None)?;
             // a rewrite that gets out may only have spent fewer instructions on the same long loop
             if !a.stuck && matches!(b.end, End::Returned(..)) {
                 continue;
@@ -374,7 +374,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
             continue;
         }
         if a.end == End::Overran {
-            let b = run_rewrite(&translated, &case, &unit)?;
+            let b = run_rewrite(&translated, &case, &unit, Some(&a))?;
             if let Some(cause) = prefix_difference(&a, &b) {
                 return Ok(Verdict::Differs(cause.into(), detail(&a, &b, cause)));
             }
@@ -385,7 +385,7 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
             faults += matches!(a.end, End::Fault(_)) as u64;
             continue;
         }
-        let mut b = run_rewrite(&translated, &case, &unit)?;
+        let mut b = run_rewrite(&translated, &case, &unit, None)?;
         // a short text elsewhere than in a literal is as likely some other zeroed memory
         b.texts.retain(|at, t| t.len() >= 4 || own.iter().any(|r| r.contains(at)));
         let unfinished = case.recorded.as_ref().is_some_and(|r| r.returned == Some(false));

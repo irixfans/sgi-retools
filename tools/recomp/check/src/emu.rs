@@ -721,6 +721,12 @@ fn builtin(uc: &mut Unicorn<()>, state: &mut State, name: &str) -> bool {
 }
 
 pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
+    execute_with_prefix(side, case, None)
+}
+
+/// Stop once every observable event in the original's valid prefix can be compared.
+pub fn execute_with_prefix(side: &Side, case: &Case, prefix: Option<&Trace>) -> Result<Trace> {
+    let prefix = prefix.filter(|t| !t.stuck).map(|t| (t.calls.len(), t.device.len(), t.privileged.len()));
     let e = |x| anyhow!("unicorn: {x:?}");
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | if side.little.is_some() { Mode::LITTLE_ENDIAN } else { Mode::BIG_ENDIAN }).map_err(e)?;
     uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
@@ -884,7 +890,10 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
     uc.add_code_hook(1, 0, move |uc, pc, _| {
         let mut s = s.borrow_mut();
         s.steps += 1;
-        if s.steps > limit || s.overran {
+        let done = prefix.is_some_and(|(calls, device, privileged)| {
+            s.trace.calls.len() >= calls && s.trace.device.len() >= device && s.trace.privileged.len() >= privileged
+        });
+        if s.steps > limit || s.overran || done {
             let _ = uc.emu_stop();
             return;
         }
@@ -1659,6 +1668,27 @@ mod tests {
             assert!(matches!(trace.end, End::Returned(result, _) if result == expected));
             assert_eq!(trace.calls.len(), 1);
         }
+    }
+
+    #[test]
+    fn a_prefix_replay_stops_after_every_kind_of_event_it_must_compare() {
+        // Save ra, call a helper, read two device registers, and return.
+        let words = [0x03e0_8025, 0x0c40_0400, NOP, 0x3c08_b400, 0x8d02_0000, 0x8d03_0004, 0x0200_0008, NOP];
+        let entry = extend(AT);
+        let segments = [(entry, words.iter().flat_map(|w: &u32| w.to_be_bytes()).collect())];
+        let callees = HashMap::from([(entry + 0x1000, "helper".into())]);
+        let signatures = HashMap::new();
+        let side = Side { instructions: INSTRUCTIONS, abi: Abi::O32, segments: &segments, entry, body: entry..entry + 4 * words.len() as u64,
+            tails: &[], callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None, strlen: &[] };
+        let case = Case { args: vec![], seed: 7, pointers: false, recorded: None };
+        let mut prefix = execute(&side, &case).unwrap();
+        assert_eq!((prefix.calls.len(), prefix.device.len()), (1, 2));
+        prefix.device.truncate(1);
+        prefix.end = End::Overran;
+        let replay = execute_with_prefix(&side, &case, Some(&prefix)).unwrap();
+        assert_eq!((replay.calls.len(), replay.device.len()), (1, 1));
+        assert_eq!(replay.end, End::Limit);
+        assert_eq!(prefix_difference(&prefix, &replay), None);
     }
 
     #[test]
