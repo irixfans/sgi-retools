@@ -197,9 +197,11 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     }
     let argument_registers = if image.abi == "o32" { 4 } else { 8 };
     let code = load_image(&paths.work.join("unpack"), name)?.0;
-    let indirect = call_arguments(&code, &facts.routines, argument_registers);
+    let (indirect, variadic_registers) = call_arguments(&code, &facts.routines, argument_registers);
     let calls: String = indirect.iter().map(|(address, count)| format!("{address:x}\t{count}\n")).collect();
     std::fs::write(input.join("calls.tsv"), calls)?;
+    let registers: String = variadic_registers.iter().map(|(address, count)| format!("{address:x}\t{count}\n")).collect();
+    std::fs::write(input.join("variadic-registers.tsv"), registers)?;
     std::fs::write(input.join("variadics.tsv"), variadics(&facts.routines))?;
     std::fs::write(input.join("CallArguments.java"), include_str!("../../ghidra/CallArguments.java"))?;
     std::fs::copy(paths.retools.join("ghidra/scripts/IrixJumpTables.java"), input.join("IrixJumpTables.java"))?;
@@ -338,22 +340,25 @@ fn variadics(routines: &[Routine]) -> String {
     routines.iter().filter_map(fixed).collect()
 }
 
-/// The indirect calls that are given arguments, by their call site.
-fn call_arguments(code: &asm::Image, routines: &[Routine], argument_registers: u32) -> BTreeMap<u64, u32> {
-    let mut out = BTreeMap::new();
+/// Argument counts for indirect calls and direct n64 variadic calls, by call site.
+fn call_arguments(code: &asm::Image, routines: &[Routine], argument_registers: u32) -> (BTreeMap<u64, u32>, BTreeMap<u64, u32>) {
+    let variadic: BTreeSet<_> = routines.iter().filter(|r| argument_registers == 8 && r.prototype.as_deref().is_some_and(|p| p.contains("..."))).map(|r| r.address).collect();
+    let (mut indirect, mut direct) = (BTreeMap::new(), BTreeMap::new());
     for r in routines {
         let words: Vec<u32> = (0..r.size / 4).filter_map(|i| code.word(r.address + 4 * i)).collect();
         let params = r.prototype.as_deref().map_or(0, parameter_count);
-        for (at, count) in asm::indirect_arguments(&words, r.address, params, argument_registers, |i| asm::switch_targets(&words, r.address, i, code)) {
+        for (at, count) in asm::call_registers(&words, r.address, params, argument_registers,
+                |target| variadic.contains(&target), |i| asm::switch_targets(&words, r.address, i, code)) {
             if count > 0 {
-                out.insert(at, count);
+                let counts = if code.word(at).is_some_and(|w| w >> 26 == 3) { &mut direct } else { &mut indirect };
+                counts.insert(at, count);
             }
         }
         if let Some((at, _, count)) = asm::register_dispatch(&words, r.address, code) && count > 0 {
-            out.insert(at, count);
+            indirect.insert(at, count);
         }
     }
-    out
+    (indirect, direct)
 }
 
 /// Prototypes widened to the argument registers a routine takes as they came, reading them or leaving them to a
@@ -644,6 +649,19 @@ mod tests {
     }
 
     #[test]
+    fn only_variadic_direct_calls_report_their_prepared_registers() {
+        // li a3,7; jal format; move a2,a0; jal other; nop; jr ra; nop
+        let words = [0x2407_0007, 0x0c00_0800, 0x0080_3025, 0x0c00_0c00, 0, 0x03e0_0008, 0];
+        let code = image(0x1000, &words);
+        let routines = [Routine { size: 28, ..routine(0x1000, "caller", None) },
+            routine(0x2000, "format", Some("void format(char *s, ...)")), routine(0x3000, "other", None)];
+        let (indirect, direct) = call_arguments(&code, &routines, 8);
+        assert!(indirect.is_empty());
+        assert_eq!(direct, BTreeMap::from([(0x1004, 4)]));
+        assert!(call_arguments(&code, &routines, 4).1.is_empty());
+    }
+
+    #[test]
     fn a_format_call_can_read_argument_registers_the_wrapper_leaves_alone() {
         let export: Export = serde_json::from_value(json!({"functions": [
             {"address": "0x1000", "c": "void show(long a0)\n{\n}\n"},
@@ -665,7 +683,7 @@ mod tests {
         let words = [0x2405_0001, 0x2406_0002, 0x0320_f809, 0x2407_0003, 0x03e0_0008, 0];
         let code = image(0x1000, &words);
         let routines = [Routine { size: 24, ..routine(0x1000, "dispatch", None) }];
-        let indirect = call_arguments(&code, &routines, 8);
+        let (indirect, _) = call_arguments(&code, &routines, 8);
         assert_eq!(indirect, [(0x1008, 4)].into_iter().collect());
         assert_eq!(
             passed_through(&export, &BTreeMap::new(), &indirect, 8, true, &code, &routines),

@@ -145,9 +145,9 @@ pub fn built_addresses(image: &Image, code: &[u32], gp: Option<u64>) -> BTreeSet
     found
 }
 
-/// How many argument registers each indirect call in a routine is given: up to the highest one set since the
+/// How many argument registers each indirect or selected direct call is given: up to the highest one set since the
 /// previous call on any path there, or passed in by its own caller if there was none.
-pub fn indirect_arguments(code: &[u32], base: u64, params: u32, argument_registers: u32, cases: impl Fn(usize) -> Vec<u64>) -> Vec<(u64, u32)> {
+pub fn call_registers(code: &[u32], base: u64, params: u32, argument_registers: u32, direct: impl Fn(u64) -> bool, cases: impl Fn(usize) -> Vec<u64>) -> Vec<(u64, u32)> {
     let bit = |i: usize| {
         let register = code.get(i).copied().and_then(written).and_then(|r| r.checked_sub(4)).filter(|&n| n < argument_registers);
         register.map_or(0u32, |n| 1 << n)
@@ -175,8 +175,9 @@ pub fn indirect_arguments(code: &[u32], base: u64, params: u32, argument_registe
             let jumped = (((base + 4 * i as u64 + 4) & !0x0fff_ffff) | u64::from(w & 0x03ff_ffff) << 2).checked_sub(base).map(|at| at as usize / 4);
             match (op, w & 63) {
                 (3, _) | (0, 9) => {
-                    if op == 0 {
-                        *found.entry(base + 4 * i as u64).or_default() |= through_delay;
+                    let at = base + 4 * i as u64;
+                    if op == 0 || direct(jump_target(w, at)) {
+                        *found.entry(at).or_default() |= through_delay;
                     }
                     work.push((i + 2, 0));
                 }
@@ -1016,14 +1017,14 @@ mod tests {
             0x0c40_9618, 0x2624_003f, 0x304300ff, 0xa202001b, 0x26240038, 0x0c409618, 0xa3a30025, 0x93a30025, 0x24010002, 0x304500ff,
             0x8e040004, 0x8d99_00dc, 0x0320_f809, 0x0000_0000, 0x8e040004, 0xa3a50026, 0x8db9_00d8, 0x0320_f809, 0x0000_0000, 0x93a5_0026,
         ];
-        assert_eq!(indirect_arguments(&words, 0x8101_b714, 2, 4, |_| Vec::new()), [(0x8101_b744, 2), (0x8101_b758, 1)]);
+        assert_eq!(call_registers(&words, 0x8101_b714, 2, 4, |_| false, |_| Vec::new()), [(0x8101_b744, 2), (0x8101_b758, 1)]);
         // a call on the other side of a branch takes nothing from this one: li a1; bne a0,zero; jalr; jr ra; jalr
         let branched = [0x2405_0005, 0x1480_0005, 0, 0x0320_f809, 0, 0x03e0_0008, 0, 0, 0x0320_f809, 0];
-        assert_eq!(indirect_arguments(&branched, 0, 0, 4, |_| Vec::new()), [(12, 2), (32, 2)]);
+        assert_eq!(call_registers(&branched, 0, 0, 4, |_| false, |_| Vec::new()), [(12, 2), (32, 2)]);
         // untouched incoming arguments are passed on before the first call
-        assert_eq!(indirect_arguments(&[0x0320_f809, 0], 0, 3, 4, |_| Vec::new()), [(0, 3)]);
+        assert_eq!(call_registers(&[0x0320_f809, 0], 0, 3, 4, |_| false, |_| Vec::new()), [(0, 3)]);
         // the argument in a call's delay slot is for that call only: jalr; move a3,s3; jalr
-        assert_eq!(indirect_arguments(&[0x0320_f809, 0x0260_3825, 0x0320_f809, 0], 0, 0, 4, |_| Vec::new()), [(0, 4), (8, 0)]);
+        assert_eq!(call_registers(&[0x0320_f809, 0x0260_3825, 0x0320_f809, 0], 0, 0, 4, |_| false, |_| Vec::new()), [(0, 4), (8, 0)]);
     }
 
     #[test]
@@ -1034,7 +1035,7 @@ mod tests {
         let code = [0x2405_0005, 0x2cc1_0002, 0x1020_0009, 0x0006_7080, 0x3c01_8100, 0x002e_0821, 0x8c2e_0100, 0x01c0_0008, 0, 0x0320_f809, 0, 0x03e0_0008, 0x03e0_0008, 0];
         let table = [0x8100_0024u32, 0x8100_0024].iter().flat_map(|w| w.to_be_bytes()).collect();
         let image = Image { spans: vec![(at + 0x100, table)] };
-        assert_eq!(indirect_arguments(&code, at, 0, 4, |i| switch_targets(&code, at, i, &image)), [(at + 36, 2)]);
+        assert_eq!(call_registers(&code, at, 0, 4, |_| false, |i| switch_targets(&code, at, i, &image)), [(at + 36, 2)]);
     }
 
 }

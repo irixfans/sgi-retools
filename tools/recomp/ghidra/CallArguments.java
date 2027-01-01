@@ -115,6 +115,14 @@ public class CallArguments extends GhidraScript {
     /** Gives calls to printf-like routines the arguments their literal format converts. */
     private int formatted(DecompInterface decompiler, File variadics, List<String> formatCalls) throws Exception {
         int given = 0;
+        Map<Address, Integer> prepared = new HashMap<>();
+        File registers = new File(variadics.getParentFile(), "variadic-registers.tsv");
+        if (registers.isFile()) {
+            for (String line : Files.readAllLines(registers.toPath())) {
+                String[] field = line.split("\t");
+                prepared.put(toAddr(Long.parseUnsignedLong(field[0], 16)), Integer.parseInt(field[1]));
+            }
+        }
         // the facts know which routines are variadic; the program does not always
         for (String line : Files.readAllLines(variadics.toPath())) {
             String[] field = line.split("\t");
@@ -139,21 +147,26 @@ public class CallArguments extends GhidraScript {
                     if (call.getOpcode() != PcodeOp.CALL || call.getNumInputs() <= fixed) {
                         continue;
                     }
-                    String format = text(call.getInput(fixed));
+                    Varnode formatValue = call.getInput(fixed);
+                    String format = text(formatValue);
                     boolean fromGpSlot = format == null && currentProgram.getDefaultPointerSize() == 8;
                     if (fromGpSlot) {
-                        Long address = formatAddress(high, call.getInput(fixed), at, 8);
+                        Long address = formatAddress(high, formatValue, at, 8);
                         format = address == null ? null : textAt(address);
                     }
                     List<DataType> converted = format == null ? List.of() : conversions(format);
-                    int count = format == null ? 0 : fixed + converted.size();
+                    int count = format == null ? prepared.getOrDefault(at, 0) : fixed + converted.size();
+                    // Calls can hide a stack slot's constant behind memory effects.
+                    if (format == null && (!formatValue.getAddress().isStackAddress() || count <= Math.max(fixed, call.getNumInputs() - 1))) {
+                        continue;
+                    }
                     boolean exact = format != null && fixesCount(format);
                     // In n64 each argument named by the format occupies one register slot.
                     boolean wide = currentProgram.getDefaultPointerSize() == 8;
                     if (wide && exact && count > 0) {
                         formatCalls.add("0x" + Long.toUnsignedString(at.getOffset(), 16) + "\t" + count);
                     }
-                    if (fromGpSlot && (count <= call.getNumInputs() - 1 || !exact)) {
+                    if (format != null && fromGpSlot && (count <= call.getNumInputs() - 1 || !exact)) {
                         continue;
                     }
                     // pinned even when it has them all here: a later pass can drop one
