@@ -26,7 +26,7 @@ check_calls() {
 }
 check_calls "$1" 'param_1,auStack_30)' PointerCalls
 check_calls "$1/signed" '((long)sVar1)' PointerCalls
-check_calls "$1/format" 'GOT printf has two arguments' GotFormat
+check_calls "$1/format" 'GOT printf has three arguments' GotFormat
 grep -Fq 'CallArguments: 1 calls given the arguments their format names' "$dir/headless.txt"
 check_calls "$1/variadic" 'CallArguments: 1 calls given the arguments their format names' PointerCalls print
 echo ok

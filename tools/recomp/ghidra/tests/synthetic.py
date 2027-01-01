@@ -61,12 +61,13 @@ words += [0] * (16 - len(words)) + [RA << 21 | 8, 0, 0, 0, 0x25640000]
 format_call = out / "format"
 format_call.mkdir(exist_ok=True)
 words = [daddiu(SP, SP, -32), sd(SP, RA, 24), 0x0e000024, 0, ld(GP, AT, -0x8000), daddiu(AT, A1, 0x30)]
-words += [0x0e000020, daddiu(AT, A0, 8), ld(SP, RA, 24), RA << 21 | 8, daddiu(SP, SP, 32)]
+words += [addiu(ZERO, A2, 42), 0x0e000020, daddiu(AT, A0, 8), ld(SP, RA, 24), RA << 21 | 8, daddiu(SP, SP, 32)]
 image = bytearray(0x8008)
 struct.pack_into(f">{len(words)}I", image, 0, *words)
 struct.pack_into(">II", image, 0x80, RA << 21 | 8, 0)
 struct.pack_into(">II", image, 0x90, RA << 21 | 8, 0)
-image[0x108:0x114] = b"role: %s\n\0\0\0"
+format_text = b"CPU %C: %s in %M\n\0"
+image[0x108:0x108 + len(format_text)] = format_text
 image[0x130:0x137] = b"worker\0"
 struct.pack_into(">Q", image, 0x8000, 0x88000100)
 (format_call / "calls.bin").write_bytes(image)

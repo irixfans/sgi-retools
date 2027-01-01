@@ -631,9 +631,12 @@ fn format_reads(name: &str, args: &[Value]) -> Option<(usize, Vec<u64>)> {
             b'%' => (open, longs) = (!open, 0),
             b'*' if open => read.push(u32::MAX.into()),
             b'l' if open => longs += 1,
+            // The PROM's %C prints the current CPU without reading a variadic slot.
+            b'C' if open => open = false,
             _ if open && c.is_ascii_alphabetic() && !b"hqjzt".contains(&c) => {
                 read.push(match c {
                     b'c' => 0xff,
+                    b'H' | b'M' | b'S' => u16::MAX.into(),
                     _ if longs > 1 => u64::MAX,
                     _ => u32::MAX.into(),
                 });
@@ -1450,6 +1453,8 @@ mod tests {
         assert!(format_reads("printf_init", &args).is_none());
         let mixed = [Value::Text(b"%c %d %llx".to_vec())];
         assert_eq!(format_reads("printf", &mixed).unwrap().1, [0xff, 0xffff_ffff, u64::MAX]);
+        let cpu = [Value::Text(b"CPU %C: %d %H %M %S".to_vec())];
+        assert_eq!(format_reads("printf", &cpu).unwrap().1, [0xffff_ffff, 0xffff, 0xffff, 0xffff]);
         // the PROM's %r, %R and %b each take a value and the table that names its bits
         let bits = [Value::Text(b"%r %8R %b %d".to_vec())];
         assert_eq!(format_reads("printf", &bits).unwrap().1.len(), 7);

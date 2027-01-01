@@ -153,7 +153,7 @@ public class CallArguments extends GhidraScript {
                     if (count == 0 || !wide && call.getNumInputs() - 1 > count && !fixesCount(format)) {
                         continue;
                     }
-                    // PROM conversions such as %M are not counted, so what the call has is kept
+                    // Keep the existing arguments when the format uses an unknown conversion.
                     if (!fixesCount(format)) {
                         count = Math.max(count, call.getNumInputs() - 1);
                     }
@@ -272,7 +272,7 @@ public class CallArguments extends GhidraScript {
         return null;
     }
 
-    private static final Pattern CONVERSION = Pattern.compile("%%|%[-+ #0]*(\\*|\\d+)?(\\.(\\*|\\d+))?[hlL]*[diouxXcspbrR]");
+    private static final Pattern CONVERSION = Pattern.compile("%%|%[-+ #0]*(\\*|\\d+)?(\\.(\\*|\\d+))?[hlL]*[diouxXcCHMSspbrR]");
 
     /** The type of each argument the format converts. */
     private List<DataType> conversions(String format) {
@@ -283,10 +283,14 @@ public class CallArguments extends GhidraScript {
                 continue;
             }
             m.group().chars().filter(c -> c == '*').forEach(c -> types.add(word()));
+            char conversion = m.group().charAt(m.group().length() - 1);
+            if (conversion == 'C') {
+                continue;
+            }
             boolean pair = currentProgram.getDefaultPointerSize() == 4 && m.group().contains("ll");
             types.add(pair ? LongLongDataType.dataType : word());
             // the PROM's %r, %R and %b each take a value and the table that names its bits
-            if ("rRb".indexOf(m.group().charAt(m.group().length() - 1)) >= 0) {
+            if ("rRb".indexOf(conversion) >= 0) {
                 types.add(word());
             }
         }
