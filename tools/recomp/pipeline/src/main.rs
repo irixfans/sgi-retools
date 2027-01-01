@@ -68,7 +68,7 @@ fn main() -> Result<()> {
             println!("{slots} callable delay slots translated from their instructions");
         }
         if image.abi == "n64" {
-            let contexts = accessors::write_context_accessors(&code, &routines, &work.join("rust"), &out)?;
+            let contexts = accessors::write_context_accessors(&code, &facts.routines, &work.join("rust"), &out)?;
             if contexts != 0 {
                 println!("{contexts} context routines translated from their instructions");
             }

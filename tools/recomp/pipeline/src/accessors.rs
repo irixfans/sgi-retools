@@ -330,6 +330,29 @@ fn restore_after_sync(words: &[u32]) -> Option<u32> {
     (restore & 0xffff_07ff == 0x44a4_0000).then_some(restore >> 11 & 31)
 }
 
+fn save_incoming_gprs_to_fprs(words: &[u32]) -> Option<(Vec<String>, bool)> {
+    let [moves @ .., 0x03e0_0008, 0] = words else { return None };
+    if moves.is_empty() {
+        return None;
+    }
+    let mut body: Vec<_> = moves.iter().map(|&word| {
+        if word & 0xffe0_07ff != 0x44a0_0000 {
+            return None;
+        }
+        Some(format!("dmtc1 ${},$f{}", word >> 16 & 31, word >> 11 & 31))
+    }).collect::<Option<_>>()?;
+    body.extend(["jr $31".to_owned(), "nop".to_owned()]);
+    Some((body, false))
+}
+
+fn enter_fp_snapshot(words: &[u32], target: &str) -> Option<(Vec<String>, bool)> {
+    let [0x401a_6000, 0x3c1b_2400, 0x035b_d025, 0x409a_6000] = words else { return None };
+    // The snapshot also reads the caller's registers outside the C ABI.
+    let mut body = ["mfc0 $26,$12", "lui $27,0x2400", "or $26,$26,$27", "mtc0 $26,$12"].map(str::to_owned).to_vec();
+    body.extend([format!("j {target}"), "nop".to_owned()]);
+    Some((body, false))
+}
+
 fn keep_sync_restore(unit: &str, register: u32) -> Option<String> {
     let (_, signature) = unit.split_once("pub unsafe extern \"C\" fn ")?;
     let (_, formals) = signature.split_once('(')?;
@@ -344,13 +367,22 @@ fn keep_sync_restore(unit: &str, register: u32) -> Option<String> {
 }
 
 /// Preserve entry registers and TLB operations that the decompiler models as expressions.
-pub fn write_context_accessors(image: &Image, routines: &[(u64, u64)], raw: &Path, out: &Path) -> Result<usize> {
+pub fn write_context_accessors(image: &Image, routines: &[Routine], raw: &Path, out: &Path) -> Result<usize> {
     let mut written = 0;
-    for &(address, size) in routines {
+    for (index, routine) in routines.iter().enumerate() {
+        let (address, size) = (routine.address, routine.size);
         let words = (0..size / 4).map(|i| image.word(address + 4 * i)).collect::<Option<Vec<_>>>();
         let Some(words) = words.as_deref() else { continue };
+        let snapshot = || {
+            let next = routines.get(index + 1).filter(|next| next.address == address + size)?;
+            let entry = enter_fp_snapshot(words, &next.name)?;
+            let next_words = (0..next.size / 4).map(|i| image.word(next.address + 4 * i)).collect::<Option<Vec<_>>>()?;
+            save_incoming_gprs_to_fprs(&next_words)?;
+            Some(entry)
+        };
         let body = frame_stores(words).or_else(|| read_entry_register(words)).or_else(|| update_entry_result(words))
-            .or_else(|| tlb_sequence(words)).or_else(|| frame_restore(words));
+            .or_else(|| tlb_sequence(words)).or_else(|| frame_restore(words))
+            .or_else(|| save_incoming_gprs_to_fprs(words)).or_else(snapshot);
         let restore = restore_after_sync(words);
         if body.is_none() && restore.is_none() { continue; }
         let file = format!("r_{address:x}.rs");
@@ -378,6 +410,18 @@ pub fn write_context_accessors(image: &Image, routines: &[(u64, u64)], raw: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fp_snapshot_keeps_registers_outside_the_c_abi() {
+        let words = [0x44a1_3000, 0x44b0_a000, 0x03e0_0008, 0];
+        let (body, returns) = save_incoming_gprs_to_fprs(&words).unwrap();
+        assert_eq!(body, ["dmtc1 $1,$f6", "dmtc1 $16,$f20", "jr $31", "nop"]);
+        assert!(!returns);
+        assert!(save_incoming_gprs_to_fprs(&[0x44a1_3000, 0x1000_0000, 0x03e0_0008, 0]).is_none());
+        let words = [0x401a_6000, 0x3c1b_2400, 0x035b_d025, 0x409a_6000];
+        let (body, _) = enter_fp_snapshot(&words, "snapshot").unwrap();
+        assert_eq!(body, ["mfc0 $26,$12", "lui $27,0x2400", "or $26,$26,$27", "mtc0 $26,$12", "j snapshot", "nop"]);
+    }
 
     #[test]
     fn a_register_read_keeps_its_position_relative_to_the_return() {
