@@ -182,9 +182,87 @@ pub fn write_delay_entries(image: &Image, entries: &[Routine], out: &Path) -> Re
     Ok(written)
 }
 
+fn frame_stores(words: &[u32]) -> Option<Vec<String>> {
+    let [.., 0x03e0_0008, _] = words else { return None };
+    let mut saved_live_register = false;
+    let body = words.iter().map(|&word| {
+        let (op, base, reg, cp0) = (word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31);
+        let offset = word as i16;
+        Some(match (op, base) {
+            _ if word == 0 => "nop".to_owned(),
+            _ if word == 0x03e0_0008 => "jr $31".to_owned(),
+            (63, 4) => {
+                saved_live_register |= reg >= 16;
+                format!("sd ${reg},{offset}($4)")
+            }
+            (61, 4) => {
+                saved_live_register = true;
+                format!("sdc1 $f{reg},{offset}($4)")
+            }
+            (16, 0 | 1) if reg == 1 && word & 0x7ff == 0 => {
+                let op = if base == 0 { "mfc0" } else { "dmfc0" };
+                format!("{op} $1,${cp0}")
+            }
+            _ => return None,
+        })
+    }).collect::<Option<Vec<_>>>()?;
+    saved_live_register.then_some(body)
+}
+
+fn frame_save(unit: &str, body: &[String]) -> Option<String> {
+    let start = unit.find("#[no_mangle]").or_else(|| unit.find("#[export_name"))?;
+    let open = start + unit[start..].find('{')?;
+    let head = &unit[..open];
+    let (signature, parameters) = unit[start..open].split_once('(')?;
+    let parameters = parameters.trim_end().strip_suffix(')')?;
+    if parameters.contains('(') {
+        return None;
+    }
+    let parameters = parameters.split(',').map(|p| p.trim().trim_start_matches("mut ")).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
+    let feature = if head.contains("#![feature(asm_experimental_arch)]") { "" } else { "#![feature(asm_experimental_arch)]\n" };
+    let instructions = body.iter().map(|op| format!("{op:?},")).collect::<Vec<_>>().join("\n        ");
+    Some(format!("{feature}{}#[unsafe(naked)]\n{signature}({parameters}) {{\n    core::arch::naked_asm!(\n        \
+        \".set push\", \".set noreorder\", \".set noat\", \".set hardfloat\",\n        {instructions}\n        \".set pop\",\n    );\n}}\n",
+        &head[..start]))
+}
+
+/// A frame save has to see the incoming registers before a compiler prologue changes them.
+pub fn write_frame_saves(image: &Image, routines: &[(u64, u64)], raw: &Path, out: &Path) -> Result<usize> {
+    let mut written = 0;
+    for &(address, size) in routines {
+        let words = (0..size / 4).map(|i| image.word(address + 4 * i)).collect::<Option<Vec<_>>>();
+        let Some(body) = words.as_deref().and_then(frame_stores) else { continue };
+        let file = format!("r_{address:x}.rs");
+        let path = out.join(&file);
+        let source = if path.is_file() { path.clone() } else { raw.join(file) };
+        if !source.is_file() {
+            continue;
+        }
+        let unit = std::fs::read_to_string(source)?;
+        if let Some(unit) = frame_save(&unit, &body) {
+            std::fs::write(&path, unit)?;
+            std::fs::write(path.with_extension("rs.typed"), "")?;
+            written += 1;
+        }
+    }
+    Ok(written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_save_uses_the_incoming_registers_and_keeps_its_delay_slot() {
+        // sd sp,0(a0); mfc0 at,Status; sd at,8(a0); jr ra; sdc1 f7,16(a0)
+        let code = [0xfc9d_0000, 0x4001_6000, 0xfc81_0008, 0x03e0_0008, 0xf487_0010];
+        let body = frame_stores(&code).unwrap();
+        assert_eq!(body, ["sd $29,0($4)", "mfc0 $1,$12", "sd $1,8($4)", "jr $31", "sdc1 $f7,16($4)"]);
+        let unit = frame_save("#[no_mangle]\npub unsafe extern \"C\" fn save(mut p: *mut u64) {}", &body).unwrap();
+        assert!(unit.contains("#[unsafe(naked)]\n#[no_mangle]"));
+        assert!(unit.contains("fn save(p: *mut u64)"));
+        assert!(frame_stores(&[0xfc9d_0000, 0x1000_0000, 0x03e0_0008, 0]).is_none());
+    }
 
     #[test]
     fn a_called_delay_slot_moves_its_argument_before_entering_the_next_routine() {

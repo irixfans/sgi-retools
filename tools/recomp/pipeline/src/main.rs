@@ -67,6 +67,12 @@ fn main() -> Result<()> {
         if slots != 0 {
             println!("{slots} callable delay slots translated from their instructions");
         }
+        if image.abi == "n64" {
+            let frames = accessors::write_frame_saves(&code, &routines, &work.join("rust"), &out)?;
+            if frames != 0 {
+                println!("{frames} register frame saves translated from their instructions");
+            }
+        }
         return Ok(());
     }
     if command == "second-look" {

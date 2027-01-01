@@ -581,6 +581,20 @@ mod tests {
     }
 
     #[test]
+    fn a_rewritten_context_save_can_read_the_incoming_stack_pointer() {
+        // sd sp,0(a0); sdc1 f7,16(a0); jr ra; sd s7,8(a0)
+        let code = [0xfc9d_0000, 0xf487_0010, 0x03e0_0008, 0xfc97_0008];
+        let unit = r#"#![feature(asm_experimental_arch)]
+#[no_mangle]
+#[unsafe(naked)]
+pub unsafe extern "C" fn caller(to: *mut u64) {
+    core::arch::naked_asm!(".set push", ".set noreorder", ".set hardfloat", "sd $29,0($4)", "sdc1 $f7,16($4)", "jr $31", "sd $23,8($4)", ".set pop");
+}
+"#;
+        assert_eq!(r10000(&code, unit, "save-context"), Verdict::Pass);
+    }
+
+    #[test]
     fn a_rewrite_uses_only_instructions_the_r10000_has() {
         // a store by width; the rewrite's jump table index counts leading zeros, an instruction MIPS IV lacks
         let code: [u32; 21] = [
