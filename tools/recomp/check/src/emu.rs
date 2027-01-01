@@ -14,6 +14,8 @@ pub const STOP: u32 = 0x8060_0000;
 pub const STACK_TOP: u32 = 0x8070_0000;
 const STACK: Range<u64> = 0x006f_0000..0x0071_0000;
 pub const INSTRUCTIONS: u64 = 20_000;
+/// For a run that has shown nothing to compare by then: a loop over memory of up to 65,535 rounds, say.
+pub const QUIET_INSTRUCTIONS: u64 = 20 * INSTRUCTIONS;
 /// A rewrite is built without the FPU, and each float operation is then a long routine.
 pub const REWRITE_INSTRUCTIONS: u64 = 50 * INSTRUCTIONS;
 /// The longest loop, in instructions, recognised as going round for ever.

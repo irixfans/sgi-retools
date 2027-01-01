@@ -9,7 +9,7 @@ use object::read::archive::ArchiveFile;
 use object::{Object, ObjectSection, ObjectSymbol};
 use unicorn_engine::Mips64CpuModel;
 
-use crate::emu::{INSTRUCTIONS, REWRITE_INSTRUCTIONS, Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, mix, plausible, keeps_data_in_fp, Trace, swap_doublewords};
+use crate::emu::{INSTRUCTIONS, QUIET_INSTRUCTIONS, REWRITE_INSTRUCTIONS, Abi, Case, End, Recorded, Side, detail, difference, prefix_difference, execute, mix, plausible, keeps_data_in_fp, Trace, swap_doublewords};
 use crate::unit::{self, Unit};
 
 /// The little-endian name of a big-endian target.
@@ -347,10 +347,14 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
         if case.pointers && (compared > 0 || endless > 0) {
             break;
         }
-        let a = execute(&original, &case)?;
+        let (mut a, mut budget) = (execute(&original, &case)?, INSTRUCTIONS);
+        if a.end == End::Limit && a.events() == 0 && !a.stuck {
+            budget = QUIET_INSTRUCTIONS;
+            a = execute(&Side { instructions: budget, body: original.body.clone(), ..original }, &case)?;
+        }
         if a.end == End::Limit && (a.events() > 0 || a.stuck) {
             // on the original's own budget: with more, one that only gets further would leave nothing to compare
-            let b = run_rewrite(&Side { instructions: INSTRUCTIONS, body: translated.body.clone(), ..translated }, &case, &unit)?;
+            let b = run_rewrite(&Side { instructions: budget, body: translated.body.clone(), ..translated }, &case, &unit)?;
             // a rewrite that gets out may only have spent fewer instructions on the same long loop
             if !a.stuck && matches!(b.end, End::Returned(..)) {
                 continue;
@@ -358,8 +362,8 @@ pub fn check(source: &Path, address: u64, image: &Image, extra: &Extra, cases: u
             if let Some(cause) = prefix_difference(&a, &b) {
                 return Ok(Verdict::Differs(cause.into(), detail(&a, &b, cause)));
             }
-            // on other memory the spin may end, so it does not rule out the second round
-            *if a.stuck { &mut quiet } else { &mut endless } += 1;
+            // on other memory a spin or a long loop may end, so neither rules out the second round
+            *if a.stuck || budget > INSTRUCTIONS { &mut quiet } else { &mut endless } += 1;
             continue;
         }
         if !matches!(a.end, End::Returned(..)) {
@@ -687,6 +691,15 @@ mod tests {
         let unit = |v: u32| format!("#[no_mangle]\npub unsafe extern \"C\" fn caller(p: *mut u32) -> u32 {{ for i in 0..3 {{ if core::ptr::read_volatile(p.add(i)) >> 20 != 0x802 {{ loop {{}} }} }} {v} }}\n");
         assert_eq!(verdict_of(None, &code, &[], &unit(7), "waits", &Extra::default()), Verdict::Pass);
         assert!(matches!(verdict_of(None, &code, &[], &unit(8), "waits-wrong", &Extra::default()), Verdict::Differs(c, _) if c == "return value"));
+    }
+
+    #[test]
+    fn a_long_loop_over_memory_is_run_to_its_end() {
+        // lui t0,0x8030; ori t1,t0,0xc000; 1: addiu t0,t0,4; bne t0,t1,1b; sw zero,-4(t0); jr ra; nop
+        let code = [0x3c08_8030, 0x3509_c000, 0x2508_0004, 0x1509_fffe, 0xad00_fffc, 0x03e0_0008, 0];
+        let checked = |words: u32, tag| verdict_of(None, &code, &[], &format!("#[no_mangle]\npub unsafe extern \"C\" fn caller() {{ let p = 0x8030_0000u32 as *mut u32; for i in 0..{words} {{ core::ptr::write_volatile(p.add(i), 0); }} }}\n"), tag, &Extra::default());
+        assert_eq!(checked(0x3000, "clears"), Verdict::Pass);
+        assert!(matches!(checked(0x2fff, "clears-less"), Verdict::Differs(c, _) if c == "memory writes"));
     }
 
     #[test]
