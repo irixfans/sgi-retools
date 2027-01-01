@@ -222,6 +222,13 @@ def build():
     im.sw(ZERO, T0, 0x64, d + 0x64, value='0x0')
     im.ret()
 
+    # Hand functions only: one that jumps to hand_b, and one that jumps to its own entry.
+    im.at(BASE + 0x440)
+    im.word((2 << 26) | (((BASE + 0x410) >> 2) & 0x3ffffff))
+    im.nop()
+    im.word((2 << 26) | (((BASE + 0x448) >> 2) & 0x3ffffff))
+    im.nop()
+
     # A branch-likely whose delay slot (run only when taken) changes the base: the store after it has no
     # known address, so no record.
     im.function(BASE + 0x600)
@@ -340,11 +347,13 @@ def access_rows(im):
 PAIR = [{'entry': '0x%x' % (BASE + 0x400), 'end': '0x%x' % (BASE + 0x410), 'name': 'hand_a'},
         {'entry': '0x%x' % (BASE + 0x410), 'end': '0x%x' % (BASE + 0x420), 'name': 'hand_b'}]
 DROP = PAIR[1:]
+THUNK = PAIR + [{'entry': '0x%x' % (BASE + 0x440), 'end': '0x%x' % (BASE + 0x448), 'name': 'hand_thunk'},
+                {'entry': '0x%x' % (BASE + 0x448), 'end': '0x%x' % (BASE + 0x450), 'name': 'hand_loop'}]
 
 
 def write_hand(out):
     import json
-    for name, data in (('hand-pair.json', PAIR), ('hand-drop.json', DROP)):
+    for name, data in (('hand-pair.json', PAIR), ('hand-drop.json', DROP), ('hand-thunk.json', THUNK)):
         with open(os.path.join(out, name), 'w') as f:
             json.dump(data, f)
 
@@ -386,12 +395,17 @@ def check_hand(out):
         if rows(name) != w:
             bad = 1
             print('FAIL hand %s: got %s, want %s' % (name, rows(name), w))
+    overrides = [l.split('\t')[1:] for l in open(os.path.join(out, 'hand.tsv')).read().splitlines() if l.startswith('override\t')]
+    want_overrides = [['0x%x' % (BASE + 0x440), 'CALL_RETURN'], ['0x%x' % (BASE + 0x448), 'NONE']]
+    if overrides != want_overrides:
+        bad = 1
+        print('FAIL hand jumps: got %s, want %s' % (overrides, want_overrides))
     log = open(os.path.join(out, 'headless-hand-drop.txt')).read()
     if 'ReHandFunctions: dropped FUN_bfc00400' not in log or '1 functions, 1 restored, 1 dropped' not in log:
         bad = 1
         print('FAIL hand-drop did not report the overlapping automatic function')
     if not bad:
-        print('PASS hand functions: set before analysis, restored after, an overlapping automatic one dropped')
+        print('PASS hand functions: set before analysis, restored after, an overlapping automatic one dropped, a jump to another a tail call')
     return bad
 
 

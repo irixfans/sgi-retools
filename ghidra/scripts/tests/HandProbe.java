@@ -2,6 +2,7 @@
 // Args: auto            create a function at the first of the pair, which runs on into the second
 //       default         make the second function of the pair under Ghidra's default name
 //       data            define a word of data on the first function's entry
+//       override FILE   append "override<TAB>address<TAB>flow override" for the two jumps after the pair
 //       dump LABEL FILE append "LABEL<TAB>entry<TAB>end exclusive<TAB>name" for each function in the pair's range
 // @category RE
 import ghidra.app.script.GhidraScript;
@@ -28,6 +29,13 @@ public class HandProbe extends GhidraScript {
             Address second = toAddr(0xbfc00410L);
             disassemble(second);
             createFunction(second, null);
+            return;
+        }
+        if (a[0].equals("override")) {
+            try (PrintWriter out = new PrintWriter(new FileWriter(a[1], true))) {
+                for (long at : new long[] {0xbfc00440L, 0xbfc00448L})
+                    out.println("override\t0x" + Long.toHexString(at) + "\t" + getInstructionAt(toAddr(at)).getFlowOverride());
+            }
             return;
         }
         if (a[0].equals("data")) {

@@ -3,7 +3,8 @@
 // LIST.json is an array of {"entry": "0x...", "end": "0x...", "name": "..."}: Ghidra addresses, end
 // exclusive. Run as a pre-script, it makes each function (disassembling its body first). Run again as a
 // post-script with "restore", it checks every body after analysis, puts back any that moved, and drops and
-// reports any automatic function that overlaps one. The report line is
+// reports any automatic function that overlaps one, and makes a jump to another function a tail call. The report
+// line is
 //   ReHandFunctions: N functions, M restored, K dropped
 // A function Ghidra refuses to create is reported and the rest are still set.
 // @category RE
@@ -20,6 +21,7 @@ import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.FlowOverride;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Instruction;
+import ghidra.program.model.symbol.FlowType;
 import ghidra.program.model.symbol.SourceType;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -80,13 +82,20 @@ public class ReHandFunctions extends GhidraScript {
             + (failed > 0 ? ", " + failed + " failed" : ""));
     }
 
-    // Analysis overrides a jump to an automatic function as a tail call and keeps it when that function goes,
-    // so follow any such jump that no longer lands on a function.
+    // A tail-call override outlives an automatic function that goes, so follow a jump that lands on none. A jump
+    // to another function's entry is a tail call, or the decompiler copies that function's body into the jumper.
     private void jumpsStayJumps() {
         for (Instruction i : currentProgram.getListing().getInstructions(true)) {
-            if (i.getFlowOverride() != FlowOverride.CALL_RETURN) continue;
             Address[] flows = i.getFlows();
-            if (flows.length == 1 && getFunctionAt(flows[0]) == null) i.setFlowOverride(FlowOverride.NONE);
+            if (i.getFlowOverride() == FlowOverride.CALL_RETURN) {
+                if (flows.length == 1 && getFunctionAt(flows[0]) == null) i.setFlowOverride(FlowOverride.NONE);
+                continue;
+            }
+            FlowType flow = i.getFlowType();
+            if (i.getFlowOverride() != FlowOverride.NONE || flows.length != 1 || !flow.isJump() || flow.isConditional() || flow.isComputed()) continue;
+            Function target = getFunctionAt(flows[0]);
+            Function from = getFunctionContaining(i.getAddress());
+            if (target != null && from != null && !target.equals(from)) i.setFlowOverride(FlowOverride.CALL_RETURN);
         }
     }
 }
