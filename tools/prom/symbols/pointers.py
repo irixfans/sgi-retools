@@ -66,7 +66,7 @@ def _uses(img, low, high, executed, loads, wide):
             branch[i] = i + 1 + _simm(w)
         dispatch = dispatch or i in executed and op == 0 and w & 63 == 8 and (w >> 21) & 31 != 31
     clear, prev = -1, -2
-    for i in sorted(x for x in executed if low <= x < high):
+    for i in [x for x in range(low, high) if x in executed]:
         if i != prev + 1 or i in stops:
             for r in [r for r in reg if r != 28]:
                 del reg[r]

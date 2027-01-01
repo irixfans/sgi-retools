@@ -59,7 +59,7 @@ def _edges(img, low, high, executed):
     """{instruction: [(next instruction, clobbers)]} of the routine's executed words: a branch or jump takes effect after
     its delay slot, a call comes back to the word after the slot with the caller-saved registers changed."""
     words, succ, ctl = img.words, {}, {}
-    for i in sorted(x for x in executed if low <= x < high):
+    for i in [x for x in range(low, high) if x in executed]:
         w = words[i]
         op, rt, f = w >> 26, (w >> 16) & 31, w & 63
         if op in (4, 5, 6, 7, 0x14, 0x15, 0x16, 0x17) or op == 1 and rt in (0, 1, 2, 3, 0x10, 0x11):
@@ -72,7 +72,7 @@ def _edges(img, low, high, executed):
             ctl[i] = ('call',)
         elif op == 0 and f == 8:
             ctl[i] = ('end',)
-    for i in sorted(x for x in executed if low <= x < high):
+    for i in [x for x in range(low, high) if x in executed]:
         if i - 1 in ctl:
             c = ctl[i - 1]
             if c[0] == 'call':
@@ -108,7 +108,7 @@ def dispatches(img, low, high, executed, wide):
     ways = Counter(j for out_ in succ.values() for j, _ in out_)      # a word with one way in takes that way's values, not a join with its older ones
     seeded = {low}
     bound, out = Bounds(), []
-    todo = sorted(x for x in executed if low <= x < high)
+    todo = [x for x in range(low, high) if x in executed]
     work = [low]
     while True:
         while work:
