@@ -925,10 +925,10 @@ pub fn execute_with_prefix(side: &Side, case: &Case, prefix: Option<&Trace>) -> 
             let now = (pc, GPR.map(|r| uc.reg_read(r).unwrap_or(0)));
             s.trace.stuck = s.spin.replace(now) == Some(now);
         }
-        if let Some(effect) = privileged(uc, pc, fp_moves, s.little) {
-            s.trace.privileged.push(effect);
-        }
         if within(&body, pc) {
+            if let Some(effect) = privileged(uc, pc, fp_moves, s.little) {
+                s.trace.privileged.push(effect);
+            }
             // one that ends the routine has nothing to carry on with and stays a fault
             if let Some(code) = breakpoint(uc, pc, s.little).filter(|_| within(&body, pc + 4)) {
                 // among the calls, so that one the other side lacks shows however the runs end
@@ -1571,6 +1571,19 @@ mod tests {
         let side = Side { instructions: INSTRUCTIONS, abi: Abi::O32, segments: &segments, entry: extend(AT), body: extend(AT)..extend(AT) + 8, tails: &tails, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None, strlen: &[] };
         let t = execute(&side, &Case { args: vec![], seed: 7, pointers: false, recorded: None }).unwrap();
         assert!(t.calls.is_empty() && matches!(t.end, End::Returned(5, _)), "{:?} {:?}", t.calls, t.end);
+    }
+
+    #[test]
+    fn a_coprocessor_write_at_the_start_of_a_stubbed_routine_does_not_execute() {
+        let words = [0x4084_e000, 0x4084_e800, JR_RA, NOP];
+        let entry = extend(AT);
+        let segments = [(entry, words.iter().flat_map(|w| w.to_be_bytes()).collect())];
+        let callees = HashMap::from([(entry + 4, "helper".to_string())]);
+        let signatures = HashMap::new();
+        let side = Side { instructions: INSTRUCTIONS, abi: Abi::O32, segments: &segments, entry, body: entry..entry + 4, tails: &[], callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None, strlen: &[] };
+        let trace = execute(&side, &Case { args: vec![5], seed: 7, pointers: false, recorded: None }).unwrap();
+        assert_eq!(trace.calls[0].0, "helper");
+        assert_eq!(trace.privileged, [(0x4080_e000, 5)]);
     }
 
     #[test]
