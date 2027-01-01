@@ -97,6 +97,40 @@ struct Via {
     bits: u32,
 }
 
+/// Where a routine accesses memory through a local before it tests that local for null, the test reads
+/// the local again: rustc takes the access for proof that the pointer is not null and drops the test.
+#[derive(Default)]
+pub struct NullTests {
+    accessed: BTreeSet<String>,
+}
+
+/// The local under the offsets and casts of an address.
+fn base(address: &Expr) -> Option<String> {
+    match unparen(address) {
+        Expr::Cast(c) => base(&c.expr),
+        Expr::MethodCall(m) if matches!(m.method.to_string().as_str(), "offset" | "wrapping_offset" | "add" | "wrapping_add" | "cast") => {
+            base(&m.receiver)
+        }
+        e => path_name(e),
+    }
+}
+
+impl VisitMut for NullTests {
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        visit_mut::visit_expr_mut(self, e);
+        match e {
+            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => self.accessed.extend(base(&u.expr)),
+            Expr::MethodCall(m) if m.method == "is_null" && m.args.is_empty() => {
+                if let Some(name) = path_name(&m.receiver).filter(|n| self.accessed.contains(n)) {
+                    let local = syn::Ident::new(&name, proc_macro2::Span::call_site());
+                    *m.receiver = parse_quote!(::core::ptr::read_volatile(&raw const #local));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn is_call(call: &syn::ExprCall, name: &str) -> bool {
     matches!(&*call.func, Expr::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == name))
 }

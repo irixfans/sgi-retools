@@ -290,6 +290,17 @@ fn pointer_accesses_are_volatile_so_rustc_keeps_their_widths() {
 }
 
 #[test]
+fn a_null_test_after_an_access_through_the_pointer_reads_the_pointer_again() {
+    let (t, _) = run(
+        "fn g() -> *mut u8; fn h();",
+        "let p = g(); *(p.offset(16) as *mut u32) = 1; if p.is_null() { h(); } let q = g(); if q.is_null() { h(); } *q = 2; 0",
+    );
+    // rustc would take the access for proof that the pointer is not null and drop the test
+    has(&t, "if ::core::ptr::read_volatile(&raw const p).is_null() {");
+    has(&t, "if q.is_null() {");
+}
+
+#[test]
 fn the_low_word_of_a_cp0_static_is_the_register() {
     let at = "*((&raw mut Status as *mut i8).offset(4 as isize) as *mut u32)";
     let (t, _) = run("static mut Status: ::core::ffi::c_ulonglong;", &format!("let x = {at}; {at} = x | 1; {at} |= 2; 0"));

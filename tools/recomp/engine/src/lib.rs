@@ -150,6 +150,7 @@ pub fn rewrite(unit: &str, rules: &Rules, address: u64) -> Result<Output> {
         left: BTreeSet::new(),
         packed: false,
     };
+    volatile::NullTests::default().visit_block_mut(&mut function.block);
     volatile.device_locals(&function.block);
     volatile.visit_block_mut(&mut function.block);
     left.extend(volatile.left);
