@@ -90,6 +90,13 @@ fn a_string_cast_chain_is_a_c_string() {
 }
 
 #[test]
+fn a_pointer_offset_checked_by_the_caller_can_leave_the_object() {
+    let (text, _) = run("", "let p: *mut u8 = a0 as usize as *mut u8; let end = p.offset(a1 as isize); if end < p { return 0; } end as i32");
+    has(&text, "p.wrapping_offset(arg1 as isize)");
+    has(&text, "if end < p");
+}
+
+#[test]
 fn device_accesses_go_through_the_window_with_the_same_width_and_order() {
     let (t, left) = run(
         "",
@@ -387,7 +394,7 @@ fn device_memory_is_reached_through_the_runtime_at_each_access_width() {
 fn an_access_narrower_or_wider_than_its_field_takes_its_own_width() {
     let (t, _) = ring("*(&raw mut (*p).tag as *mut uint) = a1; *(&raw mut (*p).head as *mut ::core::ffi::c_uchar).offset(3 as ::core::ffi::c_int as isize) as uint");
     has(&t, "rt::bus::write32(&raw mut (*p).tag as *mut u32, arg1)");
-    has(&t, "rt::bus::read8((&raw mut (*p).head as *mut u8).offset(3i32 as isize))");
+    has(&t, "rt::bus::read8((&raw mut (*p).head as *mut u8).wrapping_offset(3i32 as isize))");
 }
 
 #[test]
@@ -461,7 +468,7 @@ fn a_routine_with_unaligned_instructions_takes_unaligned_pointers() {
     let text = |at| rewrite(&unit, &rules, at).unwrap().text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" .", ".");
     let t = text(0x8100_0000);
     has(&t, "#[repr(C, packed)]");
-    has(&t, "Unaligned::write(p.offset(1 as isize), Unaligned::read(p));");
+    has(&t, "Unaligned::write(p.wrapping_offset(1 as isize), Unaligned::read(p));");
     has(&t, "Unaligned::write(__at, Unaligned::read(__at) | __value)");
     // the original's aligned accesses in the same routine keep being one access each
     has(&t, "if at.is_aligned() { ::core::ptr::read_volatile(at) }");

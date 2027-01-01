@@ -155,6 +155,11 @@ impl VisitMut for Tidy<'_> {
                 self.unsuffix(&mut a.right, left);
                 updated(a)
             }
+            Expr::MethodCall(m) if m.method == "offset" && matches!(self.env.type_of(&m.receiver), Some(Ty::Ptr(_))) => {
+                // The firmware can compare a computed address before it knows that it is in bounds.
+                m.method = syn::Ident::new("wrapping_offset", m.method.span());
+                None
+            }
             Expr::MethodCall(m) if m.method.to_string().starts_with("wrapping_") => {
                 let receiver = self.env.type_of(&m.receiver);
                 m.args.iter_mut().for_each(|a| self.unsuffix(a, receiver.clone()));
