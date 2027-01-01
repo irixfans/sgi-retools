@@ -555,6 +555,20 @@ fn aliased_cases(c: &str) -> String {
 fn respell(c: &str, globals: &[Global]) -> String {
     let mut c = c.to_owned();
     for g in globals {
+        if g.name.starts_with("switchdataD_") {
+            let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+            let table = format!("::{}", g.name);
+            let uses: Vec<usize> = c.match_indices(&table).map(|(at, _)| at).collect();
+            for at in uses.into_iter().rev() {
+                let start = c[..at].trim_end_matches(word).len();
+                let switch = c[start..at].strip_prefix("switchD_");
+                if switch.is_some_and(|address| !address.is_empty() && address.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && !c[at + table.len()..].starts_with(word)
+                {
+                    c.replace_range(start..at + 2, "");
+                }
+            }
+        }
         let plain = printed(&g.name);
         let (Some(head), Some(tail)) = (g.name.split_inclusive('_').next(), g.name.rfind('_').map(|i| &g.name[i..])) else { continue };
         if plain == g.name {
@@ -1250,6 +1264,16 @@ mod tests {
         let unit = build(&ctx, "me", "void me(void) { f(PTR_s__n<N>_m__c1 + 1); if (a<b) g(); }", &globals, &[]);
         assert!(unit.contains("f(PTR_s__n_N__m__c1 + 1); if (a<b) g();"));
         assert!(unit.contains("#define PTR_s__n_N__m__c1 (*"));
+    }
+
+    #[test]
+    fn a_switch_table_reference_uses_its_exported_global_name() {
+        let signatures = BTreeMap::new();
+        let ctx = Context { signatures: &signatures, volatile: &[], types: None, pointer_bytes: 8 };
+        let globals = [global("switchdataD_4000", "0x4000", "pointer", 8)];
+        let unit = build(&ctx, "me", "long me(void) { return (long)&switchD_1000::switchdataD_4000; }", &globals, &[]);
+        assert!(unit.contains("#define switchdataD_4000"));
+        assert!(unit.contains("return (long)&switchdataD_4000;"));
     }
 
     #[test]
