@@ -1,5 +1,4 @@
-"""Indirect calls that pass a stack buffer or a sign-extended halfword, and a format call to a routine Ghidra gives
-fewer parameters than its fixed ones.
+"""Indirect calls and format calls with GP-relative formats or missing fixed parameters.
 
     python3 synthetic.py DIR      writes calls.bin, calls.tsv and variadics.tsv there
 """
@@ -58,3 +57,18 @@ words += [0] * (16 - len(words)) + [RA << 21 | 8, 0, 0, 0, 0x25640000]
 (variadic / "calls.bin").write_bytes(struct.pack(f">{len(words)}I", *words))
 (variadic / "calls.tsv").write_text("")
 (variadic / "variadics.tsv").write_text("88000040\t2\n")
+
+format_call = out / "format"
+format_call.mkdir(exist_ok=True)
+words = [daddiu(SP, SP, -32), sd(SP, RA, 24), 0x0e000024, 0, ld(GP, AT, -0x8000), daddiu(AT, A1, 0x30)]
+words += [0x0e000020, daddiu(AT, A0, 8), ld(SP, RA, 24), RA << 21 | 8, daddiu(SP, SP, 32)]
+image = bytearray(0x8008)
+struct.pack_into(f">{len(words)}I", image, 0, *words)
+struct.pack_into(">II", image, 0x80, RA << 21 | 8, 0)
+struct.pack_into(">II", image, 0x90, RA << 21 | 8, 0)
+image[0x108:0x114] = b"role: %s\n\0\0\0"
+image[0x130:0x137] = b"worker\0"
+struct.pack_into(">Q", image, 0x8000, 0x88000100)
+(format_call / "calls.bin").write_bytes(image)
+(format_call / "calls.tsv").write_text("")
+(format_call / "variadics.tsv").write_text("88000080\t1\n")

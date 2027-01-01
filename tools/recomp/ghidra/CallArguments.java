@@ -27,6 +27,7 @@ import ghidra.program.model.data.Undefined;
 import ghidra.program.model.data.Undefined4DataType;
 import ghidra.program.model.data.Undefined8DataType;
 import ghidra.program.model.data.VoidDataType;
+import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighFunctionDBUtil;
@@ -137,8 +138,16 @@ public class CallArguments extends GhidraScript {
                         continue;
                     }
                     String format = text(call.getInput(fixed));
+                    boolean fromGpSlot = format == null && currentProgram.getDefaultPointerSize() == 8;
+                    if (fromGpSlot) {
+                        Long address = formatAddress(high, call.getInput(fixed), at, 8);
+                        format = address == null ? null : textAt(address);
+                    }
                     List<DataType> converted = format == null ? List.of() : conversions(format);
                     int count = format == null ? 0 : fixed + converted.size();
+                    if (fromGpSlot && (count <= call.getNumInputs() - 1 || !fixesCount(format))) {
+                        continue;
+                    }
                     // pinned even when it has them all here: a later pass can drop one
                     boolean wide = currentProgram.getDefaultPointerSize() == 8;
                     if (count == 0 || !wide && call.getNumInputs() - 1 > count && !fixesCount(format)) {
@@ -191,10 +200,63 @@ public class CallArguments extends GhidraScript {
         if (value == null || !value.isConstant()) {
             return null;
         }
-        Address at = toAddr(value.getOffset());
+        return textAt(value.getOffset());
+    }
+
+    private Long formatAddress(HighFunction high, Varnode value, Address at, int depth) throws Exception {
+        if (value == null || depth == 0) return null;
+        if (value.isConstant()) return value.getOffset();
+        if (value.isAddress() && value.isInput()) {
+            return initialGpPointer(value.getAddress(), at, value.getSize());
+        }
+        PcodeOp def = value.getDef();
+        if (def == null) return null;
+        switch (def.getOpcode()) {
+            case PcodeOp.COPY:
+            case PcodeOp.CAST:
+                return formatAddress(high, def.getInput(0), at, depth - 1);
+            case PcodeOp.INDIRECT:
+                // Ghidra marks the same RAM value as possibly changed across a call.
+                PcodeOp effect = high.getOpRef((int) def.getInput(1).getOffset());
+                Varnode previous = def.getInput(0);
+                if (effect == null || (effect.getOpcode() != PcodeOp.CALL && effect.getOpcode() != PcodeOp.CALLIND)
+                        || !value.isAddress() || !value.getAddress().equals(previous.getAddress())) return null;
+                return formatAddress(high, previous, at, depth - 1);
+            case PcodeOp.INT_ADD:
+            case PcodeOp.PTRSUB:
+            case PcodeOp.PTRADD:
+                if (!def.getInput(1).isConstant()) return null;
+                long offset = def.getInput(1).getOffset();
+                if (def.getOpcode() == PcodeOp.PTRADD) {
+                    if (!def.getInput(2).isConstant()) return null;
+                    offset *= def.getInput(2).getOffset();
+                }
+                Long base = formatAddress(high, def.getInput(0), at, depth - 1);
+                return base == null ? null : base + offset;
+            default:
+                return null;
+        }
+    }
+
+    private Long initialGpPointer(Address slot, Address at, int size) throws Exception {
+        if (size != 8) return null;
+        Register gp = currentProgram.getRegister("gp");
+        if (gp == null) return null;
+        var base = currentProgram.getProgramContext().getValue(gp, at, false);
+        if (base == null) return null;
+        long displacement = slot.getOffset() - base.longValue();
+        if (displacement < Short.MIN_VALUE || displacement > Short.MAX_VALUE) return null;
+        // The initial table identifies the format's arity. The emitted expression still reads the slot.
+        var block = currentProgram.getMemory().getBlock(slot);
+        if (block == null || !block.isInitialized() || block.isVolatile() || !block.contains(slot.add(size - 1))) return null;
+        return getLong(slot);
+    }
+
+    private String textAt(long address) throws Exception {
+        Address at = toAddr(address);
         // A PROM loaded at its uncached address passes strings by their cached one.
         if (!currentProgram.getMemory().contains(at)) {
-            at = toAddr(value.getOffset() ^ 0x20000000L);
+            at = toAddr(address ^ 0x20000000L);
         }
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < 512; i++, at = at.add(1)) {
