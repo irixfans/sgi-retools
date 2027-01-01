@@ -549,11 +549,15 @@ fn left_behind(r: u64) -> [u8; 4] {
     [b'a', letter(8), letter(16), 0]
 }
 
-/// Where the format is among a printf-like callee's arguments, and the width of each argument it reads.
-fn format_reads(name: &str, args: &[Value]) -> Option<(usize, Vec<u64>)> {
+fn symbol_basename(name: &str) -> &str {
     // a name two programs of the image share carries its address
     let shared = name.rsplit_once('_').filter(|(_, at)| at.len() >= 8 && at.bytes().all(|b| b.is_ascii_hexdigit()));
-    if !shared.map_or(name, |(name, _)| name).ends_with("printf") {
+    shared.map_or(name, |(name, _)| name)
+}
+
+/// Where the format is among a printf-like callee's arguments, and the width of each argument it reads.
+fn format_reads(name: &str, args: &[Value]) -> Option<(usize, Vec<u64>)> {
+    if !symbol_basename(name).ends_with("printf") {
         return None;
     }
     let texts = || args.iter().enumerate().filter_map(|(i, a)| match a {
@@ -590,6 +594,29 @@ fn drop_unread(name: &str, args: &mut Vec<Value>) {
     if let Some((at, read)) = format_reads(name, args) {
         args.truncate(at + 1 + read.len());
     }
+}
+
+fn index_result(uc: &Unicorn<()>, state: &State, abi: Abi) -> Option<u64> {
+    let start = uc.reg_read(R::A0).ok()?;
+    let start = if abi == Abi::O32 { extend(start as u32) } else { start };
+    let needle = u8::try_from(uc.reg_read(R::A1).ok()?).ok()?;
+    let mut byte = [0];
+    // Search only mapped bytes. Fabricating a pointer can make a caller index past its frame.
+    for offset in 0..0x1000 {
+        let address = start.wrapping_add(offset);
+        let phys = physical(address);
+        if is_device(abi, phys, &state.loaded) {
+            return None;
+        }
+        uc.mem_read(phys, &mut byte).ok()?;
+        if byte[0] == needle {
+            return Some(address);
+        }
+        if byte[0] == 0 {
+            return Some(0);
+        }
+    }
+    None
 }
 
 /// The byte-moving helpers a compiler emits calls to; they are not calls the original made.
@@ -783,6 +810,8 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
         // a compiler clears its own locals with memset, which the original need not
         let frame = name == "memset" && STACK.contains(&physical(uc.reg_read(R::A0).unwrap_or(0))) && builtin(uc, &mut s, &name);
         if !frame && (signatures.contains_key(&name) || !builtin(uc, &mut s, &name)) {
+            let index = symbol_basename(&name) == "index";
+            let result = if index { index_result(uc, &s, abi) } else { None };
             let mut sig = signatures.get(&name).cloned().unwrap_or_default();
             let mut args = arguments(uc, &mut s, &loaded, abi, &sig);
             // a variadic callee declares only what comes before what its format reads
@@ -821,7 +850,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             for (n, (arg, &mask)) in args.iter().zip(&sig.params).enumerate() {
                 let width = if abi == Abi::O32 && mask == u64::MAX { 2 } else { 1 };
                 slot += slot % width;
-                if *arg == Value::Stack && slot < if abi == Abi::O32 { 4 } else { 8 } {
+                if !index && *arg == Value::Stack && slot < if abi == Abi::O32 { 4 } else { 8 } {
                     let at = uc.reg_read(ARGS[slot]).unwrap_or(0);
                     let at = if abi == Abi::O32 { extend(at as u32) } else { at };
                     let seen = 0x3000 + ((s.trace.calls.len() as u64) << 8) + n as u64;
@@ -855,7 +884,7 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
             for (i, reg) in CLOBBERED.iter().enumerate() {
                 let _ = uc.reg_write(*reg, extend(mix(r, i as u64) as u32));
             }
-            let _ = uc.reg_write(R::V0, extend(found(s.pointers, r)));
+            let _ = uc.reg_write(R::V0, result.unwrap_or_else(|| extend(found(s.pointers, r))));
             if let Some(recorded) = &recorded {
                 if let Some(&(v0, v1)) = recorded.returns.get(calls - 1) {
                     let _ = uc.reg_write(R::V0, v0);
@@ -1461,6 +1490,25 @@ mod tests {
         let body = extend(AT)..extend(AT) + 4 * words.len() as u64;
         let side = Side { instructions: INSTRUCTIONS, abi: Abi::O32, segments: &segments, entry: extend(AT), body, callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, tails: &[], fp_moves: false, indirect: None };
         assert!(execute(&side, &Case { args: vec![], seed: 7, pointers: false, recorded: None }).unwrap().calls.is_empty());
+    }
+
+    #[test]
+    fn index_returns_a_pointer_into_the_string_it_searches() {
+        // move s0,ra; jal index; nop; jr s0; nop
+        let words = [0x03e0_8025, 0x0c40_0400, NOP, 0x0200_0008, NOP];
+        let entry = extend(AT);
+        let text = entry + 0x2000;
+        let segments = [(entry, words.iter().flat_map(|w| w.to_be_bytes()).collect()), (text, b"tag/data\0".to_vec())];
+        let callees = HashMap::from([(entry + 0x1000, "index".to_string())]);
+        let signatures = HashMap::from([("index".to_string(), Signature { params: vec![u64::MAX; 2], result: u64::MAX })]);
+        let body = entry..entry + 4 * words.len() as u64;
+        let side = Side { instructions: INSTRUCTIONS, abi: Abi::N64, segments: &segments, entry, body, tails: &[], callees: &callees, signatures: &signatures, cpu: Mips64CpuModel::R10000, little: None, gp: 0, fp_moves: false, indirect: None };
+        for (needle, expected) in [(b'/', text + 3), (b'x', 0), (0, text + 8)] {
+            let case = Case { args: vec![text, u64::from(needle)], seed: 7, pointers: false, recorded: None };
+            let trace = execute(&side, &case).unwrap();
+            assert!(matches!(trace.end, End::Returned(result, _) if result == expected));
+            assert_eq!(trace.calls.len(), 1);
+        }
     }
 
     #[test]
