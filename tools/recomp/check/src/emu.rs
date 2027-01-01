@@ -87,6 +87,15 @@ pub struct Read {
     pub value: u64,
 }
 
+#[derive(Clone, serde::Deserialize)]
+pub struct StackWrite {
+    pub calls: usize,
+    pub argument: usize,
+    pub offset: u64,
+    pub size: u8,
+    pub value: u64,
+}
+
 /// A real call, as sgi-record writes it.
 #[derive(Clone, serde::Deserialize)]
 pub struct Recorded {
@@ -97,6 +106,8 @@ pub struct Recorded {
     #[serde(default)]
     pub returned: Option<bool>,
     pub reads: Vec<Read>,
+    #[serde(default)]
+    pub stack_writes: Vec<StackWrite>,
     pub returns: Vec<(u64, u64)>,
 }
 
@@ -316,6 +327,30 @@ fn replay(uc: &mut Unicorn<()>, state: &mut State, abi: Abi, recorded: &Recorded
                 let _ = uc.mem_write(phys + i as u64, &[*byte]);
             }
         }
+    }
+}
+
+fn replay_stack_writes(uc: &mut Unicorn<()>, state: &mut State, abi: Abi, recorded: &Recorded, calls: usize) {
+    let registers = if abi == Abi::O32 { 4 } else { 8 };
+    for write in recorded.stack_writes.iter().filter(|w| w.calls == calls && (1..=8).contains(&w.size)) {
+        let Some(&register) = ARGS[..registers].get(write.argument) else { continue };
+        let base = uc.reg_read(register).unwrap_or(0);
+        let base = if abi == Abi::O32 { extend(base as u32) } else { base };
+        let address = base.wrapping_add(write.offset);
+        let last = address.wrapping_add(u64::from(write.size) - 1);
+        if ![base, address, last].into_iter().all(|a| STACK.contains(&physical(a))) {
+            continue;
+        }
+        if !map(uc, state, address) || !map(uc, state, last) {
+            continue;
+        }
+        let mut data = write.value.to_be_bytes();
+        let bytes = &mut data[8 - usize::from(write.size)..];
+        if state.little {
+            bytes.reverse();
+            state.native.extend(physical(address)..=physical(last));
+        }
+        let _ = uc.mem_write(physical(address), bytes);
     }
 }
 
@@ -807,18 +842,22 @@ pub fn execute(side: &Side, case: &Case) -> Result<Trace> {
                 }
             }
             s.trace.calls.push((name.clone(), args));
-            let r = mix(s.seed, 0x2000 + s.trace.calls.len() as u64);
+            let calls = s.trace.calls.len();
+            // Argument registers still point to this build's frame here.
+            if let Some(recorded) = &recorded {
+                replay_stack_writes(uc, &mut s, abi, recorded, calls);
+            }
+            let r = mix(s.seed, 0x2000 + calls as u64);
             for (i, reg) in CLOBBERED.iter().enumerate() {
                 let _ = uc.reg_write(*reg, extend(mix(r, i as u64) as u32));
             }
             let _ = uc.reg_write(R::V0, extend(found(s.pointers, r)));
             if let Some(recorded) = &recorded {
-                let n = s.trace.calls.len();
-                if let Some(&(v0, v1)) = recorded.returns.get(n - 1) {
+                if let Some(&(v0, v1)) = recorded.returns.get(calls - 1) {
                     let _ = uc.reg_write(R::V0, v0);
                     let _ = uc.reg_write(R::V1, v1);
                 }
-                replay(uc, &mut s, abi, recorded, n);
+                replay(uc, &mut s, abi, recorded, calls);
             }
             if s.little && abi == Abi::O32 && sig.result == u64::MAX {
                 let [v0, v1] = [R::V0, R::V1].map(|r| uc.reg_read(r).unwrap_or(0));
@@ -1295,6 +1334,7 @@ mod tests {
             sp: 0x8120_0000,
             returned: None,
             reads: vec![read(0, 0x8030_0000, 10), read(0, 0xb400_0000, 20), read(0, 0x8120_0010, 40), read(1, 0x8030_0000, 80)],
+            stack_writes: Vec::new(),
             returns: vec![(160, 0)],
         };
         // lui at,0x8030; lw t0,0(at); lui at,0xb400; lw t1,0(at); lw t2,16(sp)
@@ -1318,6 +1358,7 @@ mod tests {
             sp: 0x8120_0000,
             returned: None,
             reads: vec![Read { calls: 1, address: 0x8120_0010, size: 4, value: 40 }],
+            stack_writes: Vec::new(),
             returns: Vec::new(),
         }
         .extended(Abi::O32);
@@ -1334,6 +1375,7 @@ mod tests {
             sp: 0xa800_0000_0120_0000,
             returned: None,
             reads: vec![Read { calls: 0, address: 0xa800_0000_0120_0000, size: 8, value: 40 }],
+            stack_writes: Vec::new(),
             returns: Vec::new(),
         };
         let case = Case { args: recorded.args.clone(), seed: 7, pointers: false, recorded: Some(recorded) };
@@ -1351,12 +1393,31 @@ mod tests {
             sp: 0xa800_0000_0120_0000,
             returned: None,
             reads: vec![read(0xa800_0000_0030_0000, 0x1_0000_0002), read(UALIAS, 0x20)],
+            stack_writes: Vec::new(),
             returns: Vec::new(),
         };
         // ld t0,0(a0); ld t1,0(a1); jr ra; daddu v0,t0,t1
         let words = [0xdc88_0000, 0xdca9_0000, JR_RA, 0x0109_102d];
         let case = Case { args: recorded.args.clone(), seed: 7, pointers: false, recorded: Some(recorded) };
         assert!(matches!(run_case_as(Abi::N64, &words, &case).end, End::Returned(v, _) if v == 0x1_0000_0022));
+    }
+
+    #[test]
+    fn a_recorded_callee_write_follows_the_buffer_in_this_frame() {
+        let recorded = Recorded {
+            routine: extend(AT),
+            args: vec![0; 4],
+            sp: 0x8120_0000,
+            returned: Some(true),
+            reads: vec![],
+            stack_writes: vec![StackWrite { calls: 1, argument: 0, offset: 1, size: 1, value: 0x39 }],
+            returns: vec![(0, 0)],
+        };
+        let case = Case { args: recorded.args.clone(), seed: 7, pointers: false, recorded: Some(recorded) };
+        for offset in [4, 8] {
+            let code = [0x27bd_ffe0, 0xafbf_0018, 0x0c40_0400, 0x27a4_0000 | offset, 0x93a2_0000 | (offset + 1), 0x8fbf_0018, JR_RA, 0x27bd_0020];
+            assert!(matches!(run_case(&code, &case).end, End::Returned(0x39, _)));
+        }
     }
 
     #[test]

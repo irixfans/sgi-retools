@@ -460,7 +460,7 @@ mod tests {
     fn an_unfinished_recording_checks_for_differences_without_a_full_pass() {
         let code = [0x3c08_54c0, 0x3508_a45f, 0x1488_0003, 0, 0x03e0_0008, 0x2402_0001, 0x1000_ffff, 0];
         let checked = |returned, output, tag| {
-            let call = Recorded { routine: AT, args: vec![0x54c0_a45f], sp: 0, returned, reads: vec![], returns: vec![] };
+            let call = Recorded { routine: AT, args: vec![0x54c0_a45f], sp: 0, returned, reads: vec![], stack_writes: vec![], returns: vec![] };
             let unit = format!("#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) -> i32 {{ if x != 0x54c0a45f {{ loop {{ core::hint::spin_loop(); }} }} {output} }}");
             verdict_of_with_recorded(None, &code, &[], &unit, tag, &Extra::default(), &[call])
         };

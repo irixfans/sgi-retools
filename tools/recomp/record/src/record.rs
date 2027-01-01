@@ -15,6 +15,16 @@ pub struct Read {
     pub value: u64,
 }
 
+/// A callee's write into the caller's frame, relative to a register argument.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct StackWrite {
+    pub calls: usize,
+    pub argument: usize,
+    pub offset: u64,
+    pub size: u8,
+    pub value: u64,
+}
+
 #[derive(Debug, Default, PartialEq, serde::Serialize)]
 pub struct Call {
     pub routine: u64,
@@ -24,6 +34,8 @@ pub struct Call {
     /// The recorder reached this routine's return instruction.
     pub returned: bool,
     pub reads: Vec<Read>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stack_writes: Vec<StackWrite>,
     /// v0 and v1 after each callee.
     pub returns: Vec<(u64, u64)>,
 }
@@ -104,8 +116,40 @@ impl Recorder {
         }
     }
 
+    fn stack_write(&mut self, routine: u64, address: u64, size: u8, value: u64) {
+        let mut child = routine;
+        for _ in 0..self.open.len() {
+            let Some(callee) = self.open.get(&child) else { return };
+            if address < callee.call.sp {
+                return;
+            }
+            let mut callers = self.open.iter().filter(|(at, o)| **at != child && o.pending == Some(callee.call.ra));
+            let Some((&caller, open)) = callers.next() else { return };
+            if callers.next().is_some() {
+                return;
+            }
+            let frame = callee.call.sp..open.call.sp;
+            if frame.contains(&address) && address.saturating_add(u64::from(size)) <= frame.end {
+                let Some((argument, &base)) = callee.call.args.iter().enumerate()
+                    .filter(|(_, base)| frame.contains(*base) && **base <= address)
+                    .max_by_key(|(_, base)| **base) else { return };
+                let write = StackWrite { calls: open.call.returns.len() + 1, argument, offset: address - base, size, value };
+                let caller_open = self.open.get_mut(&caller).expect("call is open");
+                caller_open.call.stack_writes.push(write);
+                if caller_open.call.reads.len() + caller_open.call.stack_writes.len() > READS {
+                    self.open.remove(&caller);
+                }
+                return;
+            }
+            child = caller;
+        }
+    }
+
     /// An instruction of the routine read or wrote memory.
     pub fn access(&mut self, routine: u64, write: bool, address: u64, size: u8, value: u64, stack_pointer: Option<u64>) {
+        if write {
+            self.stack_write(routine, address, size, value);
+        }
         let Some(open) = self.open.get_mut(&routine) else { return };
         let bytes = &value.to_be_bytes()[8 - usize::from(size)..];
         // its own frame is laid out differently by every compiler, so nothing in it is an input
@@ -121,7 +165,7 @@ impl Recorder {
                 open.call.reads.push(Read { calls: open.call.returns.len(), address, size, value });
             }
         }
-        if open.call.reads.len() > READS {
+        if open.call.reads.len() + open.call.stack_writes.len() > READS {
             self.open.remove(&routine);
         }
     }
@@ -208,6 +252,27 @@ mod tests {
         r.access(AT, false, SP - 0x4678, 4, 5, Some(SP - 0x130));
         r.access(AT, false, SP - 8, 4, 9, Some(SP - 0x130));
         assert_eq!(reads(&mut r), [(0, SP - 0x4678, 5)]);
+    }
+
+    #[test]
+    fn a_callee_write_to_the_callers_stack_is_relative_to_its_argument() {
+        let wrapper = AT + 0x400;
+        let callee = AT + 0x800;
+        let buffer = SP - 16;
+        let mut r = entered();
+        r.step(AT, AT, JAL, || unreachable!());
+        r.enter(wrapper, 0x40, &[buffer], SP - 32, AT + 8);
+        r.step(wrapper, wrapper, JAL, || unreachable!());
+        r.enter(callee, 0x40, &[buffer], SP - 64, wrapper + 8);
+        r.access(callee, true, buffer + 1, 1, 0x39, Some(SP - 96));
+        r.access(callee, true, SP - 80, 1, 0x30, Some(SP - 96));
+        r.step(wrapper, wrapper + 8, 0, || (buffer, 0));
+        r.step(AT, AT + 8, 0, || (buffer, 0));
+        let caller = r.take(true).into_iter().find(|call| call.routine == AT).unwrap();
+        assert_eq!(
+            serde_json::to_value(caller).unwrap()["stack_writes"],
+            serde_json::json!([{ "calls": 1, "argument": 0, "offset": 1, "size": 1, "value": 0x39 }]),
+        );
     }
 
     #[test]
