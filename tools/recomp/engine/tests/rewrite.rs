@@ -77,9 +77,15 @@ fn literal_casts_lose_the_cast_and_the_suffix_where_the_context_types_them() {
 }
 
 #[test]
-fn a_divide_by_zero_goes_on_as_it_does_on_mips() {
+fn only_a_zero_divisor_is_replaced() {
     let (t, _) = run("", "a1 = a1.wrapping_div(a0 as uint).wrapping_add(a1.wrapping_rem(a0 as uint)).wrapping_div(10 as uint); a0");
-    has(&t, "arg1 = arg1.wrapping_div((arg0 as u32).max(1)).wrapping_add(arg1.wrapping_rem((arg0 as u32).max(1))).wrapping_div(10);");
+    assert_eq!(t.matches("match arg0 as u32 { 0 => 1, divisor => divisor,").count(), 2);
+    has(&t, "wrapping_div(10);");
+
+    let (t, _) = run("fn read() -> ::core::ffi::c_int;", "a0.wrapping_div(read()).wrapping_add(a0.wrapping_rem(a0))");
+    has(&t, "match read() { 0 => 1, divisor => divisor,");
+    has(&t, "match arg0 { 0 => 1, divisor => divisor,");
+    assert_eq!(t.matches("read()").count(), 2);
 }
 
 #[test]
