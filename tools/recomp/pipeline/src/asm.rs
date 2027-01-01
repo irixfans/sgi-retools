@@ -456,6 +456,39 @@ pub fn pair_results(image: &Image, routines: &[(u64, u64)]) -> BTreeSet<u64> {
     found
 }
 
+/// The calls whose $v0 is still there when their routine returns, as (routine, callee).
+pub fn returned_calls(image: &Image, routines: &[(u64, u64)]) -> BTreeSet<(u64, u64)> {
+    const V0: u32 = 2;
+    // written() leaves out the moves from a coprocessor
+    let sets = |w: u32| written(w) == Some(V0) || (matches!(w >> 26, 16 | 17) && fields(w).1 < 3 && fields(w).2 == V0);
+    let mut found = BTreeSet::new();
+    for &(start, size) in routines {
+        for call in (start..start + size).step_by(4) {
+            let Some(callee) = image.word(call).filter(|w| w >> 26 == 3).map(|w| jump_target(w, call)) else { continue };
+            let (mut work, mut seen) = (vec![call + 8], BTreeSet::new());
+            while let Some(pc) = work.pop() {
+                let inside = (start..start + size).contains(&pc) && seen.insert(pc);
+                let Some(w) = image.word(pc).filter(|_| inside) else { continue };
+                let (op, _, rt) = fields(w);
+                let slot = image.word(pc + 4).is_some_and(sets);
+                if w == 0x03e0_0008 && !slot {
+                    found.insert((start, callee));
+                } else if let Some((target, always)) = branch(w, pc) {
+                    // the slot of a likely branch runs only when it is taken
+                    let likely = op >= 20 || (op == 1 && rt & 2 != 0) || (op == 17 && rt & 2 != 0);
+                    work.extend((!slot).then_some(target));
+                    work.extend((!always && (!slot || likely)).then_some(pc + 8));
+                } else if op == 2 {
+                    work.extend((!slot).then_some(jump_target(w, pc)));
+                } else if !has_delay_slot(w) && !sets(w) {
+                    work.push(pc + 4);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// The value the image builds in $gp most often, from `lui $gp` and the shifts and adds that finish it.
 pub fn find_gp(image: &Image) -> Option<u64> {
     let mut seen: BTreeMap<u64, u32> = BTreeMap::new();
@@ -815,6 +848,22 @@ mod tests {
         // b 0xf84; lw t1,136(a0): a shared tail at 0xf84 takes seven, and this entry sets the sixth
         let needs = |target: u64| if target == 0xf84 { 7 } else { 0 };
         assert_eq!(passed_on(&[0x1000_ffe0, 0x8c89_0088], 0x1000, needs, 8, |_| Vec::new()), 7);
+    }
+
+    #[test]
+    fn a_result_still_there_at_the_return_is_returned() {
+        let calls = |words: &[u32]| {
+            let image = Image { spans: vec![(0, words.iter().flat_map(|w| w.to_be_bytes()).collect())] };
+            returned_calls(&image, &[(0, 4 * words.len() as u64)])
+        };
+        // jal 0x1000; li v0,1; lw ra,20(sp); jr ra; addiu sp,sp,24
+        assert_eq!(calls(&[0x0c00_0400, 0x2402_0001, 0x8fbf_0014, 0x03e0_0008, 0x27bd_0018]), BTreeSet::from([(0, 0x1000)]));
+        // li v0,1 in the slot of the return
+        assert_eq!(calls(&[0x0c00_0400, 0, 0x03e0_0008, 0x2402_0001]), BTreeSet::new());
+        // jal; nop; beqzl a0,+2; li v0,1; jr ra; nop: only the path that is not taken keeps it
+        assert_eq!(calls(&[0x0c00_0400, 0, 0x5080_0001, 0x2402_0001, 0x03e0_0008, 0]), BTreeSet::from([(0, 0x1000)]));
+        // a second call replaces it
+        assert_eq!(calls(&[0x0c00_0400, 0, 0x0c00_0800, 0, 0x03e0_0008, 0]), BTreeSet::from([(0, 0x2000)]));
     }
 
     fn asm(at: u64, words: &[(u32, &str, &str)], data: &[(u64, &[u8])], n64: bool, gp: Option<u64>) -> String {

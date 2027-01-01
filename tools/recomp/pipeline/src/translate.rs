@@ -275,10 +275,14 @@ pub fn run(image: &Image, volatile: &[(u64, u64)], types: Option<&str>, work: &P
     Ok(())
 }
 
+/// `void *` is a result, not the lack of one.
+pub(crate) fn is_void(header: &str) -> bool {
+    header.starts_with("void ") && !header.starts_with("void *")
+}
+
 /// Whether the routine defined by `header` is void although one of `bodies` reads its result.
 pub(crate) fn lost_result<'a>(header: &str, name: &str, mut bodies: impl Iterator<Item = &'a str>) -> bool {
-    // `void *` is a result, not the lack of one.
-    header.starts_with("void ") && !header.starts_with("void *") && bodies.any(|c| reads_result(c, name))
+    is_void(header) && bodies.any(|c| reads_result(c, name))
 }
 
 /// The declaration a routine's callers get: its header, unless that lost a result someone reads and the

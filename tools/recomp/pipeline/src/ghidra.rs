@@ -13,7 +13,7 @@ use crate::asm;
 use crate::config::Image;
 use crate::facts::{Facts, Routine, parse_hex, placed};
 use crate::second::{fall_through_alias_jumps, load_image, place_segments};
-use crate::translate::{header, lost_result};
+use crate::translate::{header, is_void, lost_result};
 
 /// The `--hand-functions` list: each routine's exact body.
 pub fn boundaries(routines: &[Routine]) -> Value {
@@ -201,9 +201,10 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
     std::fs::write(input.join("variadics.tsv"), variadics(&facts.routines))?;
     std::fs::write(input.join("CallArguments.java"), include_str!("../../ghidra/CallArguments.java"))?;
     std::fs::copy(paths.retools.join("ghidra/scripts/IrixJumpTables.java"), input.join("IrixJumpTables.java"))?;
+    let ranges: Vec<(u64, u64)> = facts.routines.iter().map(|r| (r.address, r.size)).collect();
+    let returned = asm::returned_calls(&code, &ranges);
     let pairs = if image.abi == "o32" {
-        let ranges: Vec<(u64, u64)> = facts.routines.iter().map(|r| (r.address, r.size)).collect();
-        asm::pair_results(&load_image(&paths.work.join("unpack"), name)?.0, &ranges)
+        asm::pair_results(&code, &ranges)
     } else {
         BTreeSet::new()
     };
@@ -244,6 +245,8 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
         let file = shown.lines().last().context("ghidra-export named no output file")?.to_string();
         let export: Export = serde_json::from_str(&std::fs::read_to_string(paths.work.join(&file))?)?;
         let mut rules: Vec<[String; 2]> = lost_results(&export).into_iter().map(|n| ["--return-type".into(), format!("{n}:{value}")]).collect();
+        let voids = returned_voids(&export, &returned)?;
+        rules.extend(voids.values().map(|name| ["--return-type".into(), format!("{name}:{value}")]));
         // o32 passes 64 bits as two registers, but Ghidra lets one register be a 64-bit parameter.
         if image.abi == "o32" {
             rules.extend(wide_params(&export).into_iter().map(|r| ["--param-type".into(), r]));
@@ -268,6 +271,8 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
                 prototypes.push(json!({"address": address, "prototype": prototype}));
             }
         }
+        // after the widening, which takes its return type from this export
+        voids.keys().for_each(|&address| give_result(&mut spec, address, value));
         std::fs::write(input.join("types.json"), spec.to_string())?;
         println!("decompiling again with {} corrected types and {} routines given the registers they read", rules.len(), widened.len());
         args.extend(rules.into_iter().flatten());
@@ -391,6 +396,28 @@ fn lost_results(export: &Export) -> Vec<String> {
         .filter(|f| f.c.as_deref().and_then(header).is_some_and(|h| lost_result(&h, &f.name, bodies())))
         .map(|f| f.name.clone())
         .collect()
+}
+
+/// The void routines, by address and name, that one of the `returned` calls makes the result of a routine that has one.
+fn returned_voids(export: &Export, returned: &BTreeSet<(u64, u64)>) -> Result<BTreeMap<u64, String>> {
+    let mut void = BTreeMap::new();
+    for f in &export.functions {
+        if let Some(head) = f.c.as_deref().and_then(header) {
+            void.insert(parse_hex(&f.address)?, (is_void(&head), &f.name));
+        }
+    }
+    let lost = returned.iter().filter(|(caller, _)| void.get(caller).is_some_and(|c| !c.0));
+    Ok(lost.filter_map(|(_, callee)| void.get(callee).filter(|c| c.0).map(|c| (*callee, c.1.clone()))).collect())
+}
+
+/// Gives a void prototype a result; one that is applied would undo a `--return-type` rule.
+fn give_result(spec: &mut Value, address: u64, ty: &str) {
+    let address = format!("{address:#x}");
+    for entry in spec["prototypes"].as_array_mut().into_iter().flatten().filter(|p| p["address"] == address.as_str()) {
+        if let Some(prototype) = entry["prototype"].as_str().filter(|p| is_void(p)) {
+            entry["prototype"] = json!(prototype.replacen("void", ty, 1));
+        }
+    }
 }
 
 /// `--param-type` rules for every parameter declared 64 bits wide.
@@ -542,6 +569,23 @@ mod tests {
             [(0x10, "long load_abs(long a0,long a1, long a2, long a3)".to_string()),
              (0x20, "void caller(long a0, long a1, long a2, long a3)".to_string())]
         );
+    }
+
+    #[test]
+    fn a_void_routine_whose_result_is_returned_gets_one() {
+        let export: Export = serde_json::from_value(json!({"functions": [
+            {"address": "0x10", "name": "save", "c": "int save(void)\n{\n}\n"},
+            {"address": "0x20", "name": "quiet", "c": "void quiet(void)\n{\n}\n"},
+            {"address": "0x30", "name": "crash", "c": "void crash(void)\n{\n}\n"},
+            {"address": "0x40", "name": "find", "c": "void * find(void)\n{\n}\n"},
+        ]}))
+        .unwrap();
+        let voids = returned_voids(&export, &BTreeSet::from([(0x10, 0x30), (0x10, 0x40), (0x20, 0x20)])).unwrap();
+        assert_eq!(voids, BTreeMap::from([(0x30, "crash".to_owned())]));
+        let mut spec = json!({"prototypes": [{"address": "0x30", "prototype": "void crash(void)"}, {"address": "0x20", "prototype": "void quiet(void)"}]});
+        give_result(&mut spec, 0x30, "undefined4");
+        assert_eq!(spec["prototypes"][0]["prototype"], "undefined4 crash(void)");
+        assert_eq!(spec["prototypes"][1]["prototype"], "void quiet(void)");
     }
 
     fn routine(address: u64, name: &str, prototype: Option<&str>) -> Routine {
