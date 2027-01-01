@@ -161,7 +161,8 @@ impl<T: Target> Session<T> {
                     };
                     let value = value & (u64::MAX >> (64 - 8 * u32::from(a.size)));
                     let address = self.narrow(a.address);
-                    self.recorder.access(routine, a.write, address, a.size, value);
+                    let stack_pointer = Some(self.narrow(r[29]));
+                    self.recorder.access(routine, a.write, address, a.size, value, stack_pointer);
                 }
             }
             if record::links(word) {

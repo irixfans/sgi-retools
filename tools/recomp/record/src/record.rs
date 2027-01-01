@@ -105,11 +105,11 @@ impl Recorder {
     }
 
     /// An instruction of the routine read or wrote memory.
-    pub fn access(&mut self, routine: u64, write: bool, address: u64, size: u8, value: u64) {
+    pub fn access(&mut self, routine: u64, write: bool, address: u64, size: u8, value: u64, stack_pointer: Option<u64>) {
         let Some(open) = self.open.get_mut(&routine) else { return };
         let bytes = &value.to_be_bytes()[8 - usize::from(size)..];
         // its own frame is laid out differently by every compiler, so nothing in it is an input
-        let own_frame = address < open.call.sp && open.call.sp - address <= 0x1_0000;
+        let own_frame = stack_pointer.is_some_and(|sp| (sp..open.call.sp).contains(&address));
         if device(self.wide, address) {
             if !write {
                 open.call.reads.push(Read { calls: open.call.returns.len(), address, size, value });
@@ -182,24 +182,32 @@ mod tests {
     #[test]
     fn memory_is_recorded_when_it_holds_something_the_routine_does_not_know() {
         let mut r = entered();
-        r.access(AT, false, 0x8110_0000, 4, 5);
-        r.access(AT, false, 0x8110_0000, 4, 5);
-        r.access(AT, true, 0x8110_0004, 4, 6);
-        r.access(AT, false, 0x8110_0004, 4, 6);
+        r.access(AT, false, 0x8110_0000, 4, 5, Some(SP));
+        r.access(AT, false, 0x8110_0000, 4, 5, Some(SP));
+        r.access(AT, true, 0x8110_0004, 4, 6, Some(SP));
+        r.access(AT, false, 0x8110_0004, 4, 6, Some(SP));
         r.step(AT, AT, JAL, || unreachable!());
         r.step(AT, AT + 8, 0, || (0, 0));
-        r.access(AT, false, 0x8110_0004, 4, 9);
+        r.access(AT, false, 0x8110_0004, 4, 9, Some(SP));
         assert_eq!(reads(&mut r), [(0, 0x8110_0000, 5), (1, 0x8110_0004, 9)]);
     }
 
     #[test]
     fn every_device_read_counts_and_the_own_frame_never_does() {
         let mut r = entered();
-        r.access(AT, false, 0xb400_0000, 4, 1);
-        r.access(AT, false, 0xb400_0000, 4, 1);
-        r.access(AT, false, SP - 8, 4, 2);
-        r.access(AT, false, SP + 16, 4, 3);
+        r.access(AT, false, 0xb400_0000, 4, 1, Some(SP));
+        r.access(AT, false, 0xb400_0000, 4, 1, Some(SP));
+        r.access(AT, false, SP - 8, 4, 2, Some(SP - 32));
+        r.access(AT, false, SP + 16, 4, 3, Some(SP - 32));
         assert_eq!(reads(&mut r), [(0, 0xb400_0000, 1), (0, 0xb400_0000, 1), (0, SP + 16, 3)]);
+    }
+
+    #[test]
+    fn a_read_below_the_live_stack_frame_is_an_input() {
+        let mut r = entered();
+        r.access(AT, false, SP - 0x4678, 4, 5, Some(SP - 0x130));
+        r.access(AT, false, SP - 8, 4, 9, Some(SP - 0x130));
+        assert_eq!(reads(&mut r), [(0, SP - 0x4678, 5)]);
     }
 
     #[test]
@@ -242,10 +250,10 @@ mod tests {
         r.enter(AT, 0x40, &[1, 2, 3, 4, 5, 6, 7, 8], SP, AT + 0x1000);
         for _ in 0..2 {
             // uncached IO space is a register, cached memory is not
-            r.access(AT, false, UALIAS, 8, 1);
-            r.access(AT, false, SP + 8, 8, 2);
+            r.access(AT, false, UALIAS, 8, 1, Some(SP));
+            r.access(AT, false, SP + 8, 8, 2, Some(SP));
         }
-        r.access(AT, false, SP - 8, 8, 3);
+        r.access(AT, false, SP - 8, 8, 3, Some(SP - 32));
         let call = r.take(true).remove(0);
         assert_eq!(call.args, [1, 2, 3, 4, 5, 6, 7, 8]);
         let reads: Vec<_> = call.reads.iter().map(|x| (x.address, x.value)).collect();
@@ -257,10 +265,10 @@ mod tests {
         const IOC3: u64 = 0xffff_ffff_bf60_0000;
         let mut r = Recorder::new(true);
         r.enter(0xffff_ffff_bfc0_0000, 0x40, &[0; 8], 0xa800_0000_0120_0000, 0);
-        r.access(0xffff_ffff_bfc0_0000, false, IOC3, 4, 1);
-        r.access(0xffff_ffff_bfc0_0000, false, IOC3, 4, 1);
+        r.access(0xffff_ffff_bfc0_0000, false, IOC3, 4, 1, None);
+        r.access(0xffff_ffff_bfc0_0000, false, IOC3, 4, 1, None);
         for _ in 0..2 {
-            r.access(0xffff_ffff_bfc0_0000, false, 0xffff_ffff_aff2_0000, 8, 1);
+            r.access(0xffff_ffff_bfc0_0000, false, 0xffff_ffff_aff2_0000, 8, 1, None);
         }
         assert_eq!(r.take(true).remove(0).reads.len(), 4);
     }

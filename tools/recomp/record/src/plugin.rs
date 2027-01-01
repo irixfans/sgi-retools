@@ -90,6 +90,8 @@ struct State {
     wide: bool,
     /// Handles of the general registers, by number.
     registers: HashMap<u32, usize>,
+    /// The memory callback cannot request register access.
+    stack_pointers: HashMap<c_uint, u64>,
     recorder: Recorder,
     out: File,
 }
@@ -146,13 +148,15 @@ extern "C" fn initialised(_: c_uint, _: *mut c_void) {
     }
 }
 
-extern "C" fn execute(_: c_uint, data: *mut c_void) {
+extern "C" fn execute(cpu: c_uint, data: *mut c_void) {
     let watched = unsafe { &*data.cast::<Watched>() };
     let mut s = state();
+    let sp = s.register(29);
+    s.stack_pointers.insert(cpu, sp);
     if watched.pc == watched.routine {
         let last = if s.wide { 11 } else { 7 };
         let args: Vec<u64> = (4..=last).map(|n| s.register(n)).collect();
-        let (sp, ra) = (s.register(29), s.register(31));
+        let ra = s.register(31);
         s.recorder.enter(watched.routine, watched.size, &args, sp, ra);
         s.write(false);
     }
@@ -162,7 +166,7 @@ extern "C" fn execute(_: c_uint, data: *mut c_void) {
     s.recorder = recorder;
 }
 
-extern "C" fn memory(_: c_uint, info: u32, address: u64, data: *mut c_void) {
+extern "C" fn memory(cpu: c_uint, info: u32, address: u64, data: *mut c_void) {
     let watched = unsafe { &*data.cast::<Watched>() };
     let (size, write, value) = unsafe {
         let shift = qemu_plugin_mem_size_shift(info);
@@ -180,7 +184,8 @@ extern "C" fn memory(_: c_uint, info: u32, address: u64, data: *mut c_void) {
     };
     let mut s = state();
     let address = if s.wide { address } else { u64::from(address as u32) };
-    s.recorder.access(watched.routine, write, address, size, value);
+    let stack_pointer = s.stack_pointers.get(&cpu).copied().filter(|&sp| sp != 0);
+    s.recorder.access(watched.routine, write, address, size, value, stack_pointer);
 }
 
 extern "C" fn translated(tb: *mut c_void, _: *mut c_void) {
@@ -235,7 +240,7 @@ fn start(arguments: &[String]) -> Result<State, String> {
     let text = std::fs::read_to_string(routines).map_err(|e| format!("{routines}: {e}"))?;
     let (instructions, wide) = instructions(&text).ok_or_else(|| format!("{routines}: not a routine list"))?;
     let out = File::create(out).map_err(|e| format!("{out}: {e}"))?;
-    Ok(State { instructions, wide, registers: HashMap::new(), recorder: Recorder::new(wide), out })
+    Ok(State { instructions, wide, registers: HashMap::new(), stack_pointers: HashMap::new(), recorder: Recorder::new(wide), out })
 }
 
 /// # Safety
