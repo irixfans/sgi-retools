@@ -173,6 +173,7 @@ class Routine:
         self.nodes, self.exits = {}, []
         self.delay, self.annulled = set(), set()        # nodes whose next word is their delay slot; likely branches
         self.opaque = self.indirect = self.escapes = 0
+        self.leaves = set()     # returns and jumps to nowhere known
         self.calls, self.tails = [], []
         self._build(flow, starts)
 
@@ -211,6 +212,7 @@ class Routine:
             elif kind == 'ret':
                 self.nodes[i] = (seq(e, d), [], None)
                 self.exits.append(i)
+                self.leaves.add(i)
             elif kind == 'jump':
                 if tgt is not None and tgt in starts and tgt != self.start:
                     self.nodes[i] = (seq(e, d), [], ('tail', tgt))
@@ -222,11 +224,14 @@ class Routine:
                 else:
                     self.nodes[i] = (seq(e, d), [], None)
                     self.opaque += 1
+                    self.leaves.add(i)
             elif kind == 'jr':
                 cases = flow.table(i)
                 self.nodes[i] = (seq(e, d), [(c, (0, 0)) for c in cases], None)
                 todo += cases
                 self.opaque += not cases
+                if not cases:
+                    self.leaves.add(i)
             else:                                           # call or icall: returns to the word after the delay slot
                 tgt = tgt if kind == 'call' else None
                 self.indirect += kind == 'icall'
@@ -544,6 +549,35 @@ def _propagate(graphs, live, written, callers, readers, arity, regs):
     return kept
 
 
+def _returning(graphs):
+    """The routines with a path back to their caller. A call to one without such a path ends the caller's path too, and a
+    jump or a run into another routine returns only if that one does."""
+    back, grew = set(), True
+    while grew:
+        grew = False
+        for s, g in graphs.items():
+            todo, seen = [s] if s not in back else [], set()
+            while todo:
+                i = todo.pop()
+                if i in seen:
+                    continue
+                seen.add(i)
+                if i in g.nodes:
+                    _, succ, call = g.nodes[i]
+                    kind, tgt = call or (None, None)
+                    if i in g.leaves or kind == 'tail' and (tgt not in graphs or tgt in back):
+                        break
+                    if not (kind == 'call' and tgt in graphs and tgt not in back):
+                        todo += [t for t, _ in succ]
+                elif i not in graphs or i in back:      # code the map does not have, or a routine that returns
+                    break
+            else:
+                continue
+            back.add(s)
+            grew = True
+    return back
+
+
 def analyse(img, entries, abi=None, tails=()):
     """{entry word index: evidence dict} for entries [(byte offset, byte size)] of a unit, and the ABI used. tails
     are the byte offsets of entries that are fragments of another routine: with no prologue their frame is unknown,
@@ -584,6 +618,7 @@ def analyse(img, entries, abi=None, tails=()):
                     readers[k][tgt] += bool(live[s].get(i + 2, 0) & bit(reg))
         for i, tgt in g.tails:
             callers[tgt] += 1
+    back = _returning(graphs)
     returning = _propagate(graphs, live, written, callers, readers, arity, regs)
     out, callees = {}, {}
     for s, g in graphs.items():
@@ -598,7 +633,7 @@ def analyse(img, entries, abi=None, tails=()):
                             or not spec['home'] and taken and spilled),
             'other_regs': sorted(x for x in range(1, 26) if entry & bit(x) and x not in regs and x not in NOT_ARGS),
             'callers': callers[s], 'callers_read_v0': readers[0][s], 'callers_read_v1': readers[1][s], 'indirect_calls': g.indirect, 'unresolved': g.opaque,
-            'frame': frames[s], 'fragment': s in fragment,
+            'frame': frames[s], 'fragment': s in fragment, 'never_returns': s not in back,
         }
         for reg, name in ((V0, 'v0'), (V1, 'v1')):
             exits = list(g.written(reg).values())
@@ -673,6 +708,8 @@ def returns(ev):
     before the return is a returned value; one that something reads is a scratch register. A caller that reads v1
     after the call is read as one that reads v0 would be."""
     reads, calls = ev['callers_read_v0'], ev['callers']
+    if ev.get('never_returns'):
+        return 'void', 'it never returns'
     if ev['v0'] == 'own':
         return 'value', 'v0 is written for the return'
     if reads:

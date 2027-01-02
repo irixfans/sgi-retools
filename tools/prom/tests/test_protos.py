@@ -54,6 +54,13 @@ class Registers(unittest.TestCase):
         ev, _ = evidence(items, ['main', 'f'])
         self.assertEqual((ev['f']['v0'], ev['f']['returns']), ('read', 'void'))
 
+    def test_a_routine_whose_every_path_ends_where_nothing_returns_is_void(self):
+        items = [('label', 'stub'), ('bnez', T0, 'other'), NOP, ('j', 'hang'), NOP, ('label', 'other'), ('j', 'hang'), NOP,
+                 ('label', 'hang'), ('b', 'hang'), NOP, ('label', 'back'), ('jal', 'f'), NOP, *ret(), ('label', 'f'), *ret()]
+        ev, _ = evidence(items, ['stub', 'hang', 'back', 'f'])
+        self.assertEqual([ev[n]['never_returns'] for n in ('stub', 'hang', 'back', 'f')], [True, True, False, False])
+        self.assertEqual(ev['stub']['returns'], 'void')
+
     def test_a_caller_that_reads_v0_makes_the_routine_return_a_value(self):
         items = [('label', 'main'), *push(), ('jal', 'f'), NOP, i_type(0x2b, SP, V0, 8), *pop(),
                  ('label', 'f'), i_type(0x23, A0, V0, 0), i_type(0x2b, V0, A1, 4), *ret()]
