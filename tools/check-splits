@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Report the rows of the generated code maps that look like pieces of one routine (the maps' .splits.json files).
+
+    retools/tools/re-run python3 retools/tools/check-splits [--repo DIR] [--allow FILE] [--write-allow]
+
+Each finding is 'middle' (a branch goes into the middle of another row), 'falls' (a row runs on into one nothing else
+reaches) or 'unreached' (a row after a computed jump that nothing reaches). tools/config/check-splits-allow.txt keeps
+the counts the maps already have; a map with more fails.
+"""
+import glob
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _lint  # noqa: E402
+
+
+def scan(root):
+    for path in sorted(glob.glob(os.path.join(root, 'software', 'firmware', '*', 'generated', '*.splits.json'))):
+        with open(path) as f:
+            rows = json.load(f)
+        for n, r in enumerate(rows, 2):       # one finding a line, after the opening bracket
+            yield os.path.relpath(path, root), n, r['kind'], '%s %s to %s' % (r['segment'], r['address'], r['target'])
+
+
+def main():
+    args = _lint.parse(_lint.parser(__doc__))
+    return _lint.finish(args, 'check-splits', list(scan(args.root)),
+                        '# Rows the code maps already cut. PATH<TAB>RULE<TAB>COUNT<TAB>REASON; lower the count as rules join them.')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

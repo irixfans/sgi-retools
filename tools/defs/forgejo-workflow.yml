@@ -71,6 +71,9 @@ jobs:
       - name: Check rating labels
         if: always()
         run: python3 retools/tools/lint-ratings
+      - name: Check the code maps for newly split routines
+        if: always()
+        run: python3 retools/tools/check-splits
       - name: Check "not held" claims against the Library catalogue
         if: always()
         env:

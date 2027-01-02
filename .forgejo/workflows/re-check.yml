@@ -89,6 +89,8 @@ jobs:
         run: python3 tools/test_lint_headings.py
       - name: Run the rating lint tests
         run: python3 tools/test_lint_ratings.py
+      - name: Run the split row check tests
+        run: python3 tools/test_check_splits.py
       - name: Run the lint-fix tests
         run: python3 tools/test_lint_fix.py
       - name: Run the held-document check tests
@@ -111,6 +113,7 @@ jobs:
           python3 tools/prom/tests/test_real_images.py
           python3 tools/prom/tests/test_symbols.py
           python3 tools/prom/tests/test_fall_through.py
+          python3 tools/prom/tests/test_splits.py
           python3 tools/prom/tests/test_bounds.py
           python3 tools/prom/tests/test_publish.py
           python3 tools/prom/tests/test_protos.py

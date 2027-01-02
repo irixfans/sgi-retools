@@ -15,7 +15,7 @@ import urllib.request
 from . import analyze, catalog, facts
 from .model import ContainerError, document, tool_revision
 from .schema import SchemaError, validate, validate_pointers, validate_routines
-from .symbols import code_document, corrections, datarows, kinds_by_segment, layout, linked_regions, pointers, promote_pointed_tails, protos, provenance, source, typeflow, vector_roles
+from .symbols import code_document, corrections, datarows, kinds_by_segment, layout, linked_regions, pointers, promote_pointed_tails, protos, provenance, source, splits, typeflow, vector_roles
 
 ROOT = os.path.join('software', 'firmware')
 INDEX = 'generated-index.json'
@@ -156,6 +156,9 @@ def process(row, data, idx, revision, paths, names, family, fixes=(), given=None
     validate_pointers(ptrs)
     out = {name + '.prom.json': line_json(prom), name + '.code.json': line_json(code),
            name + '.pointers.json': '[\n%s\n]\n' % ',\n'.join(one(e) for e in ptrs)}
+    cut = splits.find(an, code, ptrs, alone)
+    if cut:
+        out[name + '.splits.json'] = '[\n%s\n]\n' % ',\n'.join(one(e) for e in cut)
     used = [f['prototype'] for f in code['functions'] if 'prototype' in f] + [e['prototype'] for e in held or ()]
     if not parsed and protos.undefined_typedefs(used):      # derived maps have no hand-written header
         out[name + '.types.h'] = DERIVED_BANNER + protos.undefined_typedefs(used)
@@ -296,6 +299,9 @@ def command(args, rows, warn=lambda m: print('promkit: ' + m, file=sys.stderr)):
             continue
         for fname, text in out.items():
             write(os.path.join(fw, family, 'generated', fname), text)
+        stale = os.path.join(fw, family, 'generated', name + '.splits.json')
+        if name + '.splits.json' not in out and os.path.exists(stale):
+            os.remove(stale)
         entries[key] = entry
         print('%s/generated/%s' % (family, name))
     write_index(target, entries, paths)
