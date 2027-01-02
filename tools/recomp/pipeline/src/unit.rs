@@ -1049,14 +1049,22 @@ fn arguments(c: &str, open: usize) -> Vec<std::ops::Range<usize>> {
     Vec::new()
 }
 
-/// An n64 register holds a 32-bit value sign-extended, whatever its type. Ghidra passes an `undefined4` where the
-/// callee takes the whole register, and C would zero-extend it.
+/// An n64 register holds a 32-bit value sign-extended, whatever its type, and n64's convention sign-extends a
+/// narrower argument, so Ghidra passes an `undefined4`, `undefined2` or byte bare where C would zero-extend it.
 pub fn extended_arguments(c: &str) -> String {
     let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
-    let declared = |name: &str, ends: &[&str]| !name.is_empty() && name.chars().all(word) && ends.iter().any(|end| c.contains(&format!("undefined4 {name}{end}")));
-    let untyped = |argument: &str| match argument.strip_prefix("*(undefined4 *)") {
-        Some(rest) => rest.chars().all(word) || rest.starts_with('(') && arguments(rest, 0).last().is_some_and(|a| a.end + 1 == rest.len()),
-        None => declared(argument, &[";", ",", ")"]),
+    const SIGNED: [(&str, &str); 4] = [("undefined4", "(int)"), ("undefined2", "(short)"), ("undefined1", "(signed char)"), ("undefined", "(signed char)")];
+    let declared = |ty: &str, name: &str| {
+        !name.is_empty() && name.chars().all(word) && [";", ",", ")"].iter().any(|end| c.contains(&format!("{ty} {name}{end}")))
+    };
+    let untyped = |argument: &str| {
+        SIGNED.iter().find_map(|&(ty, cast)| {
+            let typed = match argument.strip_prefix(&format!("*({ty} *)")) {
+                Some(rest) => rest.chars().all(word) || rest.starts_with('(') && arguments(rest, 0).last().is_some_and(|a| a.end + 1 == rest.len()),
+                None => declared(ty, argument),
+            };
+            typed.then_some(cast)
+        })
     };
     let called = |open: usize| {
         let name = &c[c[..open].trim_end_matches(word).len()..open];
@@ -1073,14 +1081,13 @@ pub fn extended_arguments(c: &str) -> String {
     };
     let body = c.find('{').unwrap_or(c.len());
     let calls = c.match_indices('(').map(|(at, _)| at).filter(|&at| at > body && called(at));
-    let mut starts: Vec<usize> = calls
+    let mut starts: Vec<(usize, &str)> = calls
         .flat_map(|at| arguments(c, at))
-        .filter(|a| untyped(c[a.clone()].trim()))
-        .map(|a| a.end - c[a].trim_start().len())
+        .filter_map(|a| Some((a.end - c[a.clone()].trim_start().len(), untyped(c[a].trim())?)))
         .collect();
     starts.sort_unstable();
     let mut out = c.to_owned();
-    starts.into_iter().rev().for_each(|at| out.insert_str(at, "(int)"));
+    starts.into_iter().rev().for_each(|(at, cast)| out.insert_str(at, cast));
     out
 }
 
@@ -1274,6 +1281,14 @@ mod tests {
     fn an_untyped_word_fills_an_n64_argument_register_with_its_sign() {
         let c = "void f(undefined4 a0)\n{\n  undefined4 uVar1;\n  g(*(undefined4 *)((long)p + 0x38),\"(,\",uVar1,a0);\n  (**(code **)(p + 4))(1, *(undefined4 *)p);\n  x = (ulong)(uVar1) + h(*(undefined4 *)(p + 4) >> 1) + (int)(*q)(uVar1);\n  if (uVar1) {\n  }\n}\n";
         let want = "void f(undefined4 a0)\n{\n  undefined4 uVar1;\n  g((int)*(undefined4 *)((long)p + 0x38),\"(,\",(int)uVar1,(int)a0);\n  (**(code **)(p + 4))(1, (int)*(undefined4 *)p);\n  x = (ulong)(uVar1) + h(*(undefined4 *)(p + 4) >> 1) + (int)(*q)((int)uVar1);\n  if (uVar1) {\n  }\n}\n";
+        assert_eq!(extended_arguments(c), want);
+    }
+
+    #[test]
+    fn an_untyped_half_or_byte_fills_an_n64_argument_register_with_its_sign() {
+        // lh a2,32(s0) before sprintf: Ghidra drops the extension the n64 convention implies
+        let c = "void f(void)\n{\n  undefined2 uVar1;\n  undefined bVar2;\n  sprintf(s,\"%d %d %d\",*(undefined2 *)(p + 0x20),uVar1,*(undefined1 *)p,bVar2);\n}\n";
+        let want = "void f(void)\n{\n  undefined2 uVar1;\n  undefined bVar2;\n  sprintf(s,\"%d %d %d\",(short)*(undefined2 *)(p + 0x20),(short)uVar1,(signed char)*(undefined1 *)p,(signed char)bVar2);\n}\n";
         assert_eq!(extended_arguments(c), want);
     }
 
