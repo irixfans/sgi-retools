@@ -122,27 +122,65 @@ public class ReHandFunctions extends GhidraScript {
     private void savedReturns() {
         Register ra = currentProgram.getRegister("ra");
         if (ra == null) return;
+        // whether every routine that reaches a jump holds its ra in the register jumped through
+        Map<Instruction, Boolean> returns = new HashMap<>();
         for (Function f : currentProgram.getFunctionManager().getFunctions(true)) {
             Map<Register, Integer> writes = new HashMap<>();
             Set<Register> copies = new HashSet<>();
             boolean called = false;
             List<Instruction> jumps = new ArrayList<>();
-            for (Instruction i : currentProgram.getListing().getInstructions(f.getBody(), true)) {
+            for (Instruction i : reached(f)) {
                 FlowType flow = i.getFlowType();
                 Register copy = copyOf(i, ra);
                 if (copy != null && !called) copies.add(copy);
+                // a branch also reports what its delay slot writes, which is counted there
+                Set<Object> slot = i.getDelaySlotDepth() > 0 ? Set.of(i.getNext().getResultObjects()) : Set.of();
                 for (Object o : i.getResultObjects())
-                    if (o instanceof Register r) writes.merge(r.getBaseRegister(), 1, Integer::sum);
+                    if (o instanceof Register r && !slot.contains(o)) writes.merge(r.getBaseRegister(), 1, Integer::sum);
                 if (flow.isCall()) called = true;
                 else if (flow.isJump() && flow.isComputed() && !flow.isConditional()) jumps.add(i);
             }
+            // analysis makes a function of a shared tail: its callers' copies decide, not it
+            if (auto(f) && copies.isEmpty()) continue;
             for (Instruction jump : jumps) {
                 Object[] target = jump.getOpObjects(0);
-                if (target.length != 1 || !(target[0] instanceof Register r)) continue;
-                Register through = r.getBaseRegister();
-                if (copies.contains(through) && writes.getOrDefault(through, 0) == 1) jump.setFlowOverride(FlowOverride.RETURN);
+                boolean held = target.length == 1 && target[0] instanceof Register r
+                    && copies.contains(r.getBaseRegister()) && writes.getOrDefault(r.getBaseRegister(), 0) == 1;
+                returns.merge(jump, held, Boolean::logicalAnd);
             }
         }
+        returns.forEach((jump, held) -> { if (held) jump.setFlowOverride(FlowOverride.RETURN); });
+    }
+
+    private static boolean auto(Function f) {
+        return f.getSymbol().getSource() == SourceType.DEFAULT;
+    }
+
+    // A routine's instructions in address order, with the shared tails it jumps to that no listed routine holds.
+    private List<Instruction> reached(Function f) {
+        AddressSet seen = new AddressSet();
+        List<Address> work = new ArrayList<>();
+        for (Instruction i : currentProgram.getListing().getInstructions(f.getBody(), true)) work.add(i.getAddress());
+        while (!work.isEmpty()) {
+            Address at = work.remove(work.size() - 1);
+            Instruction i = currentProgram.getListing().getInstructionAt(at);
+            if (i == null || seen.contains(at)) continue;
+            seen.add(at);
+            // a delay slot goes where its branch does
+            if (i.isInDelaySlot()) continue;
+            if (i.getDelaySlotDepth() > 0) seen.add(i.getNext().getAddress());
+            List<Address> next = new ArrayList<>();
+            if (!i.getFlowType().isCall())
+                for (Address to : i.getFlows()) next.add(to);
+            if (i.getFallThrough() != null) next.add(i.getFallThrough());
+            for (Address to : next) {
+                Function holder = getFunctionContaining(to);
+                if (holder == null || holder.equals(f) || auto(holder)) work.add(to);
+            }
+        }
+        List<Instruction> found = new ArrayList<>();
+        for (Instruction i : currentProgram.getListing().getInstructions(seen, true)) found.add(i);
+        return found;
     }
 
     // The register an instruction only copies ra into, or null.
