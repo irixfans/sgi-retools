@@ -262,7 +262,7 @@ def fold_cases(img, funcs):
         if home not in out or not out[home].size:
             continue
         end = home + out[home].size
-        run, at, last, kept_to = [], end, None, 0
+        run, at, last, kept_to, switched = [], end, None, 0, set()
         while at in out and at not in kept and out[at].size and not any(binary.is_prologue(words[i]) for i in range(at // 4, (at + out[at].size) // 4)):
             run.append(at)
             at += out[at].size
@@ -272,20 +272,24 @@ def fold_cases(img, funcs):
             if not home <= 4 * jr < end:
                 continue
             targets, cases = {fresh.locate(v) for v in t['targets']}, []
+            switched |= targets
             for s in run:
                 if s not in targets:
                     break
                 cases.append(s)
             if any(_reads(words, s // 4, (s + out[s].size) // 4, evidence.effect(words[jr + 1])[1]) for s in cases):
                 kept_to = cases[-1] + out[cases[-1]].size
-        joins = False
+        joins, into = False, set()      # what the blocks already joined branch to
         for s in reversed(run):
             body = range(s // 4, (s + out[s].size) // 4)
             exit_ = words[body[-2]] if len(body) > 1 else 0
             falls = not (exit_ >> 16 == 0x1000 or exit_ >> 26 == 2 or exit_ >> 26 == 0 and exit_ & 63 == 8)
-            # back into the middle of the routine or an earlier block of the run: a branch to its start is a call
-            joins = any(words[i] >> 26 in (1, 4, 5, 6, 7, 0x14, 0x15, 0x16, 0x17) and home < 4 * (i + 1 + _simm(words[i])) < s
-                        for i in body) or falls and joins
+            # back into the middle of the routine or an earlier block of the run: a branch to its start is a call. A
+            # switch target a later block branches into, its shared exit, is the routine's too
+            to = {4 * (i + 1 + _simm(words[i])) for i in body if words[i] >> 26 in (1, 4, 5, 6, 7, 0x14, 0x15, 0x16, 0x17)}
+            joins = any(home < t < s for t in to) or falls and joins or s in switched and s in into
+            if joins:
+                into |= to
             if joins and last is None:
                 last = s + out[s].size
             elif not joins and s >= kept_to:

@@ -198,6 +198,19 @@ class Cases(unittest.TestCase):
         self.assertNotIn(at['a'], sizes)
         self.assertNotIn(at['b'], sizes)
 
+    def test_a_switch_target_its_later_cases_branch_to_stays_in_the_dispatcher(self):
+        sll = 4 << 16 | T1 << 11 | 2 << 6
+        addu = T0 << 21 | T1 << 16 | T0 << 11 | 0x21
+        items = [('label', 'main'), ('jal', 'sw'), NOP, JR_RA, NOP, ('label', 'sw'), i_type(0xb, 4, T1, 2), ('bnez', T1, 'go'), NOP,
+                 ('label', 'go'), sll, ('la', T0, 'table'), addu, lw(T0, 0, T0), T0 << 21 | 8, NOP,
+                 ('label', 'exit'), addiu(T1, T1, 1), JR_RA, NOP, ('label', 'case'), addiu(T1, T1, 2), ('b', 'exit'), NOP,
+                 *[NOP] * 8, ('label', 'table'), ('word', 'exit'), ('word', 'case'), 0]
+        img, spans, at = unit(items, ('main', 'sw', 'exit', 'case'))
+        funcs = [binary.Func(s, n, (), [], (), 0, False) for s, n in spans]
+        sizes = {f.start: f.size for f in symbols.fold_cases(img, funcs)}
+        self.assertNotIn(at['exit'], sizes)
+        self.assertNotIn(at['case'], sizes)
+
 
 class Findings(unittest.TestCase):
     def test_a_map_the_instructions_agree_with_is_clean(self):
