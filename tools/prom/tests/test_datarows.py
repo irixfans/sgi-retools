@@ -9,12 +9,15 @@ import os
 import struct
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
 from prom import build  # noqa: E402
+from prom.assets import arcs  # noqa: E402
 from prom.symbols import access, binary, components, datarows  # noqa: E402
+import test_assets_arcs  # noqa: E402
 from test_bounds import BASE, JR_RA, NOP, T0, T1, addiu, assemble, daddu, i_type, lw, main_calling, pop, push, unit  # noqa: E402
 
 
@@ -67,6 +70,44 @@ class Indexed(unittest.TestCase):
         row = next(r for a, r in sorted(rows.items(), reverse=True) if a <= at['table'] + 1)
         self.assertGreaterEqual(int(row['address']['address'], 16) + int(row['size'], 16), BASE + at['table'] + 0x202)
         self.assertTrue(row['type'].startswith('unsigned char['), row['type'])
+
+    def test_a_halfword_indexed_table_is_one_halfword_row(self):
+        items = [*main_calling('x', 'y', 'z', 'v', 'w'),
+                 ('label', 'x'), *push(), ('la', T0, 'table'), i_type(0xc, 4, T1, 0xff), i_type(0, 0, T1, T1 << 11 | 1 << 6),
+                 *daddu(2, T1, T0), i_type(0x25, 2, 3, 0), i_type(0x25, 2, 3, 0x102), *pop(),
+                 ('label', 'y'), *push(), *pop(), ('label', 'z'), *push(), *pop(), ('label', 'v'), *push(), *pop(),
+                 ('label', 'w'), *push(), *pop(), *[NOP] * 8,
+                 ('label', 'table'), *[0x01020100] * 24, 0x41424344, 0x45464700, *[0x01020100] * 120]
+        data, at = assemble(items)
+        out, _ = build.build(data, 'blob.img', None, [], None)
+        rows = {int(r['address']['address'], 16) - BASE: r for r in json.loads(out['blob.img.code.json'])['data']}
+        row = next(r for a, r in sorted(rows.items(), reverse=True) if a <= at['table'])
+        self.assertGreaterEqual(int(row['address']['address'], 16) + int(row['size'], 16), BASE + at['table'] + 0x104)
+        self.assertTrue(row['type'].startswith('unsigned short['), row['type'])
+
+    def test_an_icon_layer_bitmap_is_a_halfword_row_over_what_the_other_passes_made(self):
+        data = test_assets_arcs.ArcsIcons()._build_image()
+        dialog, psz, base, _ = arcs.find_dialog_table(data)
+        off = arcs.find_icons(data, base, psz)[0]['layers'][0]['bitmap_offset']
+        row = lambda a, n, t: {'address': {'segment': 's', 'address': '0x%x' % a}, 'size': '0x%x' % n, 'type': t,
+                               'name': 'data_%08x' % a, 'name_kind': 'placeholder'}
+        doc = {'data': [row(base + off - 4, 16, 'unsigned int[4]'), row(base + off + 12, 4, 'char[4]')]}
+        datarows.icon_rows(doc, [(SimpleNamespace(segment='s'), SimpleNamespace(data=data, base=base))], {})
+        self.assertEqual([(int(r['address']['address'], 16) - base - off, r['type']) for r in doc['data']],
+                         [(-4, 'unsigned int'), (0, 'unsigned short[10]')])
+
+    def test_two_digit_strings_each_indexed_are_two_rows(self):
+        digits = [0x30313233, 0x34353637, 0x38394142, 0x43444546, 0]
+        index = i_type(0xc, 4, T1, 0xff)
+        items = [*main_calling('x', 'y', 'z', 'v', 'w'),
+                 ('label', 'x'), *push(), ('la', T0, 'first'), index, *daddu(2, T1, T0), i_type(0x24, 2, 3, 0), *pop(),
+                 ('label', 'y'), *push(), ('la', T0, 'second'), index, *daddu(2, T1, T0), i_type(0x24, 2, 3, 0), *pop(),
+                 ('label', 'z'), *push(), *pop(), ('label', 'v'), *push(), *pop(), ('label', 'w'), *push(), *pop(), *[NOP] * 8,
+                 ('label', 'first'), *digits, ('label', 'second'), *digits, *[0] * 60]
+        data, at = assemble(items)
+        out, _ = build.build(data, 'blob.img', None, [], None)
+        rows = {int(r['address']['address'], 16) - BASE: r['type'] for r in json.loads(out['blob.img.code.json'])['data']}
+        self.assertEqual((rows[at['first']], rows[at['second']]), ('char[17]', 'char[17]'))
 
     def test_text_past_every_loaded_offset_stays_a_string(self):
         items = [*main_calling('x', 'y', 'z', 'v', 'w'),

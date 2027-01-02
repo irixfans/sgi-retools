@@ -8,6 +8,7 @@ from bisect import bisect, bisect_left
 from collections import defaultdict
 
 from .. import layouts
+from ..assets import arcs, glyphs
 from . import access, components, corrections, data_span, formats, pointers, prepare, protos, regions, settle, units
 from .abi import effect
 from .bounds import _simm
@@ -346,28 +347,56 @@ def cover(an, doc, ready, refs, pointers_):
     doc['data'].sort(key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
 
 
+def _without(rows, seg, a, z):
+    """(rows with [a, z) of the segment cut out of the rows that overlap it, the names of those that are not placeholders)."""
+    out, named = [], []
+    for old in rows:
+        x = int(old['address']['address'], 16)
+        y = x + int(old['size'], 16)
+        if old['address']['segment'] != seg or y <= a or z <= x:
+            out.append(old)
+            continue
+        if old['name_kind'] != 'placeholder':
+            named.append(old['name'])
+        base = old['type'].partition('[')[0]
+        width = corrections.WIDTHS.get(base, 1)
+        for p, q in ((x, a), (z, y)):
+            if p < q:
+                typ = base if width == 1 or not (p % width or q % width) else 'unsigned char'
+                n = (q - p) // corrections.WIDTHS.get(typ, 1)
+                out.append(dict(old, address={'segment': seg, 'address': '0x%x' % p}, size='0x%x' % (q - p),
+                                type=typ if n == 1 and typ != 'unsigned char' else '%s[%d]' % (typ, n), name='data_%08x' % p))
+    return out, named
+
+
+def icon_rows(doc, ready, refs):
+    """A halfword array for the bitmap of each icon layer the image's records describe: ceil(width/16) halfwords a line."""
+    for unit, img in ready:
+        seg = unit.segment
+        found = img and arcs.find_dialog_table(img.data)
+        if not found:
+            continue
+        icons = arcs.find_icons(img.data, found[2], found[1])
+        for off, size in sorted({(l['bitmap_offset'], glyphs.stride(l['width']) * 2 * l['height']) for i in icons for l in i['layers']}):
+            a = img.base + off
+            rows, named = _without(doc['data'], seg, a, a + size)
+            if named or a % 2:
+                continue
+            row = {'address': {'segment': seg, 'address': '0x%x' % a}, 'size': '0x%x' % size,
+                   'type': 'unsigned short[%d]' % (size // 2), 'name': 'data_%08x' % a, 'name_kind': 'placeholder'}
+            flag = refs[seg].writable(a, size, False) if seg in refs else None
+            doc['data'] = rows + [row if flag is None else dict(row, writable=flag)]
+    doc['data'].sort(key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
+
+
 def state(doc, fixes, refs):
     """Put the corrections' data rows in place of the placeholders they overlap."""
     for r in (r for k, r in fixes if k == 'data'):
         seg, a = r['segment'], int(r['address'], 16)
         z = a + int(r['size'], 16)
-        out = []
-        for old in doc['data']:
-            x = int(old['address']['address'], 16)
-            y = x + int(old['size'], 16)
-            if old['address']['segment'] != seg or y <= a or z <= x:
-                out.append(old)
-                continue
-            if old['name_kind'] != 'placeholder':
-                raise corrections.CorrectionError('[[data]] %s: overlaps %s' % (r['address'], old['name']))
-            base = old['type'].partition('[')[0]
-            width = corrections.WIDTHS.get(base, 1)
-            for p, q in ((x, a), (z, y)):
-                if p < q:
-                    typ = base if width == 1 or not (p % width or q % width) else 'unsigned char'
-                    n = (q - p) // corrections.WIDTHS.get(typ, 1)
-                    out.append(dict(old, address={'segment': seg, 'address': '0x%x' % p}, size='0x%x' % (q - p),
-                                    type=typ if n == 1 and typ != 'unsigned char' else '%s[%d]' % (typ, n), name='data_%08x' % p))
+        out, named = _without(doc['data'], seg, a, z)
+        if named:
+            raise corrections.CorrectionError('[[data]] %s: overlaps %s' % (r['address'], named[0]))
         row = {'address': {'segment': seg, 'address': '0x%x' % a}, 'size': '0x%x' % (z - a), 'type': r['type'],
                'name': r.get('name', 'data_%08x' % a), 'name_kind': 'own', 'why': r['why']}
         flag = refs[seg].writable(a, z - a, False) if seg in refs else None
@@ -377,11 +406,15 @@ def state(doc, fixes, refs):
         doc['data'] = sorted(out, key=lambda o: (o['address']['segment'], int(o['address']['address'], 16)))
 
 
+INDEXED_LOADS = {0x20: 1, 0x24: 1, 0x21: 2, 0x25: 2, 0x23: 4, 0x27: 4}
+
+
 def indexed_spans(img, funcs):
-    """[(low, top, high)] of the byte tables the code indexes: a constant base plus a variable, loaded with lb or lbu at
-    constant offsets. top is the highest offset loaded, and high adds the range of the index that an andi or a byte
-    load gives, which bounds the table and may overshoot it. funcs is [(address, size)]."""
-    offsets, ranges = defaultdict(set), {}
+    """[(low, top, high, width)] of the tables the code indexes: a constant base plus a variable, loaded at constant
+    offsets, width the element the loads take (1 when they differ). top is the highest offset loaded, and high adds the
+    range of the index that an andi or a byte load, shifted, gives: it bounds the table and may overshoot it.
+    funcs is [(address, size)]."""
+    offsets, ranges, widths = defaultdict(set), {}, defaultdict(set)
     for addr, size in funcs:
         const, ranged, based, slot = {}, {}, {}, -1
         first = (addr - img.base) // 4
@@ -389,9 +422,10 @@ def indexed_spans(img, funcs):
             w = img.words[i]
             op, rs, rt, rd, f = w >> 26, (w >> 21) & 31, (w >> 16) & 31, (w >> 11) & 31, w & 63
             new, table = None, None
-            if op in (0x20, 0x24) and rs in based:
+            if op in INDEXED_LOADS and rs in based:
                 base, n = based[rs]
                 offsets[base].add(_simm(w))
+                widths[base].add(INDEXED_LOADS[op])
                 if n:
                     ranges[base] = max(n, ranges.get(base, 0))
             if op == 0xf:
@@ -404,6 +438,8 @@ def indexed_spans(img, funcs):
                 new = (rt, ranged, (w & 0xffff) + 1)
             elif op == 0x24:
                 new = (rt, ranged, 0x100)
+            elif op == 0 and not f and rt in ranged:         # sll: a scaled index reaches that much farther
+                new = (rd, ranged, ranged[rt] << ((w >> 6) & 31))
             elif op == 0 and f in (0x21, 0x2d):
                 for a, b in ((rs, rt), (rt, rs)):
                     if a in const and b and b not in const and img.base <= img.canon(const[a]) < img.base + img.size:
@@ -418,11 +454,12 @@ def indexed_spans(img, funcs):
                 slot = i + 1        # a call or an unconditional jump: nothing runs on past its delay slot
             elif i == slot:
                 const, ranged, based = {}, {}, {}
-    return sorted((b + min(offsets[b]), b + max(offsets[b]), b + max(offsets[b]) + ranges[b]) for b in ranges)
+    return sorted((b + min(offsets[b]), b + max(offsets[b]), b + max(offsets[b]) + ranges[b],
+                   min(widths[b]) if len(widths[b]) == 1 else 1) for b in ranges)
 
 
 def join_indexed(doc, ready):
-    """One byte array over each indexed table the rows cut apart, strings a gap search found inside it among them."""
+    """One array over each indexed table the rows cut apart, strings a gap search found inside it among them."""
     for unit, img in ready:
         seg = unit.segment
         if img is None or img.base >> 32:
@@ -430,26 +467,30 @@ def join_indexed(doc, ready):
         funcs = [(int(f['address']['address'], 16), int(f['size'], 16)) for f in doc['functions']
                  if f['address']['segment'] == seg and f.get('size')]
         spans = []
-        for x, t, y in indexed_spans(img, funcs):
-            if spans and x <= spans[-1][2] + 1:
-                spans[-1][1:] = max(spans[-1][1], t), max(spans[-1][2], y)
+        for x, t, y, w in indexed_spans(img, funcs):
+            if spans and x <= spans[-1][1] + 1:       # loaded bytes touch: an index range overshoots
+                spans[-1][1:] = max(spans[-1][1], t), max(spans[-1][2], y), min(spans[-1][3], w)
             else:
-                spans.append([x, t, y])
-        for x, top, y in spans:
+                spans.append([x, t, y, w])
+        for x, top, y, width in spans:
             bounds = lambda r: (int(r['address']['address'], 16), int(r['address']['address'], 16) + int(r['size'], 16))
             # the index range overshoots a short table: text that starts past every loaded offset is its own
             y = min([y, *(bounds(r)[0] for r in doc['data'] if r['address']['segment'] == seg and r['name'].startswith('str_')
                           and top < bounds(r)[0] < y)])
             hit = [r for r in doc['data'] if r['address']['segment'] == seg and bounds(r)[0] < y and x < bounds(r)[1]]
-            bytes_ = lambda r: r['name_kind'] == 'placeholder' and r['type'].partition('[')[0] in ('char', 'unsigned char')
-            if len(hit) < 2 or not all(map(bytes_, hit)):
+            element = access.TYPES[width]
+            narrow = lambda r: r['name_kind'] == 'placeholder' and r['type'].partition('[')[0] in ('char', 'unsigned char', element)
+            zeros = lambda r: not any(img.data[bounds(r)[0] - img.base:bounds(r)[1] - img.base])
+            if len(hit) < 2 or not all(map(narrow, hit)) or all(map(zeros, sorted(hit, key=bounds)[1:])):
                 continue
             x, y = min(x, *(bounds(r)[0] for r in hit)), max(y, *(bounds(r)[1] for r in hit))
+            if x % width or (y - x) % width:
+                continue
             first = min(hit, key=lambda r: bounds(r)[0])
             for r in hit:
                 doc['data'].remove(r)
             row = {k: v for k, v in first.items() if k not in ('padding', 'accessed')}
-            row.update(address={'segment': seg, 'address': '0x%x' % x}, size='0x%x' % (y - x), type='unsigned char[%d]' % (y - x),
+            row.update(address={'segment': seg, 'address': '0x%x' % x}, size='0x%x' % (y - x), type='%s[%d]' % (element, (y - x) // width),
                        name='data_%08x' % x, accessed=True)
             doc['data'].append(row)
     doc['data'].sort(key=lambda r: (r['address']['segment'], int(r['address']['address'], 16)))
@@ -599,6 +640,8 @@ def complete(an, doc, stats, tables, alone=False, header=None, fixes=()):
         carve(doc, rows)
     cover(an, doc, ready, refs, rows)
     join_indexed(doc, ready)
+    if alone:
+        icon_rows(doc, ready, refs)
     retarget(doc, rows)
     access.pad(doc, ready, refs, {(r['segment'], int(r[k], 16)) for r in rows for k in ('address', 'target')
                                   if k == 'address' or r['target_kind'] != 'bss'})
