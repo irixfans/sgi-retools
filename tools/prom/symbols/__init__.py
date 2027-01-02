@@ -193,7 +193,8 @@ def _dispatches(words, s, e):
 
 
 def jumped(img, funcs):
-    """Byte offsets where a j or b from one routine lands inside another: a shared tail that needs an entry of its own."""
+    """Byte offsets where a j or b from one routine lands inside another: a shared tail that needs an entry of its own.
+    The fall-through of a conditional branch is none: its routine runs straight into it."""
     words, out = img.words, set()
     spans = sorted((f.start, f.start + f.size) for f in funcs)
     starts = [s for s, _ in spans]
@@ -203,7 +204,7 @@ def jumped(img, funcs):
             to = img.offset28((words[i] & 0x3ffffff) << 2, 4 * i) if words[i] >> 26 == 2 else None
             if words[i] >> 16 == 0x1000:         # b
                 to = 4 * (i + 1 + _simm(words[i]))
-            if to is None or to % 4 or s <= to < e or not to or _transfers(words[to // 4 - 1]):
+            if to is None or to % 4 or s <= to < e or not to or _transfers(words[to // 4 - 1]) or _falls_by_branch(words, to):
                 continue
             k = bisect(starts, to) - 1
             if k >= 0 and starts[k] < to < spans[k][1] and starts[k] in code and not _dispatches(words, starts[k] // 4, spans[k][1] // 4):
@@ -311,6 +312,29 @@ def _reads(words, lo, hi, want):
     return False
 
 
+def join_fall_through(img, funcs):
+    """funcs with the row after a conditional branch and its delay slot made one with the branch's own: the branch not
+    taken runs on, so no routine starts there unless code calls it or a vector slot enters it."""
+    entered = {t for f in funcs for t in f.calls} | {t for _, t in img.vector_slots} | img.vector_starts
+    out = {f.start: f for f in funcs}
+    rows = sorted((f for f in funcs if f.size), key=lambda f: f.start)
+    home = rows[0] if rows else None
+    for f in rows[1:]:
+        if home.start + home.size == f.start and f.start not in entered and _falls_by_branch(img.words, home.start + home.size):
+            del out[f.start]
+            home = out[home.start] = binary._scan(img, home.start // 4, (f.start + f.size) // 4)._replace(tail=home.tail)
+        else:
+            home = f
+    return [out[s] for s in sorted(out)]
+
+
+def _falls_by_branch(words, end):
+    """True when the words before byte offset end are a conditional branch and its delay slot."""
+    w = words[end // 4 - 2] if end >= 8 else 0
+    op, rs, rt = w >> 26, (w >> 21) & 31, (w >> 16) & 31
+    return op in (5, 6, 7, 0x14, 0x15, 0x16, 0x17) or op == 4 and rs != rt or op == 1 and rt in (0, 1, 2, 3) and not (rt == 1 and not rs)
+
+
 def enter_tails(funcs, vectors=()):
     """(funcs, count): a shared tail that some routine calls or a vector slot targets is a routine of its own, entered at its
     first word from outside as well as by the fall-through of the code before it, so it stops being a tail. A jump into it
@@ -394,7 +418,7 @@ def code_document(an, file, idx, revision, load=None, board=None, fixes=(), fact
         if keys not in views:
             views[keys] = idx if keys is None else idx.view(keys)
         funcs, m, sym, found = analyse_unit(img, views[keys], symtab, unit.segment, fixes)
-        funcs, promoted = enter_tails(fold_cases(img, funcs))
+        funcs, promoted = enter_tails(join_fall_through(img, fold_cases(img, funcs)))
         funcs = enter_pointed(an, img, funcs, unit.segment, alone)
         entries = entry_offsets(img, roles.get(unit.segment, {}))
         funcs = split_at(img, funcs, entries)       # after matching, so no other routine's name moves

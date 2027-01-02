@@ -110,6 +110,7 @@ jobs:
           python3 tools/prom/promkit layouts --check
           python3 tools/prom/tests/test_real_images.py
           python3 tools/prom/tests/test_symbols.py
+          python3 tools/prom/tests/test_fall_through.py
           python3 tools/prom/tests/test_bounds.py
           python3 tools/prom/tests/test_publish.py
           python3 tools/prom/tests/test_protos.py
