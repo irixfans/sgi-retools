@@ -619,6 +619,7 @@ def analyse(img, entries, abi=None, tails=()):
         for i, tgt in g.tails:
             callers[tgt] += 1
     back = _returning(graphs)
+    direct = dict(readers[0])           # jal callers that read v0 themselves, before returns are made to keep it live
     returning = _propagate(graphs, live, written, callers, readers, arity, regs)
     out, callees = {}, {}
     for s, g in graphs.items():
@@ -633,7 +634,7 @@ def analyse(img, entries, abi=None, tails=()):
                             or not spec['home'] and taken and spilled),
             'other_regs': sorted(x for x in range(1, 26) if entry & bit(x) and x not in regs and x not in NOT_ARGS),
             'callers': callers[s], 'callers_read_v0': readers[0][s], 'callers_read_v1': readers[1][s], 'indirect_calls': g.indirect, 'unresolved': g.opaque,
-            'frame': frames[s], 'fragment': s in fragment, 'never_returns': s not in back,
+            'frame': frames[s], 'fragment': s in fragment, 'never_returns': s not in back, 'jal_reads_v0': direct.get(s, 0),
         }
         for reg, name in ((V0, 'v0'), (V1, 'v1')):
             exits = list(g.written(reg).values())
@@ -708,7 +709,8 @@ def returns(ev):
     before the return is a returned value; one that something reads is a scratch register. A caller that reads v1
     after the call is read as one that reads v0 would be."""
     reads, calls = ev['callers_read_v0'], ev['callers']
-    if ev.get('never_returns'):
+    # a caller that reads v0 wins: a stub that panics still returns a value in its source
+    if ev.get('never_returns') and not ev.get('jal_reads_v0'):
         return 'void', 'it never returns'
     if ev['v0'] == 'own':
         return 'value', 'v0 is written for the return'

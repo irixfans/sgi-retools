@@ -61,6 +61,12 @@ class Registers(unittest.TestCase):
         self.assertEqual([ev[n]['never_returns'] for n in ('stub', 'hang', 'back', 'f')], [True, True, False, False])
         self.assertEqual(ev['stub']['returns'], 'void')
 
+    def test_a_stub_that_panics_and_then_returns_a_value_keeps_it_when_a_caller_reads_it(self):
+        items = [('label', 'main'), *push(), ('jal', 'stub'), NOP, i_type(0x2b, SP, V0, 8), *pop(),
+                 ('label', 'stub'), *push(), ('jal', 'hang'), NOP, i_type(0x23, A0, V0, 0), *pop(), ('label', 'hang'), ('b', 'hang'), NOP]
+        ev, _ = evidence(items, ['main', 'stub', 'hang'])
+        self.assertEqual((ev['stub']['never_returns'], ev['stub']['returns']), (True, 'value'))
+
     def test_a_caller_that_reads_v0_makes_the_routine_return_a_value(self):
         items = [('label', 'main'), *push(), ('jal', 'f'), NOP, i_type(0x2b, SP, V0, 8), *pop(),
                  ('label', 'f'), i_type(0x23, A0, V0, 0), i_type(0x2b, V0, A1, 4), *ret()]
