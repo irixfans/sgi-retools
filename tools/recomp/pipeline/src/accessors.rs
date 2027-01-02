@@ -38,8 +38,14 @@ fn translate(words: &[u32]) -> Option<(usize, bool, Vec<String>)> {
             }
             (17, 0, _) => (rt, format!("recomp_rt::mfc1::<{rd}>() as i32 as u64")),
             (17, 1, _) => (rt, format!("recomp_rt::dmfc1::<{rd}>()")),
+            (17, 2, _) => (rt, format!("recomp_rt::cfc1::<{rd}>() as i32 as u64")),
             (17, 4, _) => {
                 body.push(format!("recomp_rt::mtc1::<{rd}>({} as u32);", read(rt)?));
+                moved = true;
+                continue;
+            }
+            (17, 6, _) => {
+                body.push(format!("recomp_rt::ctc1::<{rd}>({} as u32);", read(rt)?));
                 moved = true;
                 continue;
             }
@@ -135,6 +141,16 @@ mod tests {
         let got = replace(unit, &words).unwrap();
         assert!(got.ends_with("let r2: u64 = recomp_rt::mfc0::<12>() as i32 as u64;\n    recomp_rt::mtc0::<12>(arg0 as u32);\n    r2 as u32\n}\n"), "{got}");
         assert!(prototype(&words, "set_SR").is_none());
+    }
+
+    #[test]
+    fn fpu_control_registers_are_read_and_written() {
+        let unit = "#[no_mangle]\npub unsafe extern \"C\" fn swap_fcsr(arg0: i64) -> i64 {\n    0\n}\n";
+        // cfc1 v0,$31; ctc1 a0,$31; jr ra; nop
+        let words = [0x4442_f800, 0x44c4_f800, 0x03e0_0008, 0];
+        let got = replace(unit, &words).unwrap();
+        assert!(got.contains("let r2: u64 = recomp_rt::cfc1::<31>() as i32 as u64;\n    recomp_rt::ctc1::<31>(arg0 as u32);\n"), "{got}");
+        assert_eq!(prototype(&words, "swap_fcsr").unwrap(), "unsigned long long swap_fcsr(unsigned long long a0)");
     }
 
     #[test]

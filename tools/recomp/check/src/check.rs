@@ -166,7 +166,7 @@ fn build(source: &Path, unit: &Unit, routine: u64, image: &Image, extra: &Extra,
     let triple = triple(target(image.abi).0, image.little);
     let text = std::fs::read_to_string(source)?;
     // the runtime's FP register moves need the FPU; other units stay off it so the compiler cannot use it
-    let fp = text.contains("mtc1") || text.contains("mfc1");
+    let fp = ["mtc1", "mfc1", "ctc1", "cfc1"].iter().any(|m| text.contains(m));
     let mut compile = rustc(image.abi, image.little, fp);
     compile.args(["--extern"]).arg(format!("libc=/opt/sysroot/liblibc-{triple}.rlib"));
     if let Some(rlib) = &extra.runtime {
@@ -521,6 +521,21 @@ mod tests {
         assert_eq!(written("core::arch::asm!(\"mtc0 {0}, $12\", in(reg) x);", "cp0-kept"), Verdict::Pass);
         for (body, tag) in [("", "cp0-lost"), ("core::arch::asm!(\"mtc0 {0}, $12\", in(reg) x ^ 1);", "cp0-changed")] {
             let Verdict::Differs(cause, _) = written(body, tag) else { panic!("{tag}") };
+            assert_eq!(cause, "coprocessor effects");
+        }
+    }
+
+    #[test]
+    fn a_lost_fpu_control_access_is_a_difference() {
+        // cfc1 v0,$0, then ctc1 a0,$31, each before jr ra; nop
+        for (word, asm, tag) in [(0x4442_0000, "cfc1 {0}, $0", "cfc1"), (0x44c4_f800, "ctc1 {0}, $31", "ctc1")] {
+            let code = [word, 0x03e0_0008, 0];
+            let run = |body: &str, kept: &str| {
+                let unit = format!("#![feature(asm_experimental_arch)]\n#[no_mangle]\npub unsafe extern \"C\" fn caller(x: i32) {{ {body} }}\n");
+                verdict_of(None, &code, &[], &unit, &format!("{tag}-{kept}"), &Extra::default())
+            };
+            assert_eq!(run(&format!("core::arch::asm!(\"{asm}\", inout(reg) x => _);"), "kept"), Verdict::Pass);
+            let Verdict::Differs(cause, _) = run("", "lost") else { panic!("{tag}") };
             assert_eq!(cause, "coprocessor effects");
         }
     }

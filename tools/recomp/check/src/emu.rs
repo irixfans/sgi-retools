@@ -72,7 +72,7 @@ pub struct Side<'a> {
 /// Whether a routine moves raw values through FP registers and does no floating point. In one that does, the
 /// compiler's choice of registers is free and the moves cannot be compared.
 pub fn keeps_data_in_fp(body: &[u32]) -> bool {
-    let moves = |w: &u32| w >> 26 == 17 && matches!(w >> 21 & 31, 0 | 1 | 4 | 5);
+    let moves = |w: &u32| w >> 26 == 17 && matches!(w >> 21 & 31, 0..=2 | 4..=6);
     let float = |w: &u32| (w >> 26 == 17 && w >> 21 & 31 >= 8) || matches!(w >> 26, 49 | 53 | 57 | 61);
     body.iter().any(moves) && !body.iter().any(float)
 }
@@ -580,9 +580,10 @@ fn privileged(uc: &mut Unicorn<()>, pc: u64, fp_moves: bool, little: bool) -> Op
         (16, 5) => Some((w & !(31 << 16), register(w >> 16))),
         // tlbr, tlbwi, tlbwr, tlbp
         (16, 16) if matches!(w & 63, 1 | 2 | 6 | 8) => Some((w, 0)),
-        // mfc1, dmfc1, mtc1, dmtc1
-        (17, 0 | 1) if fp_moves => Some((w & !(31 << 16), 0)),
+        // mfc1, dmfc1, cfc1, mtc1, dmtc1, ctc1
+        (17, 0..=2) if fp_moves => Some((w & !(31 << 16), 0)),
         (17, 4 | 5) if fp_moves => Some((w & !(31 << 16), register(w >> 16))),
+        (17, 6) if fp_moves => Some((w & !(31 << 16), register(w >> 16) & 0xffff_ffff)),
         // cache
         (47, base) => Some((w & 0xfc1f_0000, register(base).wrapping_add(w as i16 as u64))),
         _ => None,
