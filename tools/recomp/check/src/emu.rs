@@ -209,6 +209,8 @@ pub struct Trace {
     pub ram: BTreeMap<u64, u8>,
     /// What each of them held before the first store, where that is known.
     pub before: BTreeMap<u64, u8>,
+    /// The stack pointer at each return or tail jump that left it away from where the caller put it.
+    pub stack: Vec<u64>,
 }
 
 /// splitmix64: the same inputs give the same bytes on both sides.
@@ -751,7 +753,7 @@ pub fn execute_with_prefix(side: &Side, case: &Case, prefix: Option<&Trace>) -> 
     let e = |x| anyhow!("unicorn: {x:?}");
     let mut uc = Unicorn::new(Arch::MIPS, Mode::MIPS64 | if side.little.is_some() { Mode::LITTLE_ENDIAN } else { Mode::BIG_ENDIAN }).map_err(e)?;
     uc.ctl_set_cpu_model(side.cpu as i32).map_err(e)?;
-    let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), stuck: false, spilled: Vec::new(), device: Vec::new(), uncached: BTreeSet::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new(), before: BTreeMap::new() };
+    let trace = Trace { end: End::Limit, no_result: false, calls: Vec::new(), stuck: false, spilled: Vec::new(), device: Vec::new(), uncached: BTreeSet::new(), privileged: Vec::new(), texts: HashMap::new(), ram: BTreeMap::new(), before: BTreeMap::new(), stack: Vec::new() };
     let state = Rc::new(RefCell::new(State { trace, pages: Vec::new(), reads: 0, steps: 0, seed: case.seed, pointers: case.pointers, loaded: Vec::new(), stubs: HashSet::new(), returning: None, devices: HashMap::new(), little: side.little.is_some(), native: HashSet::new(), uncached: None, spin: None, moving: None, walks: HashMap::new(), overran: false }));
     let mut loaded = Vec::new();
     {
@@ -945,6 +947,10 @@ pub fn execute_with_prefix(side: &Side, case: &Case, prefix: Option<&Trace>) -> 
         let other_view = || callees.iter().find(|(at, _)| physical(**at) == physical(pc)).map(|(_, name)| name.clone());
         let name = callees.get(&pc).cloned().or_else(other_view).unwrap_or_else(|| format!("fn_{:x}", if abi == Abi::O32 { pc & 0xffff_ffff } else { pc }));
         let back = uc.reg_read(R::RA).unwrap_or(0);
+        let sp = uc.reg_read(R::SP).unwrap_or(0);
+        if physical(back) == physical(extend(STOP)) && sp != extend(STACK_TOP) {
+            s.trace.stack.push(sp);
+        }
         // a compiler clears its own locals with memset, which the original need not
         let frame = name == "memset" && STACK.contains(&physical(uc.reg_read(R::A0).unwrap_or(0))) && builtin(uc, &mut s, &name);
         if !frame && (signatures.contains_key(&name) || !builtin(uc, &mut s, &name)) {
@@ -1075,6 +1081,10 @@ pub fn execute_with_prefix(side: &Side, case: &Case, prefix: Option<&Trace>) -> 
         (Err(x), pc) => End::Fault(format!("{x:?} at {pc:#x}")),
     };
     state.borrow_mut().trace.no_result = matches!(end, End::Returned(v0, _) if v0 == junk(2));
+    let sp = uc.reg_read(R::SP).map_err(e)?;
+    if matches!(end, End::Returned(..)) && sp != extend(STACK_TOP) {
+        state.borrow_mut().trace.stack.push(sp);
+    }
     let mut words: Vec<u64> = state.borrow().trace.ram.keys().filter(|&&k| k % 4 == 0).filter_map(|&k| word(&state.borrow().trace.ram, k)).collect();
     if let End::Returned(v0, v1) = end {
         words.extend([v0, v1].map(|v| v & 0xffff_ffff));
@@ -1190,6 +1200,9 @@ pub fn difference(original: &Trace, rewrite: &Trace, abi: Abi, result: u64) -> O
         (End::Returned(..), End::Limit) => return Some("rewrite does not return"),
         _ => return Some("original does not return"),
     }
+    if original.stack != rewrite.stack {
+        return Some("stack pointer");
+    }
     let cut = comparable(original, rewrite);
     if original.calls.iter().map(|c| &c.0).ne(cut.iter().map(|c| &c.0)) {
         Some("calls")
@@ -1252,6 +1265,7 @@ pub fn detail(original: &Trace, rewrite: &Trace, cause: &str) -> String {
             let n = (0..).find(|&n| original.privileged.get(n) != rewrite.privileged.get(n)).unwrap_or(0);
             format!("effect {n}: {:x?} | {:x?}", original.privileged.get(n), rewrite.privileged.get(n))
         }
+        "stack pointer" => format!("{:x?} | {:x?}", original.stack, rewrite.stack),
         "memory writes" => {
             let at = first_write_apart(original, rewrite);
             at.map_or(String::new(), |a| format!("byte {a:#x}: {:x?} | {:x?}", original.ram.get(&a), rewrite.ram.get(&a)))
@@ -1452,6 +1466,19 @@ mod tests {
         assert_eq!(t.uncached, BTreeSet::from([(0x0070_0004, 4)]));
         // the same through cached space is nobody's business
         assert!(run(&[0x3c01_8070, 0x8c20_0004, JR_RA, NOP], 0).uncached.is_empty());
+    }
+
+    #[test]
+    fn a_stack_pointer_left_moved_at_an_exit_is_part_of_the_result() {
+        // jr ra; move sp,a0: the rewrite of a routine that sets sp must set it too
+        let original = run(&[JR_RA, 0x0080_e825], AT + 0x1000);
+        assert_eq!(difference(&original, &run(&[JR_RA, NOP], AT + 0x1000), Abi::O32, 0), Some("stack pointer"));
+        // move sp,a1; jr a0; nop: a tail jump on a new stack
+        let target = AT + 0x2000;
+        let jump = |words: &[u32]| run_case(words, &Case { args: vec![extend(target), extend(AT + 0x1000)], seed: 7, pointers: false, recorded: None });
+        assert_eq!(difference(&jump(&[0x00a0_e825, 0x0080_0008, NOP]), &jump(&[0x0080_0008, NOP]), Abi::O32, 0), Some("stack pointer"));
+        // a frame a routine takes and gives back is its own business
+        assert_eq!(difference(&run(&[0x27bd_fff0, 0x27bd_0010, JR_RA, NOP], 0), &run(&[JR_RA, NOP], 0), Abi::O32, 0), None);
     }
 
     #[test]
