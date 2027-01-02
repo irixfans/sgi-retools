@@ -247,8 +247,12 @@ pub fn run(image: &Image, facts: &Facts, paths: &Paths, cpus: usize) -> Result<(
         let shown = re_run(paths, &args)?;
         let file = shown.lines().last().context("ghidra-export named no output file")?.to_string();
         let export: Export = serde_json::from_str(&std::fs::read_to_string(paths.work.join(&file))?)?;
-        let mut rules: Vec<[String; 2]> = lost_results(&export).into_iter().map(|n| ["--return-type".into(), format!("{n}:{value}")]).collect();
-        let voids = returned_voids(&export, &returned)?;
+        let lost = lost_results(&export);
+        let mut rules: Vec<[String; 2]> = lost.iter().map(|n| ["--return-type".into(), format!("{n}:{value}")]).collect();
+        let mut voids = returned_voids(&export, &returned)?;
+        for f in export.functions.iter().filter(|f| lost.contains(&f.name)) {
+            voids.insert(parse_hex(&f.address)?, f.name.clone());
+        }
         rules.extend(voids.values().map(|name| ["--return-type".into(), format!("{name}:{value}")]));
         // o32 passes 64 bits as two registers, but Ghidra lets one register be a 64-bit parameter.
         if image.abi == "o32" {

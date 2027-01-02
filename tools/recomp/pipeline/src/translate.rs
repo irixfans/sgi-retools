@@ -305,7 +305,16 @@ fn reads_result(c: &str, name: &str) -> bool {
         let word = before.ends_with(|c: char| c.is_alphanumeric() || c == '_');
         let before = before.trim_end();
         !word && !(before.is_empty() || before.ends_with([';', '{', '}', ':']))
-    })
+    }) || (body.contains("extraout_v0") && left_by(body) == Some(name))
+}
+
+/// The call whose $v0 the body reads although Ghidra takes it to return nothing: the last statement call
+/// before the first use of `extraout_v0`.
+fn left_by(body: &str) -> Option<&str> {
+    let lines = || body.trim_start().lines().map(str::trim);
+    let code = lines().skip_while(|l| !l.is_empty());
+    let used = code.clone().position(|l| l.contains("extraout_v0"))?;
+    code.take(used).filter_map(|l| l.strip_suffix(");")?.split_once('(')).map(|(name, _)| name).filter(|n| !n.contains(' ')).last()
 }
 
 fn uncommented(c: &str) -> Option<String> {
@@ -411,6 +420,9 @@ mod tests {
         let caller = ["void f(void)\n{\n  p = get();\n}\n"];
         assert!(lost_result("void get(void)", "get", caller.into_iter()));
         assert!(!lost_result("void * get(void)", "get", caller.into_iter()));
+        // Ghidra shows a result it believes the callee never made as a register of its own
+        let left = "void f(void)\n{\n  long *extraout_v0_lo;\n  \n  first();\n  get(0);\n  Status = 0;\n  *extraout_v0_lo = 0;\n}\n";
+        assert_eq!(["first", "get"].map(|n| reads_result(left, n)), [false, true]);
         let c = "int f(void)\n{\n  a();\n  /* note */\n  b(1);\n  x = c();\n  if ((int)d() == 0) {\n    return e();\n  }\n}\n";
         assert_eq!(["a", "b", "c", "d", "e"].map(|n| reads_result(c, n)), [false, false, true, true, true]);
     }
